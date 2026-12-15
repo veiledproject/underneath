@@ -421,14 +421,10 @@ impl TcpSocket {
         self.set_tos_v4(tos)
     }
 
-    /// Sets the priority of the socket's packets (`SO_PRIORITY`), which a
-    /// VLAN can carry. Linux only.
-    ///
-    /// # Errors
-    ///
-    /// Returns any error from the system.
+    /// Sets the priority of the socket's packets (`SO_PRIORITY`), for
+    /// [`local::set_priority`](crate::local::set_priority).
     #[cfg(target_os = "linux")]
-    pub fn set_priority(&self, priority: u32) -> std::io::Result<()> {
+    pub(crate) fn set_priority(&self, priority: u32) -> std::io::Result<()> {
         self.touch();
         socket2::SockRef::from(&self.inner).set_priority(priority)
     }

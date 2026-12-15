@@ -109,6 +109,21 @@ pub fn set_mark(socket: &TcpSocket, mark: u32) -> std::io::Result<()> {
     crate::direct::tcp_set_mark(socket.inner(), mark)
 }
 
+/// Sets the priority of `socket`'s packets (`SO_PRIORITY`), which a VLAN
+/// can carry in its header. Linux only.
+///
+/// The socket counts as configured, as after any option is set, so it
+/// connects only to private addresses, as [`TcpSocket`] describes.
+///
+/// # Errors
+///
+/// Returns any error from the system.
+#[cfg(target_os = "linux")]
+#[cfg_attr(docsrs, doc(cfg(target_os = "linux")))]
+pub fn set_priority(socket: &TcpSocket, priority: u32) -> std::io::Result<()> {
+    socket.set_priority(priority)
+}
+
 /// Creates a new Multipath TCP socket configured for IPv4. Linux only.
 ///
 /// Multipath TCP is an exposure of its own,
