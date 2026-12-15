@@ -248,12 +248,12 @@ macro_rules! scenarios {
                 ready.is_write_closed()
             ));
             drop(client);
+            // Whether the first readiness after the close already says the
+            // read side is closed depends on when the system delivers the
+            // close, on either side, so only readability is compared; the
+            // reads below show the end of the stream.
             let ready = server.ready(Interest::READABLE).await?;
-            seen.push(format!(
-                "peer closed: readable {}, read closed {}",
-                ready.is_readable(),
-                ready.is_read_closed()
-            ));
+            seen.push(format!("peer closed: readable {}", ready.is_readable()));
             let mut buf = [0; 4];
             seen.push(format!("read: {}", outcome(&server.read(&mut buf).await)));
             seen.push(format!("try_read: {}", outcome(&server.try_read(&mut buf))));
@@ -517,8 +517,10 @@ macro_rules! scenarios {
             let ready = client.ready(Interest::WRITABLE).await?;
             seen.push(format!("writable: {}", ready.is_writable()));
             drop(server);
+            // As for TCP, only readability is compared: the read-closed flag
+            // may come with the first readiness or after it.
             let ready = client.ready(Interest::READABLE).await?;
-            seen.push(format!("peer closed: readable {}, read closed {}", ready.is_readable(), ready.is_read_closed()));
+            seen.push(format!("peer closed: readable {}", ready.is_readable()));
             let mut buf = [0; 4];
             seen.push(format!("try_read: {}", outcome(&client.try_read(&mut buf))));
             seen.push(format!("connect to nothing: {}", outcome(&$new!(net::UnixStream::connect(scratch.join("nothing"))).await.map(|_| ()))));
