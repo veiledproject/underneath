@@ -306,5 +306,33 @@ marketing words or filler. Describe what the code does, not how it came
 to be. The first line of a doc comment is a one-sentence summary in the
 third person ("Returns the …", "Opens a …"), followed by a blank line and
 any detail. Comments explain why the code does what it does, not what it
-does. Commit messages start with a sentence in the imperative ("Fix …",
-"Add …").
+does.
+
+## Commit messages
+
+The first line names the area the commit changes, then a colon and a
+sentence in the imperative, lowercase after the colon, with no full stop
+and within about 72 characters:
+
+```text
+onion: read client keys from a ClientOnionAuthDir
+state: discard a kept state that fails to open
+```
+
+After a blank line, the body says why, where the first line does not.
+A change to the whole crate, such as a release, names no area:
+"Release 0.1.0".
+
+The areas:
+
+- `net`, `runtime`, `gate`, `onion`, `names`, `local`, `bridge` and
+  `io`: the public modules, `net::blocking` under `net`;
+- `session`: `Session`, `Config`, `Event` and the crate's errors;
+- `state`: what is kept between runs, and the working folder;
+- `client`: how the crate drives its Tor client;
+- `macros`: `underneath-macros`;
+- `docs`, `examples`, `tests`, `xtask`, `ci` and `deps`.
+
+Pull requests are merged by squashing or rebasing. A squashed pull
+request with more than one commit takes its title as the commit's first
+line, so give the title the same form.
