@@ -132,7 +132,9 @@ fn traced_tests(text: &str) -> Vec<&str> {
 ///
 /// Runs clippy over the whole workspace, so that code compiled only for
 /// Windows is held to the same lints, including the ban on calls that
-/// connect without Tor, and builds the crate's tests. Where Docker runs on
+/// connect without Tor, once without the optional features and once with
+/// those the lab's tests need, which builds them too; then builds the
+/// crate's tests. Where Docker runs on
 /// `x86_64` itself, the tests run under Wine; elsewhere, emulated `x86_64`
 /// included, they are only built, and the output says so. Wine is not
 /// Windows, and MinGW is not the MSVC toolchain Windows builds with, but
@@ -158,6 +160,7 @@ pub(crate) fn mingw(workspace: &Path) -> Result<(), String> {
         "set -e\n\
          target={MINGW_TARGET}\n\
          cargo clippy --workspace --all-targets --locked --offline --target $target -- --deny warnings\n\
+         cargo clippy --workspace --all-targets --features underneath/private-network,underneath/proof-of-work --locked --offline --target $target -- --deny warnings\n\
          if [ {emulated} = false ] && command -v wine >/dev/null; then\n\
              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine\n\
              cargo test --package underneath --features static-sqlite --locked --offline --target $target --no-fail-fast\n\
