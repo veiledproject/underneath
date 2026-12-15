@@ -1,0 +1,13 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/veiledproject/underneath/security/advisories/new
+    about: >-
+      Privately, through GitHub's private vulnerability reporting. Don't
+      open an issue about a vulnerability: it would be known before it is
+      fixed. SECURITY.md says what counts as one.
+  - name: Read the guide
+    url: https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md
+    about: >-
+      What the crate guarantees, how to use it, how it differs from
+      tokio::net and std::net, and its known limitations.

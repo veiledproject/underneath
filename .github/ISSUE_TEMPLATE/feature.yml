@@ -1,0 +1,33 @@
+name: Feature request
+description: Something the crate could offer that it does not.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Underneath is a networking library: it carries bytes, and leaves protocols such as HTTP, TLS and DNS over HTTPS to the libraries above it. Its `net` module has the shape of `tokio::net`, and `net::blocking` that of `std::net`. A difference from them that the guide's [Compatibility](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#compatibility) section does not list is a bug, not a feature request.
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: What your program needs to do, and what stops it today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What the crate could offer
+      description: How the interface could look, if you have an idea.
+  - type: textarea
+    id: exposure
+    attributes:
+      label: Anything outside Tor
+      description: >-
+        Whether the feature would reach anything directly, outside Tor,
+        such as this machine, its network or a system service. Anything
+        that does goes through the gate, which the application controls.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead
+      description: How you work around it today, if you do.

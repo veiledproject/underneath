@@ -178,7 +178,7 @@ version. After a release, start the next entry in `CHANGELOG.md` under
 |------|------------|
 | `Cargo.toml` | The crate's manifest, at the root of the repository, and the workspace of its other members below. |
 | `crates/underneath-macros` | `#[main]` and `#[test]`, which `underneath` re-exports behind its default `macros` feature: a companion crate, written with `proc_macro` alone, released with `underneath` at the same version. It is the one crate `underneath` finds by its path, so the two are built and checked together; once published, an application gets it from crates.io at that exact version. |
-| `checks/standalone` | Programs that use the crate as an application would, built and never run, except a test that reaches only loopback: a TLS client with tokio-rustls, a server that serves each connection on a task of its own, a blocking client and an `#[underneath::test]`. `cargo xtask ci` fails if any of them names tokio or depends on it. |
+| `checks/standalone` | Programs that use the crate as an application would, built and never run, except the tests, which reach nothing beyond this machine: a TLS client with tokio-rustls, a server that serves each connection on a task of its own, a blocking client and two `#[underneath::test]`s. `cargo xtask ci` fails if any of them names tokio or depends on it. |
 | `examples/` | Short programs a newcomer can run with `cargo run --example <name>`: a fetch and an echo server with `net` and with `net::blocking`, and an onion echo server with its client. `cargo xtask ci` builds and lints them and never runs them, since four of them reach the Tor network, and fails if any of them names tokio. |
 | `src/runtime.rs` | The runtime async code runs on: `Runtime`, `Builder`, `Handle`, `spawn`, `JoinHandle` and `JoinError`, on tokio's runtime. Also the crate's own runtime, which every async socket is registered with and the Tor client runs on, whatever runtime the application uses. |
 | `src/direct.rs` | The only module that opens a socket outside Tor, after the gate, and where every connection on a TCP listener and every datagram on a UDP socket is accepted and checked by its source address: anything from a public address is dropped there. A Unix socket has no network address to check, so `src/net/unix/` accepts and receives on Unix sockets itself. The only place where the ban on direct calls is lifted. |
@@ -204,6 +204,7 @@ version. After a release, start the next entry in `CHANGELOG.md` under
 | `xtask/mingw/Dockerfile` | The image for `cargo xtask mingw`: MinGW-w64, and Wine on x86_64. |
 | `deny.toml` | The `cargo deny` configuration. |
 | `xtask/network-surface.txt` | The reviewed network calls of every dependency. Change it only after reading the code. |
+| `.github/` | The workflows, Dependabot's configuration, the issue forms for bugs and feature requests, which send vulnerabilities to a private report, and the pull request checklist. |
 
 ## Rules every change follows
 
