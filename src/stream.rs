@@ -1543,6 +1543,17 @@ mod tests {
         assert_eq!(written.unwrap_err().kind(), timeout_kind());
     }
 
+    /// Waits until `done` holds, for at most ten seconds. The flush that
+    /// carries on after a write runs on the crate's own runtime, on threads
+    /// of its own, so yielding on the test's runtime says nothing about
+    /// whether it has run.
+    async fn eventually(done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test]
     async fn what_was_written_is_sent_after_the_stream_is_dropped() {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -1554,12 +1565,7 @@ mod tests {
         stream.write_all(b"pong").await.unwrap();
         assert!(sent.lock().unwrap().is_empty());
         drop(stream);
-        for _ in 0..100 {
-            if !sent.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        eventually(|| !sent.lock().unwrap().is_empty()).await;
         assert_eq!(*sent.lock().unwrap(), b"pong");
     }
 
@@ -1622,12 +1628,7 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
         window.open();
         // Nothing reads, writes or flushes from here on.
-        for _ in 0..100 {
-            if !sent.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        eventually(|| !sent.lock().unwrap().is_empty()).await;
         assert_eq!(*sent.lock().unwrap(), b"ping");
     }
 
