@@ -730,22 +730,48 @@ mod tests {
 
     #[test]
     fn the_output_of_cargo_metadata_is_read() {
+        // Only the workspace's own packages: describing every dependency
+        // offline needs each of them, for every platform and feature, in
+        // Cargo's cache, which a fresh checkout does not have.
         let output = crate::cargo()
-            .args(["metadata", "--format-version", "1", "--offline", "--locked"])
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--locked",
+                "--no-deps",
+            ])
             .output()
             .unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let metadata = parse(&output.stdout).unwrap();
-        let names: Vec<&str> = metadata["packages"]
-            .as_array()
-            .unwrap()
+        let packages = metadata["packages"].as_array().unwrap();
+        let names: Vec<&str> = packages
             .iter()
             .filter_map(|package| package["name"].as_str())
             .collect();
-        for name in ["underneath", "xtask", "arti-client", "tokio"] {
+        for name in ["underneath", "underneath-macros", "xtask", "standalone"] {
             assert!(names.contains(&name), "{name} is missing");
         }
-        assert!(metadata["resolve"]["nodes"].as_array().is_some());
+        let crate_itself = packages
+            .iter()
+            .find(|package| package["name"].as_str() == Some("underneath"))
+            .unwrap();
+        let dependencies: Vec<&str> = crate_itself["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|dependency| dependency["name"].as_str())
+            .collect();
+        for name in ["arti-client", "tokio"] {
+            assert!(dependencies.contains(&name), "{name} is missing");
+        }
+        assert_eq!(metadata["resolve"], Value::Null);
         assert!(metadata["workspace_root"].as_str().is_some());
     }
 }
