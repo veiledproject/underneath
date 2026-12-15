@@ -1,0 +1,2847 @@
+//! A session: one run of the Tor client, from its first use to its end, in
+//! a working folder of its own. The state kept between runs is put there
+//! when the client starts, and taken back when the session ends.
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use crate::Net;
+use crate::arti::Tor;
+use crate::client::Client;
+use crate::config::{Config, RelaySetup};
+use crate::direct::{ConnectRelay, RelayConnecting};
+use crate::error::{Error, ErrorKind};
+use crate::gate::Exposure;
+use crate::state::{Restored, Store};
+use crate::working_dir::WorkingDir;
+
+/// Receives [`Event`]s: the session's observers, or a handle's.
+///
+/// It is application code, called on the tasks that maintain the session.
+/// Every call is made under `catch_unwind` by [`Observer::tell`], so a
+/// panic in it leaves nothing half-updated that a caller could see: the
+/// panic is contained there and the caller carries on. That is why the
+/// type is `UnwindSafe` and `RefUnwindSafe`, and with it every type that
+/// holds one: `Config`, `Session`, `Net` and the types made from a `Net`.
+#[derive(Clone)]
+pub(crate) struct Observer(Arc<dyn Fn(&Event) + Send + Sync>);
+
+impl std::panic::UnwindSafe for Observer {}
+impl std::panic::RefUnwindSafe for Observer {}
+
+impl Observer {
+    pub(crate) fn new(observer: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observer))
+    }
+
+    /// Returns an observer that calls this one, then `next`.
+    pub(crate) fn then(&self, next: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        let earlier = self.clone();
+        Self::new(move |event| {
+            earlier.tell(event);
+            next(event);
+        })
+    }
+
+    /// Reports `event`. If the observer panics, the panic is contained and
+    /// the caller carries on.
+    pub(crate) fn tell(&self, event: &Event) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)(event)));
+    }
+}
+
+/// Something that happens in a session, for an application that reports
+/// it.
+///
+/// Each event goes to the session's observer, set with
+/// [`Config::on_event`](crate::Config::on_event). Some also go to the
+/// observer of a handle, set with
+/// [`Net::observed`](crate::Net::observed): each variant says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The session is connecting to the Tor network, which it does the first
+    /// time a connection needs it. This can take from a second to a minute.
+    ///
+    /// Reported to the session's observer, and to the observer of the
+    /// handle whose call started it.
+    Starting,
+    /// What the session kept from its last run could not be used, and has
+    /// been discarded: this start takes as long as a first one.
+    ///
+    /// Reported to the same observers as [`Event::Starting`].
+    StateDiscarded,
+    /// The session was asked to keep what speeds up its next start, but
+    /// cannot this run: there is no folder for it, the folder does not
+    /// belong to the user alone or cannot be locked, or the machine could
+    /// not be identified. Nothing is read, written or wiped, and this start
+    /// takes as long as a first one. It is also reported once the client
+    /// has started if a kept state is there that this run could not hold
+    /// or open: it is left as it is, and nothing is sealed over it.
+    ///
+    /// Reported to the same observers as [`Event::Starting`].
+    StateNotKept,
+    /// The session is connected to the Tor network, and connections through
+    /// it can be made.
+    ///
+    /// Reported to the same observers as [`Event::Starting`].
+    Ready,
+    /// The Tor network recommends a newer release of the crate: this build
+    /// still works, but lacks features the network expects.
+    ///
+    /// Reported to the session's observer alone, once, as the client
+    /// starts, from the directory it starts with. A recommendation the
+    /// network makes while the client runs is not reported; a requirement
+    /// is, with [`Event::Obsolete`].
+    #[non_exhaustive]
+    Outdated {
+        /// What this build lacks, in Tor's notation of its subprotocols,
+        /// such as `Link=6`.
+        lacking: String,
+    },
+    /// The Tor network no longer accepts this release of the crate, and the
+    /// session has disconnected from it.
+    ///
+    /// Every connection through Tor fails with [`ErrorKind::Obsolete`]
+    /// until the application is built with a newer release. Direct
+    /// connections continue.
+    ///
+    /// Reported to the session's observer alone.
+    #[non_exhaustive]
+    Obsolete {
+        /// What this build lacks, in Tor's notation of its subprotocols.
+        lacking: String,
+    },
+    /// The gate admitted something outside Tor, as the session allows:
+    /// `exposure`, to `to`, such as a direct connection to an address of
+    /// this machine or its network, or a Unix socket.
+    ///
+    /// It is sent when the gate admits the attempt, before it is made, so
+    /// it does not say the connection was made or the datagram sent. It is
+    /// not a log of traffic either: datagrams are reported once per host,
+    /// within a rate, as [`UdpSocket`](crate::net::UdpSocket) explains, and
+    /// nothing is reported unless an observer is given. The application can
+    /// warn its user of it. Refusing the exposure, with
+    /// [`Config::refuse`](crate::Config::refuse), makes it fail instead.
+    ///
+    /// Reported to the session's observer, and to the observer of the
+    /// handle whose call caused it. The exposures of the client's own
+    /// connections to relays at private addresses go to the session's
+    /// observer alone; those of a pluggable transport, admitted as the
+    /// client starts, go where [`Event::Starting`] goes.
+    #[non_exhaustive]
+    Exposed {
+        /// What leaves Tor's protection.
+        exposure: Exposure,
+        /// Where it goes.
+        to: crate::gate::Endpoint,
+    },
+    /// The onion address `address` is reachable: it is announced on the Tor
+    /// network (its descriptor is published), and clients can connect.
+    ///
+    /// Reported when the first client reaches the address, or when the Tor
+    /// client has finished a whole round of uploads of the descriptor,
+    /// whichever comes first. Reported each time the address becomes
+    /// reachable, for example after the Tor client was offline, to the
+    /// session's observer and to the observer of the handle the first
+    /// listener on the address was bound with.
+    #[non_exhaustive]
+    Reachable {
+        /// The onion address, with `.onion`.
+        address: String,
+    },
+    /// The onion address `address` is no longer reachable, or cannot be
+    /// announced at all.
+    ///
+    /// It is reported at once when the address cannot be announced, and
+    /// when trouble with an address that was reachable, such as failing
+    /// introduction points or uploads of its descriptor, has lasted six
+    /// minutes with no client reaching the address, as when the session
+    /// went offline. A new round of uploads of the descriptor does not make
+    /// the address unreachable: the last one still stands. The session
+    /// keeps trying, and [`Event::Reachable`] reports when it is reachable
+    /// again. Reported to the same observers as that event.
+    #[non_exhaustive]
+    Unreachable {
+        /// The onion address, with `.onion`.
+        address: String,
+    },
+    /// The session has lost its connection to the Tor network, because of
+    /// `why`.
+    ///
+    /// Connections and lookups through Tor wait or fail until
+    /// [`Event::Online`] reports that it is back. The session keeps trying
+    /// on its own. Only reported once the session has connected, and to the
+    /// session's observer alone.
+    #[non_exhaustive]
+    Offline {
+        /// What the client finds in its way.
+        why: Blockage,
+    },
+    /// The session is connected to the Tor network again, after
+    /// [`Event::Offline`].
+    ///
+    /// Reported to the session's observer alone.
+    Online,
+    /// A direct connection to `to` failed, made from `from` if the system
+    /// had assigned it a local address, which the error itself cannot
+    /// report. The connection's error says why it failed.
+    ///
+    /// Reported to the session's observer, and to the observer of the
+    /// handle the connection was made with.
+    #[non_exhaustive]
+    ConnectFailed {
+        /// Where it was going.
+        to: std::net::SocketAddr,
+        /// Where it was made from.
+        from: Option<std::net::SocketAddr>,
+    },
+    /// A connection or datagram from `from`, a public address, reached a
+    /// listener or socket on a private address outside Tor, as through a
+    /// router's forwarded port, and was dropped unread.
+    ///
+    /// Reported to the session's observer, and to the observer of the
+    /// handle the listener or socket was made with. Each source is reported
+    /// once while it is among the last 256 the session dropped from, and at
+    /// most 256 new sources are reported at once and one more per second
+    /// after that: whoever sends to a forwarded port chooses how many
+    /// arrive, and must not be able to flood the observer.
+    #[non_exhaustive]
+    Dropped {
+        /// Where it came from.
+        from: std::net::SocketAddr,
+    },
+}
+
+/// What keeps the session from the Tor network, as far as it can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Blockage {
+    /// This machine seems to have no network: no connection to the Tor
+    /// network is made at all.
+    NoNetwork,
+    /// Connections to the Tor network are made but fail as they start: the
+    /// network this machine is on seems to block Tor. Bridges, which
+    /// [`Config::bridge`](crate::Config::bridge) adds, may get through.
+    Filtered,
+    /// The Tor network cannot be reached for another reason.
+    TorUnreachable,
+    /// This machine's clock is far enough off that what the Tor network
+    /// sends does not seem valid. Setting the clock right fixes it.
+    ClockSkewed,
+    /// The session has no up-to-date list of the Tor network's relays (in
+    /// Tor's terms, its directory), and cannot get one.
+    NoRelayList,
+}
+
+impl Blockage {
+    /// Returns a short description, as used in messages.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NoNetwork => "this machine seems to have no network",
+            Self::Filtered => "the network seems to filter Tor",
+            Self::TorUnreachable => "the Tor network cannot be reached",
+            Self::ClockSkewed => "this machine's clock is off",
+            Self::NoRelayList => "no list of the Tor network's relays can be had",
+        }
+    }
+}
+
+impl std::fmt::Display for Blockage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.description())
+    }
+}
+
+/// A program's network: its connection to the Tor network, and what it
+/// keeps between runs.
+///
+/// Create one with [`Session::new`], and make connections, listeners and
+/// datagram sockets from its handle, [`Session::net`]. The session connects
+/// to the Tor network the first time a connection needs it, or when
+/// [`Session::start`] asks it to.
+///
+/// Operations that affect the whole session are made on it: the names the
+/// application gives, the keys of onion services, and its end. A [`Net`]
+/// carries the network operations and has options of its own, and a
+/// handle's options never change the session. A `Net` gives no way back to
+/// its `Session`, so code given only a handle can do no more than the
+/// handle allows. Cloning is cheap, and every clone is the same session.
+///
+/// To start faster on its next run, the session keeps what it learned of
+/// the Tor network (its state), as [`Keep`](crate::Keep) says, with nothing
+/// for the application to do. It is sealed while the session runs:
+/// shortly after the session connects, and whenever what it learned
+/// changes (a new consensus, or new guards, in Tor's terms). When the
+/// session ends, it is sealed once more. A process that runs for weeks and
+/// is then killed still starts quickly. The session ends when the
+/// last handle on it is dropped, counting every `Session` and every
+/// [`Net`] of it; an application that wants to end it at a moment of its
+/// choosing, and to know whether the state was sealed, calls
+/// [`Session::close`].
+#[derive(Clone)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+/// What a session and its [`Net`] handles share.
+pub(crate) struct Shared {
+    /// The session itself, for the task that maintains its state.
+    me: Weak<Shared>,
+    /// The public sources that traffic was dropped from, so each is
+    /// reported once, within a budget.
+    dropped: Mutex<crate::net::udp::Admitted>,
+    config: Config,
+    client: Mutex<Option<Arc<Client>>>,
+    /// Ends the client that a start in progress has begun, so a stop
+    /// reaches it before it is fully a client.
+    begun: Mutex<Option<crate::arti::Ender>>,
+    /// The clients ended since the folder was last sealed and removed,
+    /// whose tasks are waited for before it is.
+    ended: Mutex<Vec<crate::arti::Ender>>,
+    /// The working folder and kept state of the running client.
+    running: Mutex<Option<Running>>,
+    /// Whether the Tor network requires what the build lacks, in which case
+    /// nothing starts the client again.
+    obsolete: AtomicBool,
+    /// What starting works with, held by the single caller that starts the
+    /// client while the others wait.
+    starting: StartLock,
+    /// Whether the session has stopped, in which case nothing starts the
+    /// client again.
+    stopped: AtomicBool,
+    /// The addresses the application gives for names.
+    names: Mutex<crate::names::Names>,
+    /// The client authorization keys, by service.
+    ///
+    /// They are put in the client's key store when it starts, and when they
+    /// are added while it runs. The lock is held while the client is put in
+    /// place and while a key is added to or removed from it, so the two
+    /// always agree.
+    keys: Mutex<std::collections::HashMap<String, crate::onion::ClientKey>>,
+    /// The keys of the onion addresses the session may listen on, by
+    /// address.
+    onion_keys: Mutex<std::collections::HashMap<String, crate::onion::OnionKey>>,
+    /// The onion addresses being listened on, while any of their listeners
+    /// exists, and those whose key the client's key store already holds.
+    listening: Mutex<Listened>,
+}
+
+/// The onion addresses a session listens on.
+#[derive(Default)]
+struct Listened {
+    running: std::collections::HashMap<String, Weak<crate::arti::Listening>>,
+    /// How many names have been given out. Each launch of an address is
+    /// filed in the client's key store and working folder under a name of
+    /// its own, a number of the session's, which reveals nothing about the
+    /// address. A name is never given out twice: the Tor client's tasks of
+    /// an earlier launch hold its files for some time after its last
+    /// listener is gone, and a launch that fails may leave its key filed.
+    named: usize,
+}
+
+/// The streams a listener accepts, for every task waiting for one: each is
+/// woken when a stream arrives, whichever asked last.
+pub(crate) struct Streams {
+    incoming: tokio::sync::mpsc::Receiver<crate::Stream>,
+    waiting: Arc<Waiting>,
+}
+
+/// The tasks waiting for one of a listener's streams.
+#[derive(Default)]
+struct Waiting(Mutex<Vec<std::task::Waker>>);
+
+/// How many tasks may wait for one listener's streams before all are woken
+/// to ask again. This is more than any application has waiting, and bounds
+/// what a caller that polls with ever-new wakers can make the listener
+/// hold.
+const MOST_WAITING: usize = 1024;
+
+impl Waiting {
+    /// Wakes every waiting task.
+    fn wake_all(&self) {
+        drop(self.take());
+    }
+
+    /// Removes every waiting task, to be woken once no lock is held.
+    fn take(&self) -> Woken {
+        Woken(std::mem::take(&mut *crate::locked(&self.0)))
+    }
+}
+
+/// Wakers to be woken, which happens when this is dropped: after the
+/// caller has released the locks it holds, so a waker that calls back into
+/// the listener finds it free.
+#[derive(Default)]
+pub(crate) struct Woken(Vec<std::task::Waker>);
+
+impl Drop for Woken {
+    fn drop(&mut self) {
+        for waker in self.0.drain(..) {
+            waker.wake();
+        }
+    }
+}
+
+impl std::task::Wake for Waiting {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+}
+
+impl Streams {
+    fn new(incoming: tokio::sync::mpsc::Receiver<crate::Stream>) -> Self {
+        Self {
+            incoming,
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Returns the next stream, or `None` once the address is no longer
+    /// listened on, with the tasks to wake once the caller has released
+    /// its locks.
+    ///
+    /// A waiting task is woken when a stream arrives, and so is every other
+    /// waiting task. The channel wakes only the last caller, so it is polled
+    /// with the listener's own waker, which wakes them all, and each polls
+    /// again. The caller is registered before the channel is polled, so no
+    /// stream can arrive unseen in between, and is taken off again if it
+    /// does not wait.
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> (std::task::Poll<Option<crate::Stream>>, Woken) {
+        let mut woken = Woken::default();
+        {
+            let mut waiting = crate::locked(&self.waiting.0);
+            if waiting.len() >= MOST_WAITING {
+                woken.0.append(&mut waiting);
+            }
+            if !waiting.iter().any(|waker| waker.will_wake(cx.waker())) {
+                waiting.push(cx.waker().clone());
+            }
+        }
+        let waker = std::task::Waker::from(Arc::clone(&self.waiting));
+        let polled = self
+            .incoming
+            .poll_recv(&mut std::task::Context::from_waker(&waker));
+        if polled.is_ready() {
+            // The channel wakes no one for the next stream until it is
+            // polled again, so the other waiting tasks poll it now; the
+            // caller, which got its answer, is not among them.
+            let mut others = self.waiting.take();
+            others.0.retain(|waker| !waker.will_wake(cx.waker()));
+            woken.0.append(&mut others.0);
+        }
+        (polled, woken)
+    }
+
+    /// Ends the queue: streams waiting to be accepted are dropped, which
+    /// ends them, and every later call returns `None`.
+    fn close(&mut self) {
+        self.incoming.close();
+        while self.incoming.try_recv().is_ok() {}
+    }
+}
+
+/// The streams a listener on one port of an onion address accepts, and
+/// what keeps the address listened on meanwhile.
+///
+/// The channel of `streams` holds 64, which is the listener's backlog: a
+/// stream beyond those not yet accepted is refused.
+pub(crate) struct OnionIncoming {
+    pub(crate) streams: Streams,
+    pub(crate) addr: crate::onion::OnionAddr,
+    listening: Arc<crate::arti::Listening>,
+}
+
+impl OnionIncoming {
+    /// Waits until the address is reachable, or fails at the first failure
+    /// to publish it. `ended` gives the error for a client that has ended.
+    pub(crate) async fn reachable(
+        mut reach: tokio::sync::watch::Receiver<crate::arti::Reach>,
+        ended: impl Fn() -> std::io::Error,
+    ) -> std::io::Result<()> {
+        loop {
+            // Once the client has ended, what it last reported no longer
+            // holds.
+            if reach.has_changed().is_err() {
+                return Err(ended());
+            }
+            match *reach.borrow_and_update() {
+                crate::arti::Reach::Reachable => return Ok(()),
+                crate::arti::Reach::Broken => {
+                    return Err(Error::new(ErrorKind::NotPublished).into());
+                }
+                crate::arti::Reach::Publishing => {}
+            }
+            // The address's state is watched until the client ends.
+            reach.changed().await.map_err(|_| ended())?;
+        }
+    }
+
+    /// Returns the next stream accepted on the port, or `None` once the
+    /// Tor client has ended, with the tasks to wake once the caller has
+    /// released its locks.
+    ///
+    /// A stream that was waiting to be accepted when the client ended is
+    /// not handed out: it came from a client that no longer runs.
+    pub(crate) fn poll_accept(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> (std::task::Poll<Option<crate::Stream>>, Woken) {
+        if self.listening.ports().is_closed() {
+            self.streams.close();
+            return (std::task::Poll::Ready(None), Woken::default());
+        }
+        self.streams.poll_recv(cx)
+    }
+
+    /// Returns how close the address is to being reachable, as it changes.
+    pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<crate::arti::Reach> {
+        self.listening.reach()
+    }
+}
+
+impl Drop for OnionIncoming {
+    /// Removes the port's listener, and stops listening on the address
+    /// once the last of its ports has gone.
+    fn drop(&mut self) {
+        self.listening.ports().remove(self.addr.port());
+    }
+}
+
+impl Drop for Shared {
+    /// Ends the session if the application did not, since the last handle
+    /// on it has been dropped. The client is ended first, and its tasks
+    /// have stopped before the state is sealed and the folder removed.
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Ended, not only released: anyone still holding the client would
+        // keep it running in a folder that is about to be removed.
+        self.end_client(false);
+        let _ = self.end();
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("config", &self.shared.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The lock on what starting the client works with.
+///
+/// A start that is cut short at any point, as when its future is dropped,
+/// leaves what it holds consistent for the next start to continue with. A
+/// panic that unwinds through a start cuts it short in the same way, so
+/// nothing behind this lock is left half-updated, and the lock is
+/// `UnwindSafe` and `RefUnwindSafe`, as the standard library's mutex is.
+#[derive(Default)]
+struct StartLock(tokio::sync::Mutex<Starting>);
+
+impl std::panic::UnwindSafe for StartLock {}
+impl std::panic::RefUnwindSafe for StartLock {}
+
+impl std::ops::Deref for StartLock {
+    type Target = tokio::sync::Mutex<Starting>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// What starting the client works with.
+#[derive(Default)]
+struct Starting {
+    working: Option<WorkingDir>,
+    /// The kept state, once the client has started with it.
+    store: Option<Store>,
+    /// Whether the working folder holds the restored kept state and no
+    /// start from it has failed. When one fails, whichever call it fails
+    /// in starts again from nothing.
+    warm: bool,
+    /// Whether a start from nothing, made because the start from the kept
+    /// state failed, is in progress or was cut short. The folder then holds
+    /// neither the kept state nor that of a started client, and whether the
+    /// kept state was at fault is unknown.
+    over: bool,
+}
+
+impl Starting {
+    /// Seals what is worth keeping, once, and removes the working folder.
+    fn end(&mut self, quiet: bool) -> std::io::Result<()> {
+        self.forget_a_start_over_cut_short();
+        let saved = match (&mut self.store, &self.working) {
+            (Some(store), Some(working)) => seal_at_end(store, working.path(), quiet),
+            _ => Ok(()),
+        };
+        self.working = None;
+        self.store = None;
+        self.warm = false;
+        saved
+    }
+
+    /// Releases the folder and the state of a start from nothing that was
+    /// cut short, so nothing of it is sealed over the kept state and the
+    /// next start begins with the kept state again. A state has failed only
+    /// once a start from nothing has worked from beginning to end.
+    fn forget_a_start_over_cut_short(&mut self) {
+        if std::mem::take(&mut self.over) {
+            self.working = None;
+            self.store = None;
+            self.warm = false;
+        }
+    }
+}
+
+/// The working folder and kept state of a client that has started.
+struct Running {
+    working: WorkingDir,
+    store: Option<Store>,
+}
+
+impl Running {
+    /// Seals the state as it stands, unless it is what was sealed last.
+    fn seal_changed(&mut self) {
+        if let Some(store) = &mut self.store {
+            // A failed seal keeps the previous one; the next attempt may
+            // work.
+            let _ = store.save_changed(self.working.path());
+        }
+    }
+
+    /// Seals the state once more, and removes the working folder.
+    fn end(mut self, quiet: bool) -> std::io::Result<()> {
+        match &mut self.store {
+            Some(store) => seal_at_end(store, self.working.path(), quiet),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Seals the state in `work` as a client ends, if the client's tasks are
+/// `quiet`. Otherwise one of them may still be writing in the folder, so
+/// nothing is sealed, and the seal made while the client ran is kept.
+fn seal_at_end(store: &mut Store, work: &std::path::Path, quiet: bool) -> std::io::Result<()> {
+    if quiet {
+        store.save(work)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the Tor client's tasks had not stopped, so the state sealed while it ran is kept",
+        ))
+    }
+}
+
+/// How long after the client can build circuits its state is first sealed:
+/// after Arti has written down its guards, which it does once a minute.
+const FIRST_SEAL: Duration = Duration::from_secs(75);
+
+/// How often the state is checked for a change and sealed if it changed:
+/// its guards, which Arti writes down as they change.
+const SEAL_EVERY: Duration = Duration::from_mins(10);
+
+/// How long after a consensus is taken the state is sealed, so the
+/// microdescriptors fetched after it are included.
+const AFTER_CONSENSUS: Duration = Duration::from_secs(90);
+
+/// The crate's own connections to the relays, set up as the application
+/// asks.
+///
+/// The Tor network's directory lists public addresses. A bridge the
+/// application names may be at a loopback or local network address, and
+/// so may the address a transport's program gives for itself; on a private
+/// network, which a build with the feature can join, any relay may be. A
+/// connection to one of those is a direct connection that the application
+/// asked for through its configuration, and it passes through the gate
+/// like any other: reported as the exposure of its zone, the first time
+/// for each address, and refused if the session refuses that zone.
+struct OwnRelays {
+    setup: Option<RelaySetup>,
+    gate: crate::gate::Gate,
+    observer: Option<Observer>,
+    /// The private addresses already reported to the observer.
+    told: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
+}
+
+/// How many private relay addresses are remembered as reported before they
+/// are forgotten and reported again.
+const MOST_TOLD: usize = 256;
+
+impl OwnRelays {
+    fn new(config: &Config) -> Self {
+        Self {
+            // The application's code runs inside one of the Tor client's
+            // tasks. If it panics, that connection fails and the task
+            // carries on, as `RelaySetup::call` sees to.
+            setup: config.relay_setup.clone(),
+            gate: config.gate.clone(),
+            observer: config.observer.clone(),
+            told: Mutex::default(),
+        }
+    }
+
+    /// Admits a connection to `relay` if it is at a public address, or at
+    /// a private one the gate admits, and refuses it otherwise.
+    fn admit(&self, relay: std::net::SocketAddr) -> std::io::Result<()> {
+        // A relay of the directory, unlike a bridge, is not checked before
+        // the start: an address no connection can be made to would reach
+        // this machine or its network unseen by the gate.
+        if !crate::net::zone::is_destination(relay.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a relay at an address no connection can be made to",
+            ));
+        }
+        let Some(exposure) = Exposure::of(crate::net::zone::zone_of(relay)) else {
+            return Ok(());
+        };
+        let first = {
+            let mut told = crate::locked(&self.told);
+            if told.len() >= MOST_TOLD {
+                told.clear();
+            }
+            told.insert(relay)
+        };
+        self.gate
+            .admit(exposure, &crate::gate::Endpoint::Inet(relay), &|event| {
+                if first && let Some(observer) = &self.observer {
+                    observer.tell(&event);
+                }
+            })
+    }
+}
+
+impl ConnectRelay for OwnRelays {
+    fn connect(&self, relay: std::net::SocketAddr) -> RelayConnecting<'_> {
+        Box::pin(async move {
+            self.admit(relay)?;
+            crate::direct::relay(relay, self.setup.as_ref()).await
+        })
+    }
+}
+
+impl Session {
+    /// Creates a session as `config` describes. Nothing is created or
+    /// opened until the client is needed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::{Config, Keep, Session};
+    ///
+    /// let session = Session::new(Config::new("myapp").keep(Keep::Nothing))?;
+    /// # drop(session);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput`, holding an
+    /// [`ErrorKind::InvalidConfig`], if the configuration cannot be used:
+    /// an application name that is not a plain file name, a name given to
+    /// [`Config::resolve`](crate::Config::resolve) that the address book
+    /// cannot hold, a hosts file that is not named by a full path on this
+    /// machine, a private network without authorities, a pluggable
+    /// transport while the session refuses [`Exposure::Transport`] or
+    /// [`Exposure::Loopback`], a bridge that names a transport no
+    /// [`Transport`](crate::bridge::Transport) serves, or a bridge at a private
+    /// address the session refuses. These are checked without touching the
+    /// file system or the network. What only the system can tell, such as
+    /// whether a transport's program is safe to run, is checked when the
+    /// client starts.
+    pub fn new(mut config: Config) -> std::io::Result<Self> {
+        config.check()?;
+        // The keys move into the maps the session changes, which hold the
+        // only copy: a key removed or replaced leaves no copy behind.
+        let client_keys = std::mem::take(&mut config.client_keys);
+        let onion_keys = std::mem::take(&mut config.onion_keys);
+        Ok(Self {
+            shared: Arc::new_cyclic(|me| Shared {
+                me: me.clone(),
+                client: Mutex::default(),
+                begun: Mutex::default(),
+                ended: Mutex::default(),
+                running: Mutex::default(),
+                obsolete: AtomicBool::new(false),
+                starting: StartLock::default(),
+                stopped: AtomicBool::new(false),
+                names: Mutex::new(config.names.clone()),
+                keys: Mutex::new(
+                    client_keys
+                        .into_iter()
+                        .map(|key| (key.service().to_owned(), key))
+                        .collect(),
+                ),
+                onion_keys: Mutex::new(
+                    onion_keys
+                        .into_iter()
+                        .map(|key| (key.service().to_owned(), key))
+                        .collect(),
+                ),
+                listening: Mutex::default(),
+                dropped: Mutex::new(crate::net::udp::Admitted::new()),
+                config,
+            }),
+        })
+    }
+
+    /// Connects the session to the Tor network, if it has not connected, and
+    /// waits until connections through Tor can be made.
+    ///
+    /// This is optional: the first connection through Tor does the same. It
+    /// lets the application connect ahead of time and report how that went
+    /// before it needs a connection. The session's observer is told how the
+    /// start goes. Calls made while it starts wait for that start.
+    ///
+    /// A start that is cut short, such as by a timeout around it or around
+    /// the connection that began it, ends what it began (the Tor client's
+    /// tasks and connections) and leaves its working folder for the next
+    /// start to continue with. If a start from a kept state fails, the
+    /// client starts once more, cold, from nothing. The kept state is
+    /// discarded if that start works. It is left for the next run if that
+    /// start fails too, as when the Tor network cannot be reached, or if it
+    /// is cut short, in which case the next start begins from the kept
+    /// state again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error holding the crate's [`Error`]:
+    /// [`ErrorKind::WorkingDir`] if no working folder could be created,
+    /// [`ErrorKind::InvalidConfig`] if a pluggable transport's program is
+    /// not one to run, with the program as the error's endpoint, or if the
+    /// Tor client refused its configuration, [`ErrorKind::Failed`] if the
+    /// client could not be built on this machine, such as for want of a
+    /// thread or of its working folder, with the reason as the error's
+    /// source, [`ErrorKind::TorUnreachable`] if it was built but could not
+    /// reach the Tor network,
+    /// [`ErrorKind::Stopped`] if the session has stopped, or stopped while
+    /// the client started, and [`ErrorKind::Obsolete`] if the Tor network
+    /// requires what the build lacks. The next call tries again, in a fresh
+    /// folder, unless the session has stopped or the build is obsolete.
+    pub async fn start(&self) -> std::io::Result<()> {
+        self.net().start().await
+    }
+
+    /// Connects the session to the Tor network, blocking the current
+    /// thread, as [`Session::start`] does.
+    ///
+    /// This is for applications without an async runtime, which use the
+    /// types of [`blocking`](crate::net::blocking).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Session::start`] does, and if called from inside an
+    /// async runtime.
+    pub fn blocking_start(&self) -> std::io::Result<()> {
+        self.net().blocking_start()
+    }
+
+    /// Returns whether the session has connected to the Tor network and has
+    /// not stopped since.
+    ///
+    /// It stays true while the session is offline: it keeps trying on its
+    /// own, and [`Event::Offline`] and [`Event::Online`] report how it
+    /// goes.
+    pub fn is_started(&self) -> bool {
+        self.shared.started().is_some()
+    }
+
+    /// Gives `addresses` for `name` for the rest of the session, replacing
+    /// any given before, as [`Config::resolve`](crate::Config::resolve)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput`, holding an
+    /// [`ErrorKind::InvalidConfig`], for a name the address book cannot
+    /// hold, because no connection or lookup would ever find it there:
+    /// anything that is not a host name, an address, `localhost`, or an
+    /// onion address. Nothing is changed in that case.
+    pub fn resolve(
+        &self,
+        name: &str,
+        addresses: impl IntoIterator<Item = IpAddr>,
+    ) -> std::io::Result<()> {
+        // Collected before the names are locked: the iterator may call
+        // this session itself.
+        let addresses = addresses.into_iter().collect();
+        self.shared
+            .names()
+            .add(name, addresses)
+            .map_err(|why| Error::invalid_config(why).into())
+    }
+
+    /// Forgets the addresses given for `name`: a connection to it then goes
+    /// to the hosts file, if one is read, or to Tor.
+    pub fn forget_name(&self, name: &str) {
+        self.shared.names().forget(name);
+    }
+
+    /// Drops every path the session has built through the Tor network (its
+    /// circuits), the ones kept for a host's exit included, so the next
+    /// connections go on new ones.
+    ///
+    /// This is optional. An application gains by it when it retries after
+    /// a failure that another path may avoid, such as
+    /// [`ErrorKind::ExitRefused`], or when it wants its next connections on
+    /// circuits apart from those before. A new circuit is chosen afresh, so
+    /// it may pass through the same relays as an old one; streams already
+    /// open keep their circuits until they end.
+    pub fn renew_circuits(&self) {
+        if let Some(client) = self.shared.started() {
+            client.renew_circuits();
+        }
+    }
+
+    /// Returns the network of this session: connections, listeners and
+    /// datagram sockets in the shape Rust networking code expects, through
+    /// Tor, or directly to private addresses as the exposure gate admits.
+    ///
+    /// It shares the session's client, and starts it when a connection
+    /// first needs it.
+    pub fn net(&self) -> Net {
+        Net::new(Arc::clone(&self.shared))
+    }
+
+    /// Adds the client key for an onion service that requires client
+    /// authorization, replacing any for its service, for the rest of the
+    /// session.
+    ///
+    /// It takes effect at once if the client is running, or when it
+    /// starts. It is held in memory only. Adding the same key again does
+    /// nothing, so a caller may add its key before each connection.
+    ///
+    /// This returns a `Result`, unlike [`Session::add_onion_key`], because
+    /// a client key goes into the running client's key store at once.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the running client's key store rejects it. The error holds
+    /// the crate's [`Error`].
+    pub fn add_client_key(&self, key: crate::onion::ClientKey) -> std::io::Result<()> {
+        self.shared.add_client_key(key).map_err(Into::into)
+    }
+
+    /// Removes the key of the onion service `address`, with or without
+    /// `.onion`: new connections to it are made without it.
+    ///
+    /// A descriptor the client read with the key, and the circuits it
+    /// built, may remain until they expire.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the running client's key store rejects the removal. The
+    /// error holds the crate's [`Error`].
+    pub fn remove_client_key(&self, address: &str) -> std::io::Result<()> {
+        self.shared.remove_client_key(address).map_err(Into::into)
+    }
+
+    /// Gives the session `key` for the rest of the session, so a listener
+    /// can be bound to the onion address it owns, as
+    /// [`Config::onion_key`](crate::Config::onion_key) does.
+    ///
+    /// This cannot fail, unlike [`Session::add_client_key`], because an
+    /// onion key reaches the client only when a listener is bound to its
+    /// address. For the same reason, a key given again with other clients
+    /// or defences, while its address is listened on, takes effect only
+    /// once every listener on the address has been dropped and a new one is
+    /// bound. [`Session::set_onion_clients`] replaces the clients of an
+    /// address while it is listened on.
+    pub fn add_onion_key(&self, key: crate::onion::OnionKey) {
+        self.shared.add_onion_key(key);
+    }
+
+    /// Takes back the key of the onion address `address`: no new listener
+    /// can be bound there. Existing listeners continue until dropped.
+    ///
+    /// This cannot fail, as [`Session::add_onion_key`] explains.
+    pub fn remove_onion_key(&self, address: &str) {
+        self.shared.remove_onion_key(address);
+    }
+
+    /// Replaces the clients that the onion address `address`, with or
+    /// without `.onion`, admits with `clients`, whether or not it is being
+    /// listened on, without the address going away.
+    ///
+    /// The clients an address admits decide who can discover it: its
+    /// descriptor, which says how to reach it, can be read only with a
+    /// client's key. While the address is listened on, a new descriptor is
+    /// published for the new clients, at most once a minute, and replaces
+    /// the old one on the directories within moments. The address keeps its
+    /// introduction points and stays reachable throughout, and the
+    /// connections already made to it, whoever made them, continue.
+    ///
+    /// A client whose key is removed can no longer read a new descriptor,
+    /// but it may still reach the address for as long as it holds what it
+    /// learned before: a descriptor stays valid for up to three hours, and
+    /// its introduction points serve the address until they are replaced,
+    /// which can take longer. The keys decide who can find an address, not
+    /// who may use it: an application that must turn such a client away
+    /// does so in its own protocol, for example by checking who is at the
+    /// other end of each connection.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `io::ErrorKind::AddrNotAvailable` if the session has no
+    /// key for `address`, and with the crate's
+    /// [`ErrorKind::InvalidClients`] if `clients` is empty or holds more
+    /// than [`MAX_CLIENTS`](crate::onion::MAX_CLIENTS). An address that
+    /// admits any client is opened to only the named ones, but no call
+    /// turns one that admits named clients into one that admits any: for
+    /// that, give the key again without clients and bind its listeners
+    /// anew. Fails with [`ErrorKind::Failed`] if the Tor client refuses the
+    /// new clients; the address then admits the clients it did before.
+    pub fn set_onion_clients(
+        &self,
+        address: &str,
+        clients: impl IntoIterator<Item = crate::onion::ClientPublicKey>,
+    ) -> std::io::Result<()> {
+        let mut unique = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for client in clients {
+            if seen.insert(client.public) {
+                // One more than may be admitted is enough to refuse them.
+                if unique.len() > crate::onion::MAX_CLIENTS {
+                    break;
+                }
+                unique.push(client);
+            }
+        }
+        self.shared.set_onion_clients(address, unique)
+    }
+
+    /// Sets whether the descriptor of the onion address `address`, with or
+    /// without `.onion`, is published, keeping the address running either
+    /// way.
+    ///
+    /// An address is published by default. With `false`, the Tor client
+    /// stops uploading its descriptor, at once if it is listened on, and a
+    /// listener bound to it later starts without publishing it. Its
+    /// introduction points stay up, its listeners keep accepting, and the
+    /// connections already made to it continue; only new clients can no
+    /// longer find it. A descriptor already uploaded is not withdrawn, since
+    /// Tor has no way to: it stays on the directories, and a client that
+    /// read it can reach the address, until it expires, within three hours.
+    /// With `true`, a new descriptor is uploaded, at most a minute after the
+    /// last upload, as [`Session::set_onion_clients`] does for new clients.
+    ///
+    /// While the address is not published, [`TcpListener::reachable`]
+    /// waits, and an address that was reachable is reported with
+    /// [`Event::Unreachable`]; [`Event::Reachable`] follows once it is
+    /// published again. The setting holds for the key the session has and
+    /// for the address while it runs, with the clients it runs with. A key
+    /// given again with [`Session::add_onion_key`] is published once its
+    /// address is bound anew.
+    ///
+    /// [`TcpListener::reachable`]: crate::net::TcpListener::reachable
+    ///
+    /// # Errors
+    ///
+    /// Fails with `io::ErrorKind::AddrNotAvailable` if the session has no
+    /// key for `address`, and with [`ErrorKind::Failed`] if the Tor client
+    /// refuses the change; the address is then published as it was.
+    pub fn set_onion_published(&self, address: &str, published: bool) -> std::io::Result<()> {
+        self.shared.set_onion_published(address, published)
+    }
+
+    /// Returns the clients that the onion address `address`, with or
+    /// without `.onion`, admits, or `None` if the session has no key for
+    /// it. An empty list means it admits any client.
+    ///
+    /// These are the clients the address is published for, or will be once
+    /// a new descriptor is uploaded, as [`Session::set_onion_clients`]
+    /// explains. While the address is listened on, they are the clients it
+    /// runs with: a key given again with [`Session::add_onion_key`] takes
+    /// effect only once the address is bound anew.
+    pub fn onion_clients(&self, address: &str) -> Option<Vec<crate::onion::ClientPublicKey>> {
+        self.shared.onion_clients(address)
+    }
+
+    /// Returns the onion key the application keeps under `label`, creating
+    /// it the first time and keeping it from then on, so the onion address
+    /// it owns stays the application's from run to run.
+    ///
+    /// The key is not given to the session: [`Session::add_onion_key`] does
+    /// that, with the clients it admits, if any. A kept key is sealed in a
+    /// file beside the Tor state, under a key derived from this user and
+    /// this machine, and does not expire. It does not open for another
+    /// user or on a machine with another identifier, but anyone who can
+    /// read the user's files can open it. A system with no machine
+    /// identifier gives none to the key, as the repository's
+    /// [`docs/STATE.md`](https://github.com/veiledproject/underneath/blob/main/docs/STATE.md)
+    /// explains. [`purge`](crate::purge) wipes it along with the state.
+    ///
+    /// Only the secret is kept, not the clients the address admits or its
+    /// defences. The application keeps those itself, for example with
+    /// [`ClientPublicKey::write_file`](crate::onion::ClientPublicKey::write_file)
+    /// and [`ClientPublicKey::read_dir`](crate::onion::ClientPublicKey::read_dir),
+    /// and gives them to the key on each run.
+    ///
+    /// The file is in the user's cache folder, which the system, a cleaner
+    /// or the user may empty, and which backups commonly skip. A key lost
+    /// with it cannot be recovered, and the next call creates a new key for
+    /// a new address. The file stops opening if the user's name in the
+    /// environment or the machine's identifier changes, as on a freshly
+    /// installed system. For an address that must last, write the key out
+    /// with [`OnionKey::write_service_dir`](crate::onion::OnionKey::write_service_dir),
+    /// keep it somewhere safe, and read it with
+    /// [`OnionKey::read_service_dir`](crate::onion::OnionKey::read_service_dir).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::Unsupported` if the session keeps nothing
+    /// between runs, as with [`Keep::Nothing`](crate::Keep::Nothing) or on
+    /// a private network (so the key of a public network address is never
+    /// published on a test network), or if no folder to keep keys in is
+    /// known on the system. Returns `io::ErrorKind::InvalidData` if the kept
+    /// keys exist but cannot be opened, as on another machine, which is
+    /// never treated as there being none. Returns
+    /// `io::ErrorKind::InvalidInput` for a label that is empty or longer
+    /// than 255 bytes, `io::ErrorKind::QuotaExceeded` for a new label when
+    /// 64 keys are kept already, and `io::ErrorKind::Other` if the machine's
+    /// identifier cannot be read on this run. Also returns any error from
+    /// the system.
+    pub fn keep_onion_key(&self, label: &str) -> std::io::Result<crate::onion::OnionKey> {
+        self.shared.kept_keys()?.get_or_make(label)
+    }
+
+    /// Wipes the onion key kept under `label`, if any, and takes it back
+    /// from the session, as [`Session::remove_onion_key`] does. The address
+    /// it owned is lost for good.
+    ///
+    /// The file that held the key is overwritten if it was the last key
+    /// kept, or once the file replacing it is on disk, which the system can
+    /// confirm on Unix but not on Windows.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Session::keep_onion_key`], except that no key is too
+    /// many to wipe.
+    pub fn wipe_onion_key(&self, label: &str) -> std::io::Result<()> {
+        if let Some(key) = self.shared.kept_keys()?.forget(label)? {
+            self.shared.remove_onion_key(key.service());
+        }
+        Ok(())
+    }
+
+    /// Stops the client at once, for every handle on the session.
+    ///
+    /// Its tasks end, and every stream through Tor with them; a connection
+    /// or lookup through Tor in progress fails. Nothing starts the client
+    /// again: a later call that needs it fails with [`ErrorKind::Stopped`].
+    /// A start in progress is ended too, along with what it had begun of
+    /// the client: the call that made it fails with [`ErrorKind::Stopped`]
+    /// and ends the session as [`Session::close`] does. Direct connections
+    /// continue, as the gate admits them.
+    pub fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.shared.end_client(false);
+    }
+
+    /// Ends the session: stops the client, if [`Session::stop`] has not,
+    /// seals what is worth keeping of the working folder into the kept
+    /// state, as [`Keep`](crate::Keep) asks, and removes the folder.
+    /// Remaining handles can make no connection through Tor. A second call
+    /// seals nothing more.
+    ///
+    /// Sealing reads and writes files and waits for the disk, so this call
+    /// blocks. From async code, call it on a thread of its own, for example
+    /// with `std::thread::spawn` on a clone of the session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the state could not be sealed; the next run starts from the
+    /// state last sealed while the client ran, or cold. Returns
+    /// `io::ErrorKind::ResourceBusy` if a call that was starting the client
+    /// has not yet returned: the start is ended, this call seals nothing,
+    /// and that call removes the folder as it fails. The kept state stays as
+    /// it was.
+    pub fn close(&self) -> std::io::Result<()> {
+        self.stop();
+        self.shared.end()
+    }
+}
+
+impl Shared {
+    /// Seals what is worth keeping, once, and removes the working folder.
+    ///
+    /// The tasks of an ended client stop where they next wait, and one in
+    /// the middle of writing a file finishes that first, so they are
+    /// waited for before the folder is sealed and removed: otherwise one
+    /// could write into the folder as it is removed and leave it behind,
+    /// or change what is being sealed.
+    fn end(&self) -> std::io::Result<()> {
+        let quiet = self.wait_for_ended();
+        let Ok(mut starting) = self.starting.try_lock() else {
+            // A start is in progress and working in the folder. The session
+            // has stopped, so that start ends it.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "the client is still starting: its state is sealed as that start ends",
+            ));
+        };
+        let left = starting.end(quiet);
+        let running = crate::locked(&self.running).take();
+        let ended = running.map_or(Ok(()), |running| running.end(quiet));
+        left.and(ended)
+    }
+
+    /// Waits for the tasks of the clients ended since the folder was last
+    /// sealed and removed, as [`Shared::end`] says why.
+    ///
+    /// Returns whether they all stopped in time.
+    fn wait_for_ended(&self) -> bool {
+        let ended = std::mem::take(&mut *crate::locked(&self.ended));
+        // Each is waited for, even after one that did not stop.
+        ended.iter().filter(|ender| !ender.wait()).count() == 0
+    }
+
+    /// Returns the pluggable transports the session is given. A handle that
+    /// refuses [`Exposure::Transport`] checks these, and whether the client
+    /// has started, before it starts the client.
+    pub(crate) fn transports(&self) -> &[crate::bridge::Transport] {
+        &self.config.transports
+    }
+
+    /// Returns the bridges the session is given, which a handle checks as
+    /// it checks the transports.
+    pub(crate) fn bridges(&self) -> &[crate::bridge::Bridge] {
+        &self.config.bridges
+    }
+
+    /// Returns what the client exposes on a private Tor network, which a
+    /// handle checks as it checks the transports: its authorities are
+    /// reached directly, and so may be any of its relays, at addresses no
+    /// one can tell ahead. So a handle that refuses loopback or the local
+    /// network uses no client of a private network at all.
+    #[cfg_attr(
+        not(feature = "private-network"),
+        expect(
+            clippy::unused_self,
+            reason = "only a private network's session has any"
+        )
+    )]
+    pub(crate) fn private_network_exposures(&self) -> Vec<(Exposure, crate::gate::Endpoint)> {
+        #[cfg(feature = "private-network")]
+        if let Some(authorities) = &self.config.network
+            && let Some(first) = authorities.first()
+        {
+            let at = crate::gate::Endpoint::Inet(first.addr());
+            return vec![
+                (Exposure::Loopback, at.clone()),
+                (Exposure::LocalNetwork, at),
+            ];
+        }
+        Vec::new()
+    }
+
+    /// Checks whether the client can be started with the pluggable
+    /// transports it is given, and returns what the gate has to report
+    /// about them.
+    ///
+    /// Each transport must be admitted by the gate and its program safe to
+    /// run. What the configuration alone shows is checked by
+    /// [`Config::check`].
+    fn admit_ways(&self) -> Result<Vec<Event>, Error> {
+        use crate::gate::Endpoint;
+        // Each transport's program reaches the network itself, once the
+        // client starts it.
+        let told = Mutex::new(Vec::new());
+        for transport in self.transports() {
+            let program = Endpoint::Program(transport.program().to_owned());
+            self.config
+                .gate
+                .admit(Exposure::Transport, &program, &|event| {
+                    crate::locked(&told).push(event);
+                })
+                .map_err(|_| Error::at(ErrorKind::Refused(Exposure::Transport), program.clone()))?;
+            // The Tor client runs it as the user, with everything the
+            // process may do, so it must be a program that no other user
+            // could have put there or can change before it runs.
+            crate::arti::check_program(transport.program()).map_err(|why| {
+                Error::io(
+                    ErrorKind::InvalidConfig,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("the transport's program is not one to run: {why}"),
+                    ),
+                )
+                .concerning(program.clone())
+            })?;
+        }
+        // A bridge at a private address that a transport's program reaches
+        // is connected to by the program, which the gate cannot see; it is
+        // admitted and reported as the transport is.
+        for bridge in &self.config.bridges {
+            if bridge.transport().is_none() {
+                continue;
+            }
+            if let Some(exposure) = Exposure::of(crate::net::zone::zone_of(bridge.addr())) {
+                let at = Endpoint::Inet(bridge.addr());
+                self.config
+                    .gate
+                    .admit(exposure, &at, &|event| crate::locked(&told).push(event))
+                    .map_err(|_| Error::at(ErrorKind::Refused(exposure), at.clone()))?;
+            }
+        }
+        Ok(told
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Ends the running client, if any, and whatever a start in progress has
+    /// begun of one: its tasks end now, whoever still holds it. `obsolete`
+    /// says the network requires what the build lacks, which is then the
+    /// error for everything waiting on the client.
+    fn end_client(&self, obsolete: bool) {
+        if let Some(client) = crate::locked(&self.client).take() {
+            if obsolete {
+                client.tor.end_obsolete();
+            } else {
+                client.tor.end();
+            }
+            crate::locked(&self.ended).push(client.tor.ender());
+        }
+        if let Some(begun) = crate::locked(&self.begun).take() {
+            begun.end();
+            crate::locked(&self.ended).push(begun);
+        }
+    }
+
+    /// Records the means of ending the client that a start has begun, for
+    /// [`Shared::end_client`] to find. If a stop came first and found
+    /// nothing, the start is ended here instead.
+    fn began(&self, ender: crate::arti::Ender) {
+        // A start that failed leaves what it had begun here. Its tasks are
+        // ended now, and waited for with the rest when the session ends,
+        // rather than forgotten while they may still write.
+        if let Some(earlier) = crate::locked(&self.begun).replace(ender) {
+            earlier.end();
+            crate::locked(&self.ended).push(earlier);
+        }
+        if (self.stopped.load(Ordering::SeqCst) || self.obsolete.load(Ordering::SeqCst))
+            && let Some(begun) = crate::locked(&self.begun).take()
+        {
+            begun.end();
+        }
+    }
+
+    /// Handles the network requiring `lacking`, which the build lacks: the
+    /// client ends, its state is sealed, and nothing reaches Tor again.
+    fn become_obsolete(&self, lacking: String) {
+        if self.obsolete.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.end_client(true);
+        if let Some(running) = crate::locked(&self.running).as_mut() {
+            running.seal_changed();
+        }
+        self.report(&Event::Obsolete { lacking });
+    }
+
+    /// Seals the running client's state, if it changed.
+    fn seal_running(&self) {
+        if let Some(running) = crate::locked(&self.running).as_mut() {
+            running.seal_changed();
+        }
+    }
+
+    /// Returns the onion keys the application keeps, unless it keeps
+    /// nothing.
+    pub(crate) fn kept_keys(&self) -> std::io::Result<crate::state::Keys> {
+        // A private network's authorities learn every address published on
+        // it, so the kept keys are those of public network addresses only.
+        if self.config.on_private_network() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a session on a private network keeps nothing between runs, onion keys included",
+            ));
+        }
+        if self.config.keep == crate::Keep::Nothing {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this session keeps nothing between runs, onion keys included",
+            ));
+        }
+        crate::state::Keys::of(&self.config.application)
+    }
+
+    /// Gives the session `key`, so a listener can be bound to its onion
+    /// address.
+    pub(crate) fn add_onion_key(&self, key: crate::onion::OnionKey) {
+        crate::locked(&self.onion_keys).insert(key.service().to_owned(), key);
+    }
+
+    /// Takes back the key of an onion address: no new listener can be bound
+    /// there. Existing listeners continue.
+    pub(crate) fn remove_onion_key(&self, address: &str) {
+        let address = address.to_ascii_lowercase();
+        crate::locked(&self.onion_keys).remove(address.trim_end_matches(".onion"));
+    }
+
+    /// Replaces the clients an onion address admits, on its running
+    /// listeners first and then on its key, so a failure changes nothing.
+    pub(crate) fn set_onion_clients(
+        &self,
+        address: &str,
+        clients: Vec<crate::onion::ClientPublicKey>,
+    ) -> std::io::Result<()> {
+        let address = address.to_ascii_lowercase();
+        let service = address.trim_end_matches(".onion");
+        if clients.is_empty() || clients.len() > crate::onion::MAX_CLIENTS {
+            return Err(Error::new(ErrorKind::InvalidClients).into());
+        }
+        // Both are held throughout, in the order a listener takes them when
+        // it starts the address, so it starts either before this, and is
+        // changed here, or after, with the new clients.
+        let listened = crate::locked(&self.listening);
+        let mut keys = crate::locked(&self.onion_keys);
+        let Some(key) = keys.get_mut(service) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "{service}.onion is not an address of this session's: no key for it was given"
+                ),
+            ));
+        };
+        let running = listened.running.get(service).and_then(Weak::upgrade);
+        if let Some(listening) = running {
+            let public: Vec<[u8; 32]> = clients.iter().map(|client| client.public).collect();
+            listening.admit(&public, listening.admits().1)?;
+        }
+        key.set_clients(clients);
+        Ok(())
+    }
+
+    pub(crate) fn set_onion_published(
+        &self,
+        address: &str,
+        published: bool,
+    ) -> std::io::Result<()> {
+        let address = address.to_ascii_lowercase();
+        let service = address.trim_end_matches(".onion");
+        // Held in the same order as in `set_onion_clients`, for the same
+        // reason.
+        let listened = crate::locked(&self.listening);
+        let mut keys = crate::locked(&self.onion_keys);
+        let Some(key) = keys.get_mut(service) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "{service}.onion is not an address of this session's: no key for it was given"
+                ),
+            ));
+        };
+        let running = listened.running.get(service).and_then(Weak::upgrade);
+        // The running address keeps the clients it runs with: a key given
+        // again since it was launched takes effect only when it is bound
+        // anew.
+        if let Some(listening) = running {
+            listening.admit(&listening.admits().0, published)?;
+        }
+        key.set_published(published);
+        Ok(())
+    }
+
+    /// Returns the clients an onion address admits, if the session has its
+    /// key.
+    pub(crate) fn onion_clients(
+        &self,
+        address: &str,
+    ) -> Option<Vec<crate::onion::ClientPublicKey>> {
+        let address = address.to_ascii_lowercase();
+        let service = address.trim_end_matches(".onion");
+        let listened = crate::locked(&self.listening);
+        let keys = crate::locked(&self.onion_keys);
+        let key = keys.get(service)?;
+        // While the address runs, the clients it runs with; a key given
+        // again takes effect only when it is bound anew.
+        match listened.running.get(service).and_then(Weak::upgrade) {
+            Some(listening) => Some(
+                listening
+                    .admits()
+                    .0
+                    .into_iter()
+                    .map(crate::onion::ClientPublicKey::from_bytes)
+                    .collect(),
+            ),
+            None => Some(key.clients().to_vec()),
+        }
+    }
+
+    /// Starts listening on `addr`, an onion address and port of the
+    /// session: its key is given, the client started, and the address
+    /// listened on if no other port of it already is.
+    pub(crate) async fn listen_onion(
+        &self,
+        own: Option<Observer>,
+        addr: crate::onion::OnionAddr,
+    ) -> std::io::Result<OnionIncoming> {
+        let host = addr.host();
+        let service = host.trim_end_matches(".onion");
+        let key = crate::locked(&self.onion_keys)
+            .get(service)
+            .cloned()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("{host} is not an address of this session's: no key for it was given"),
+                )
+            })?;
+        let client = self
+            .client(&mut |event| {
+                if let Some(own) = &own {
+                    own.tell(&event);
+                }
+            })
+            .await
+            .map_err(std::io::Error::from)?;
+        let listening = self.launch_or_join(service, key, &client, own.as_ref())?;
+        let (sender, streams) = tokio::sync::mpsc::channel(64);
+        if !listening.ports().add(addr.port(), sender) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{addr} has a listener already"),
+            ));
+        }
+        Ok(OnionIncoming {
+            streams: Streams::new(streams),
+            addr,
+            listening,
+        })
+    }
+
+    /// Returns the address's running listening if it has one, and launches
+    /// it otherwise, under a name never given out before.
+    fn launch_or_join(
+        &self,
+        service: &str,
+        key: crate::onion::OnionKey,
+        client: &Arc<Client>,
+        own: Option<&Observer>,
+    ) -> Result<Arc<crate::arti::Listening>, Error> {
+        // No observer is told anything while this is held: the address
+        // reports its reachability from a task of its own.
+        let mut listened = crate::locked(&self.listening);
+        let running = listened
+            .running
+            .get(service)
+            .and_then(Weak::upgrade)
+            .filter(|listening| !listening.ports().is_closed());
+        if let Some(listening) = running {
+            Ok(listening)
+        } else {
+            listened.named += 1;
+            let name = format!("o{}", listened.named);
+            let address = key.address().to_owned();
+            let observers = [own.cloned(), self.config.observer.clone()];
+            let reached: Box<dyn Fn(bool) + Send + Sync> = Box::new(move |reachable| {
+                let address = address.clone();
+                let event = if reachable {
+                    Event::Reachable { address }
+                } else {
+                    Event::Unreachable { address }
+                };
+                for observer in observers.iter().flatten() {
+                    observer.tell(&event);
+                }
+            });
+            // The clients may have been replaced since the key was
+            // taken above.
+            let key = crate::locked(&self.onion_keys)
+                .get(service)
+                .cloned()
+                .unwrap_or(key);
+            if key.clients().len() > crate::onion::MAX_CLIENTS {
+                return Err(Error::new(ErrorKind::InvalidClients));
+            }
+            let listening = Arc::new(client.tor.listen(&name, &key, reached)?);
+            listened
+                .running
+                .insert(service.to_owned(), Arc::downgrade(&listening));
+            Ok(listening)
+        }
+    }
+
+    pub(crate) fn add_client_key(&self, key: crate::onion::ClientKey) -> Result<(), Error> {
+        // Held until the client has the key too. A client that starts in
+        // the meantime is put in place with the keys locked, so it either
+        // takes this key from them or is found here.
+        let mut keys = crate::locked(&self.keys);
+        if let Some(client) = self.started() {
+            client.tor.insert_key(&key)?;
+        }
+        keys.insert(key.service().to_owned(), key);
+        Ok(())
+    }
+
+    pub(crate) fn remove_client_key(&self, service: &str) -> Result<(), Error> {
+        let service = service.to_ascii_lowercase();
+        let service = service.trim_end_matches(".onion");
+        let mut keys = crate::locked(&self.keys);
+        keys.remove(service);
+        match self.started() {
+            Some(client) => client.tor.remove_key(service),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the addresses the application gives for names.
+    pub(crate) fn names(&self) -> std::sync::MutexGuard<'_, crate::names::Names> {
+        crate::locked(&self.names)
+    }
+
+    /// Reports `event` to the configuration's observer.
+    pub(crate) fn report(&self, event: &Event) {
+        if let Some(observer) = &self.config.observer {
+            observer.tell(event);
+        }
+    }
+
+    /// Returns whether traffic dropped from `from` should be reported: if
+    /// the source is new and the report budget is not spent.
+    pub(crate) fn should_report_drop(&self, from: std::net::SocketAddr) -> bool {
+        crate::locked(&self.dropped).note(crate::net::udp::host_of(from), std::time::Instant::now())
+    }
+
+    /// Returns the exposure gate.
+    pub(crate) fn gate(&self) -> &crate::gate::Gate {
+        &self.config.gate
+    }
+
+    pub(crate) fn started(&self) -> Option<Arc<Client>> {
+        crate::locked(&self.client).clone()
+    }
+
+    /// Fails if the client may not be started: once the session has stopped
+    /// or the network requires what the build lacks.
+    fn may_start(&self) -> Result<(), Error> {
+        if self.obsolete.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Obsolete));
+        }
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Stopped));
+        }
+        Ok(())
+    }
+
+    /// Returns the error for a client that has ended under a listener or a
+    /// call that waited on it: the session has stopped, the network
+    /// requires what the build lacks, or else the client could not go on.
+    pub(crate) fn ended(&self) -> Error {
+        self.may_start()
+            .err()
+            .unwrap_or_else(|| Error::new(ErrorKind::TorUnreachable))
+    }
+
+    /// Returns the client, starting it the first time and reporting how the
+    /// start goes to `events`. It is generic so that its future can be sent
+    /// between threads whenever `events` can.
+    pub(crate) async fn client<E: FnMut(Event) + ?Sized>(
+        &self,
+        events: &mut E,
+    ) -> Result<Arc<Client>, Error> {
+        if let Some(client) = self.started() {
+            return Ok(client);
+        }
+        self.may_start()?;
+        let mut starting = self.starting.lock().await;
+        // Another caller may have started it in the meantime, or the
+        // session may have stopped while this one waited its turn. A start
+        // in progress then was ended, and this call must not make another.
+        if let Some(client) = self.started() {
+            return Ok(client);
+        }
+        self.may_start()?;
+        let mut both = |event: Event| {
+            self.report(&event);
+            // The caller's own observer: if it panics, the panic is
+            // contained, as with the session's.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| events(event)));
+        };
+        let started = self.start(&mut starting, &mut both).await;
+        let client = match started {
+            Ok(tor) => Arc::new(Client { tor }),
+            Err(error) if error.kind() == ErrorKind::Obsolete => {
+                // The network, not the state, is the cause: the state stays,
+                // and no start is tried again.
+                self.obsolete.store(true, Ordering::SeqCst);
+                let quiet = self.wait_for_ended();
+                let _ = starting.end(quiet);
+                return Err(error);
+            }
+            Err(error) => {
+                if self.stopped.load(Ordering::SeqCst) {
+                    // Stopped while starting: the session ends here, since
+                    // nothing else could end it while the start held its
+                    // folder. Whatever the start failed with, the stop is
+                    // why.
+                    let quiet = self.wait_for_ended();
+                    let _ = starting.end(quiet);
+                    return Err(Error::new(ErrorKind::Stopped));
+                }
+                return Err(error);
+            }
+        };
+        let client = self.take_in(&mut starting, client)?;
+        // Told only once the client is in place, so an observer that asks
+        // the session finds it started, and a stop can no longer undo it.
+        both(Event::Ready);
+        if let Some(lacking) = client.tor.lacking_protocols() {
+            // News of the whole session, not of the call that started it.
+            self.report(&Event::Outdated { lacking });
+        }
+        Ok(client)
+    }
+
+    /// Puts `client`, which has started, in place with the client
+    /// authorization keys the session holds.
+    ///
+    /// If the session has stopped in the meantime, or the network has come
+    /// to require what the build lacks, the client is dropped instead and
+    /// the session ends here.
+    fn take_in(&self, starting: &mut Starting, client: Arc<Client>) -> Result<Arc<Client>, Error> {
+        {
+            // The keys stay locked from before the client has them until it
+            // is in place: a key added or removed in the meantime waits, and
+            // then finds the client there.
+            let keys = crate::locked(&self.keys);
+            for key in keys.values() {
+                // Each key was parsed as a valid onion address and 32 bytes,
+                // so Arti has no reason to reject it. A key it did reject
+                // would leave that service unreachable, which is reported
+                // when the service is reached.
+                let _ = client.tor.insert_key(key);
+            }
+            // Checked with the client's place locked, because a stop sets
+            // it before it empties that place: no client outlasts a stop.
+            let mut place = crate::locked(&self.client);
+            if self.may_start().is_ok() {
+                *place = Some(Arc::clone(&client));
+                // What ends the start is what ends the client, which is
+                // found in its place from here on.
+                *crate::locked(&self.begun) = None;
+                if let (Some(working), store) = (starting.working.take(), starting.store.take()) {
+                    *crate::locked(&self.running) = Some(Running { working, store });
+                }
+                starting.warm = false;
+                // On the client's runtime, whatever polls this.
+                client
+                    .tor
+                    .spawn_beside(keep(self.me.clone(), client.tor.changes()));
+                return Ok(client);
+            }
+        }
+        // Stopped while it started: the client is dropped and the session
+        // ends here, since nothing else could end it while the start held
+        // its folder. Its tasks end with it, and are waited for before the
+        // folder goes.
+        let ender = client.tor.ender();
+        drop(client);
+        let quiet = ender.wait();
+        let quiet = self.wait_for_ended() && quiet;
+        let _ = starting.end(quiet);
+        Err(self.ended())
+    }
+
+    async fn start<E: FnMut(Event)>(
+        &self,
+        starting: &mut Starting,
+        events: &mut E,
+    ) -> Result<Tor, Error> {
+        // Checked by `Session::new` already: a second line of defence.
+        self.config.check()?;
+        let admitted = self.admit_ways()?;
+        events(Event::Starting);
+        for event in admitted {
+            events(event);
+        }
+        // A start from nothing that was cut short found nothing out, so
+        // this one begins where that one's call did, with the kept state.
+        starting.forget_a_start_over_cut_short();
+        // The store is opened before the folder is taken: a call cut short
+        // while it waits for the machine's identifier then leaves no folder
+        // that the next call would take for one the state was restored
+        // into.
+        if starting.store.is_none() {
+            // A private network's state is kept under a name of its own,
+            // and never replaces the public network's.
+            let (name, keep) = match self.config.state_name() {
+                Some(name) => (name, self.config.keep),
+                None => (self.config.application.clone(), crate::Keep::Nothing),
+            };
+            if keep != crate::Keep::Nothing {
+                // The first call in a process may run a system program to
+                // learn which machine this is and wait for it, so not on a
+                // thread that other tasks need.
+                if let Ok(runtime) = crate::runtime::own() {
+                    let _ = runtime.spawn_blocking(crate::state::know_the_machine).await;
+                }
+            }
+            starting.store = Store::open_or_why(&name, keep).unwrap_or_else(|_| {
+                events(Event::StateNotKept);
+                None
+            });
+        }
+        // A folder kept from a start that was cut short already has the
+        // state in it.
+        let fresh = starting.working.is_none();
+        let working = match starting.working.take() {
+            Some(working) => working,
+            None => WorkingDir::create(&self.config.application)
+                .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?,
+        };
+        // The folder belongs to the session while the client starts; a
+        // start that is cut short leaves it for the next.
+        let dir = starting.working.insert(working).path().to_owned();
+        let restored = match &mut starting.store {
+            Some(store) if fresh => store.restore(&dir),
+            _ => Restored::Nothing,
+        };
+        match restored {
+            Restored::Warm => starting.warm = true,
+            Restored::Nothing => {}
+        }
+        let relays: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
+        // The means of ending each client this start begins is kept where
+        // a stop can find it.
+        let begun = |ender| self.began(ender);
+        let begun: &(dyn Fn(crate::arti::Ender) + Sync) = &begun;
+        let ways = crate::arti::Ways {
+            bridges: &self.config.bridges,
+            transports: &self.config.transports,
+            #[cfg(feature = "private-network")]
+            network: self.config.network.as_deref(),
+        };
+        let mut started = Tor::start(&dir, Arc::clone(&relays), ways, begun).await;
+        if started
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::Obsolete)
+            && starting.warm
+            && self.may_start().is_ok()
+            && let Some(store) = &mut starting.store
+        {
+            // Arti could not start with the kept state. A start from
+            // nothing, if not cut short, shows whether the state was why.
+            starting.warm = false;
+            starting.over = true;
+            // The failed client's tasks are waited for, briefly, before its
+            // folder is emptied for the next: one still running could write
+            // into it. If one is, the next start takes a fresh folder, and
+            // the old one goes with it.
+            let quiet = crate::locked(&self.begun)
+                .clone()
+                .is_none_or(|ender| ender.wait());
+            let dir = if quiet {
+                dir.clone()
+            } else {
+                let fresh = WorkingDir::create(&self.config.application)
+                    .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
+                starting.working.insert(fresh).path().to_owned()
+            };
+            started = store
+                .start_over(&dir, || Tor::start(&dir, relays, ways, begun))
+                .await;
+            starting.over = false;
+            if started.is_ok() && store.take_discarded() {
+                events(Event::StateDiscarded);
+            }
+        }
+        match started {
+            Ok(tor) => {
+                starting.warm = false;
+                // A kept state that did not open is shown to have failed
+                // only now that a start without it has worked: it is
+                // discarded, and this run's state takes its place.
+                if let Some(store) = &mut starting.store {
+                    if store.started() {
+                        events(Event::StateDiscarded);
+                    }
+                    if store.keeps_nothing() {
+                        events(Event::StateNotKept);
+                    }
+                }
+                Ok(tor)
+            }
+            Err(error) => {
+                // The working files of a failed start are not reused; the
+                // next attempt starts fresh.
+                starting.working = None;
+                starting.warm = false;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Maintains the session `shared` while its client runs.
+///
+/// It keeps the state sealed: shortly after the client starts, after each
+/// consensus it takes, and whenever its guards change, checked every ten
+/// minutes ([`SEAL_EVERY`]). It reports when the client stops and starts
+/// again being able to carry traffic, and stops the client when the network
+/// comes to require what the build lacks. It ends with the session or its
+/// client.
+async fn keep(shared: Weak<Shared>, mut changes: crate::arti::Changes) {
+    use tokio::time::Instant;
+    let mut seal_at = Instant::now() + FIRST_SEAL;
+    let mut look_at = Instant::now() + LOOK_EVERY;
+    let mut health = Health::default();
+    let mut changes_end = false;
+    loop {
+        let wake = seal_at.min(look_at);
+        let change = if changes_end {
+            tokio::time::sleep_until(wake).await;
+            None
+        } else {
+            match tokio::time::timeout_at(wake, crate::combinators::next(&mut changes)).await {
+                Ok(Some(change)) => Some(change),
+                Ok(None) => {
+                    changes_end = true;
+                    continue;
+                }
+                Err(_) => None,
+            }
+        };
+        let Some(session) = shared.upgrade() else {
+            return;
+        };
+        if session.stopped.load(Ordering::SeqCst) || session.obsolete.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        match change {
+            Some(crate::arti::Change::Consensus) => {
+                seal_at = seal_at.min(now + AFTER_CONSENSUS);
+            }
+            Some(crate::arti::Change::Obsolete(lacking)) => {
+                let _ = tokio::task::spawn_blocking(move || session.become_obsolete(lacking)).await;
+                return;
+            }
+            None => {
+                if now >= look_at {
+                    look_at = now + LOOK_EVERY;
+                    let blockage = session.started().and_then(|client| client.tor.blockage());
+                    let told = match blockage {
+                        None => health.online(),
+                        Some(why) => {
+                            health.offline(why, now);
+                            health.settled(now)
+                        }
+                    };
+                    if let Some(event) = told {
+                        session.report(&event);
+                    }
+                }
+                if now >= seal_at {
+                    // Sealing reads and writes files, so it runs off the
+                    // runtime's threads.
+                    let _ = tokio::task::spawn_blocking(move || session.seal_running()).await;
+                    seal_at = Instant::now() + SEAL_EVERY;
+                }
+            }
+        }
+    }
+}
+
+/// How often the client's ability to carry traffic is checked.
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+
+/// How long the client must have been unable to carry traffic before it is
+/// reported offline: a moment of failed connections is not news.
+const OFFLINE_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether the client can carry traffic, as reported to the application,
+/// and what it has found since that has not been reported yet.
+#[derive(Debug, Default)]
+struct Health {
+    /// The application was told the client is offline.
+    told_offline: bool,
+    /// Offline since this time, for this reason, not yet reported.
+    pending: Option<(tokio::time::Instant, Blockage)>,
+}
+
+impl Health {
+    /// Records that the client can carry traffic, and returns the event to
+    /// report, if any.
+    fn online(&mut self) -> Option<Event> {
+        self.pending = None;
+        std::mem::take(&mut self.told_offline).then_some(Event::Online)
+    }
+
+    /// Records that the client cannot carry traffic, because of `why`, as
+    /// of `now`.
+    fn offline(&mut self, why: Blockage, now: tokio::time::Instant) {
+        if self.told_offline {
+            return;
+        }
+        let since = self.pending.map_or(now, |(since, _)| since);
+        self.pending = Some((since, why));
+    }
+
+    /// Returns the event to report as of `now`: offline, once it has
+    /// lasted.
+    fn settled(&mut self, now: tokio::time::Instant) -> Option<Event> {
+        let (since, why) = self.pending?;
+        if now < since + OFFLINE_AFTER {
+            return None;
+        }
+        self.pending = None;
+        self.told_offline = true;
+        Some(Event::Offline { why })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns a session that keeps nothing, so its end touches no folder.
+    fn session() -> Session {
+        Session::new(Config::new("underneath-test").keep(crate::Keep::Nothing)).unwrap()
+    }
+
+    /// Returns a configuration for a session that never reaches a relay:
+    /// each connection to one fails as it is set up, so a start goes as far
+    /// as the network and waits there, and nothing leaves the machine.
+    fn offline(application: &str) -> Config {
+        Config::new(application)
+            .keep(crate::Keep::Nothing)
+            .on_relay_socket(|_, _| Err(std::io::Error::other("the tests reach no relay")))
+    }
+
+    /// Waits until `done` returns true, for a few seconds at most.
+    async fn eventually(done: impl Fn() -> bool) -> bool {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        done()
+    }
+
+    /// Returns the means of ending the client that the start in progress in
+    /// `session` has begun, once it has begun one.
+    async fn begun(session: &Session) -> crate::arti::Ender {
+        assert!(eventually(|| crate::locked(&session.shared.begun).is_some()).await);
+        crate::locked(&session.shared.begun).clone().unwrap()
+    }
+
+    /// Returns a folder belonging to the user alone.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("underneath-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        dir
+    }
+
+    fn kind_of(error: &std::io::Error) -> Option<ErrorKind> {
+        Error::of(error).map(Error::kind)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_a_start_under_way() {
+        let session = Session::new(offline("underneath-test-stop")).unwrap();
+        let starting = {
+            let session = session.clone();
+            tokio::spawn(async move { session.start().await })
+        };
+        let ender = begun(&session).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.stop();
+        let error = tokio::time::timeout(Duration::from_secs(5), starting)
+            .await
+            .expect("the start went on after the stop")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+        // Nothing is left of the client it had begun, and the session has
+        // ended: its folder is gone, and a close finds nothing in progress.
+        assert!(eventually(|| ender.running() == 0).await);
+        assert!(crate::locked(&session.shared.begun).is_none());
+        assert!(!session.is_started());
+        session.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_cut_short_leaves_no_client_behind() {
+        let session = Session::new(offline("underneath-test-cut")).unwrap();
+        let cut = tokio::time::timeout(Duration::from_millis(1500), session.start()).await;
+        assert!(cut.is_err(), "the start ended: {cut:?}");
+        let ender = begun(&session).await;
+        assert!(eventually(|| ender.running() == 0).await);
+        // The next start continues, and is cut short as cleanly.
+        let cut = tokio::time::timeout(Duration::from_millis(1500), session.start()).await;
+        assert!(cut.is_err(), "the start ended: {cut:?}");
+        let again = begun(&session).await;
+        assert!(eventually(|| again.running() == 0).await);
+        session.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_waited_for_a_start_starts_nothing_after_a_stop() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let session = Session::new(
+            offline("underneath-test-waited")
+                .on_event(move |event| crate::locked(&told).push(event.clone())),
+        )
+        .unwrap();
+        let start = |session: &Session| {
+            let session = session.clone();
+            tokio::spawn(async move { session.start().await })
+        };
+        let first = start(&session);
+        begun(&session).await;
+        // Waits its turn behind the first.
+        let second = start(&session);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.stop();
+        for call in [first, second] {
+            let error = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("a start went on after the stop")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+        }
+        assert_eq!(*crate::locked(&seen), [Event::Starting]);
+        assert!(crate::locked(&session.shared.begun).is_none());
+        session.close().unwrap();
+    }
+
+    /// A client is put in place with the keys the session holds at that
+    /// moment, whenever they were given or taken back, and from then on a
+    /// key reaches it at once.
+    #[tokio::test]
+    async fn keys_given_and_taken_back_as_the_client_starts_are_the_clients() {
+        let dir = folder("session-keys");
+        let session = session();
+        let address =
+            |seed: u8| crate::arti::address_of(&crate::arti::expand(&[seed; 32])).unwrap();
+        let key = |seed: u8| {
+            crate::onion::ClientKey::from_bytes(&address(seed), &mut [seed; 32]).unwrap()
+        };
+        // As while a start is in progress: there is no client yet.
+        session.add_client_key(key(1)).unwrap();
+        session.add_client_key(key(2)).unwrap();
+        session
+            .remove_client_key(&format!("{}.onion", address(2)))
+            .unwrap();
+        let client = Arc::new(Client {
+            tor: Tor::unstarted(&dir),
+        });
+        let client = session
+            .shared
+            .take_in(&mut Starting::default(), client)
+            .unwrap();
+        assert!(session.is_started());
+        assert!(client.tor.has_key(&address(1)));
+        assert!(!client.tor.has_key(&address(2)));
+        session.add_client_key(key(3)).unwrap();
+        assert!(client.tor.has_key(&address(3)));
+        session.remove_client_key(&address(1)).unwrap();
+        assert!(!client.tor.has_key(&address(1)));
+        session.stop();
+        // A client that finished starting as the session stopped is not
+        // taken in.
+        let late = Arc::new(Client {
+            tor: Tor::unstarted(&dir),
+        });
+        let refused = session
+            .shared
+            .take_in(&mut Starting::default(), late)
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Stopped);
+        assert!(!session.is_started());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_from_nothing_that_was_cut_short_is_forgotten_whole() {
+        let working = WorkingDir::create("underneath-test-over").unwrap();
+        let path = working.path().to_owned();
+        let mut starting = Starting {
+            working: Some(working),
+            store: None,
+            warm: false,
+            over: true,
+        };
+        starting.forget_a_start_over_cut_short();
+        assert!(starting.working.is_none() && !starting.over);
+        assert!(!path.exists());
+        // A start that was not cut short keeps its folder for the next call.
+        let mut starting = Starting {
+            working: Some(WorkingDir::create("underneath-test-over").unwrap()),
+            ..Starting::default()
+        };
+        starting.forget_a_start_over_cut_short();
+        assert!(starting.working.is_some());
+        starting.end(true).unwrap();
+    }
+
+    #[test]
+    fn every_observer_given_is_told_in_order() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (one, two) = (Arc::clone(&seen), Arc::clone(&seen));
+        let session = Session::new(
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .on_event(move |_| crate::locked(&one).push(1))
+                .on_event(|_| panic!("an observer of the tests panics"))
+                .on_event(move |_| crate::locked(&two).push(2)),
+        )
+        .unwrap();
+        session.shared.report(&Event::Online);
+        assert_eq!(*crate::locked(&seen), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn an_onion_address_not_published_or_ended_says_why() {
+        let ended = || std::io::Error::from(Error::new(ErrorKind::Stopped));
+        let kind = |result: std::io::Result<()>| kind_of(&result.unwrap_err());
+        let (told, reach) = tokio::sync::watch::channel(crate::arti::Reach::Broken);
+        assert_eq!(
+            kind(OnionIncoming::reachable(reach, ended).await),
+            Some(ErrorKind::NotPublished)
+        );
+        told.send_replace(crate::arti::Reach::Publishing);
+        let waiting = OnionIncoming::reachable(told.subscribe(), ended);
+        drop(told);
+        assert_eq!(kind(waiting.await), Some(ErrorKind::Stopped));
+        // What the client last reported no longer holds once it has ended.
+        for last in [crate::arti::Reach::Reachable, crate::arti::Reach::Broken] {
+            let (told, reach) = tokio::sync::watch::channel(last);
+            drop(told);
+            assert_eq!(
+                kind(OnionIncoming::reachable(reach, ended).await),
+                Some(ErrorKind::Stopped)
+            );
+        }
+        // A session's own reasons, in the order they count.
+        let session = session();
+        assert_eq!(session.shared.ended().kind(), ErrorKind::TorUnreachable);
+        session.stop();
+        assert_eq!(session.shared.ended().kind(), ErrorKind::Stopped);
+        session.shared.become_obsolete("Link=60".to_owned());
+        assert_eq!(session.shared.ended().kind(), ErrorKind::Obsolete);
+    }
+
+    #[test]
+    fn the_clients_of_an_onion_address_are_replaced_within_their_limits() {
+        use crate::onion::{ClientPublicKey, MAX_CLIENTS, OnionKey};
+        let client = |n: u8| ClientPublicKey::from_bytes([n; 32]);
+        let session = session();
+        let key = OnionKey::generate().unwrap().with_client(client(1));
+        let address = key.address().to_owned();
+        let error = session
+            .set_onion_clients(&address, [client(2)])
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+        assert_eq!(session.onion_clients(&address), None);
+
+        session.add_onion_key(key);
+        assert_eq!(session.onion_clients(&address), Some(vec![client(1)]));
+        let refused = |clients: Vec<ClientPublicKey>| {
+            let error = session.set_onion_clients(&address, clients).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(kind_of(&error), Some(ErrorKind::InvalidClients));
+        };
+        refused(Vec::new());
+        let too_many = (0..=MAX_CLIENTS).map(|n| {
+            let mut public = [0; 32];
+            public[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            ClientPublicKey::from_bytes(public)
+        });
+        refused(too_many.collect());
+        assert_eq!(session.onion_clients(&address), Some(vec![client(1)]));
+        // A list of many more is read no further than it takes to refuse it.
+        let read = std::cell::Cell::new(0);
+        let endless = (0..100_000_u64).map(|n| {
+            read.set(read.get() + 1);
+            let mut public = [0; 32];
+            public[..8].copy_from_slice(&n.to_le_bytes());
+            ClientPublicKey::from_bytes(public)
+        });
+        assert!(session.set_onion_clients(&address, endless).is_err());
+        assert_eq!(read.get(), MAX_CLIENTS + 2);
+
+        // The same client given twice is admitted once, and the address is
+        // found with or without `.onion`, in either case.
+        let upper = address.trim_end_matches(".onion").to_ascii_uppercase();
+        session
+            .set_onion_clients(&upper, [client(2), client(3), client(2)])
+            .unwrap();
+        assert_eq!(
+            session.onion_clients(&address),
+            Some(vec![client(2), client(3)])
+        );
+    }
+
+    #[test]
+    fn an_onion_address_is_kept_from_being_published_until_its_key_is_given_again() {
+        use crate::onion::OnionKey;
+        let session = session();
+        let key = OnionKey::generate().unwrap();
+        let address = key.address().to_owned();
+        let published = || {
+            crate::locked(&session.shared.onion_keys)
+                .get(address.trim_end_matches(".onion"))
+                .map(OnionKey::published)
+        };
+        let error = session.set_onion_published(&address, false).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+
+        session.add_onion_key(key.clone());
+        assert_eq!(published(), Some(true));
+        let upper = address.trim_end_matches(".onion").to_ascii_uppercase();
+        session.set_onion_published(&upper, false).unwrap();
+        assert_eq!(published(), Some(false));
+        session.set_onion_published(&address, true).unwrap();
+        assert_eq!(published(), Some(true));
+        session.set_onion_published(&address, false).unwrap();
+        session.add_onion_key(key);
+        assert_eq!(published(), Some(true));
+    }
+
+    #[test]
+    fn addresses_given_by_an_iterator_that_calls_the_session_are_taken() {
+        let session = session();
+        let address = IpAddr::from([192, 168, 1, 7]);
+        let addresses = std::iter::once_with(|| {
+            session.forget_name("other.lan");
+            address
+        });
+        session.resolve("printer.lan", addresses).unwrap();
+        assert!(matches!(
+            session.shared.names().given("printer.lan", false),
+            Ok(crate::names::Given::Book(given)) if given == [address]
+        ));
+    }
+
+    #[test]
+    fn an_error_says_what_it_is_once() {
+        assert_eq!(ErrorKind::Stopped.to_string(), "the session has stopped");
+        assert_eq!(
+            ErrorKind::Refused(Exposure::Loopback).to_string(),
+            "refused a direct connection to this machine"
+        );
+        let error = Error::io(ErrorKind::WorkingDir, std::io::Error::other("full"))
+            .concerning(crate::gate::Endpoint::Name("x".to_owned()));
+        assert_eq!(error.to_string(), "could not make the working folder: full");
+        let error = std::io::Error::from(Error::new(ErrorKind::Stopped));
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+        assert_eq!(error.to_string(), "the session has stopped");
+    }
+
+    #[test]
+    fn an_observer_that_panics_stops_nothing() {
+        let session = Session::new(
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .on_event(|_| panic!("an observer of the tests panics")),
+        )
+        .unwrap();
+        session.shared.report(&Event::Online);
+        session.shared.become_obsolete("Link=60".to_owned());
+        assert!(session.shared.obsolete.load(Ordering::SeqCst));
+        let relays = OwnRelays::new(&session.shared.config);
+        assert!(relays.admit("127.0.0.1:9".parse().unwrap()).is_ok());
+        let panics = OwnRelays::new(
+            &Config::new("underneath-test").on_relay_socket(|_, _| panic!("a setup that panics")),
+        );
+        let setup = panics.setup.unwrap();
+        let socket = crate::net::TcpSocket::for_relay(crate::direct::tcp_socket(false).unwrap());
+        let relay = crate::bridge::Relay::new("192.0.2.7:443".parse().unwrap());
+        assert!(setup.call(&socket, &relay).is_err());
+    }
+
+    /// A relay at a private address, as a bridge the application names may
+    /// be, is reached through the gate; one at a public address is Tor's
+    /// own connection, and no exposure.
+    #[tokio::test]
+    async fn a_relay_at_a_private_address_goes_through_the_gate() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let config = Config::new("underneath-test")
+            .on_event(move |event| crate::locked(&told).push(event.clone()));
+        let relays = OwnRelays::new(&config);
+        // Addresses from the directory, from documentation, and of a private
+        // network in a block of its own: all public.
+        for public in ["192.0.2.7:443", "198.18.0.1:5000", "[2001:db8::7]:9001"] {
+            assert!(relays.admit(public.parse().unwrap()).is_ok());
+        }
+        assert!(crate::locked(&seen).is_empty());
+        let loopback: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let local: std::net::SocketAddr = "10.0.0.5:443".parse().unwrap();
+        relays.admit(loopback).unwrap();
+        relays.admit(loopback).unwrap();
+        relays.admit(local).unwrap();
+        let exposed = |exposure, to| Event::Exposed {
+            exposure,
+            to: crate::gate::Endpoint::Inet(to),
+        };
+        // Reported once for each address.
+        assert_eq!(
+            *crate::locked(&seen),
+            [
+                exposed(Exposure::Loopback, loopback),
+                exposed(Exposure::LocalNetwork, local)
+            ]
+        );
+        // Refused before anything is connected.
+        let refusing = OwnRelays::new(&config.clone().refuse(Exposure::LocalNetwork));
+        let error = refusing.connect(local).await.unwrap_err();
+        assert_eq!(
+            kind_of(&error),
+            Some(ErrorKind::Refused(Exposure::LocalNetwork))
+        );
+        assert!(refusing.admit(loopback).is_ok());
+        let strict = OwnRelays::new(&config.strict());
+        let error = strict.connect(loopback).await.unwrap_err();
+        assert_eq!(
+            kind_of(&error),
+            Some(ErrorKind::Refused(Exposure::Loopback))
+        );
+        assert!(strict.admit("192.0.2.7:443".parse().unwrap()).is_ok());
+        // An address no connection can be made to reaches this machine or
+        // its network unseen: refused, however the session is set, and
+        // reported to no one.
+        crate::locked(&seen).clear();
+        for nowhere in [
+            "0.0.0.0:443",
+            "[::]:443",
+            "[::ffff:0.0.0.0]:443",
+            "255.255.255.255:443",
+            "224.0.0.1:443",
+            "[ff02::1]:443",
+            "[64:ff9b::a00:1]:443",
+            "[64:ff9b:1::7]:443",
+            "[2002:c0a8:101::1]:443",
+        ] {
+            let nowhere: std::net::SocketAddr = nowhere.parse().unwrap();
+            let error = relays.connect(nowhere).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{nowhere}");
+        }
+        assert!(crate::locked(&seen).is_empty());
+    }
+
+    #[test]
+    fn a_bridge_no_connection_can_be_made_to_is_refused_unnamed() {
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        for nowhere in ["0.0.0.0:443", "[::]:443", "[64:ff9b::c0a8:101]:443"] {
+            let bridge: crate::bridge::Bridge = format!("{nowhere} {fingerprint}").parse().unwrap();
+            let error = Session::new(Config::new("underneath-test").bridge(bridge)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "the configuration cannot be used: a bridge is at an address no connection \
+                 can be made to"
+            );
+            assert_eq!(Error::of(&error).and_then(Error::endpoint), None);
+        }
+    }
+
+    /// Returns the crate's error kind and endpoint of a configuration
+    /// that makes no session.
+    fn mistake(config: Config) -> (ErrorKind, Option<crate::gate::Endpoint>) {
+        let error = Session::new(config).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let failure = Error::of(&error).unwrap();
+        (failure.kind(), failure.endpoint().cloned())
+    }
+
+    #[test]
+    fn a_bridge_or_a_transport_the_session_refuses_the_way_to_makes_no_session() {
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let bridge = |line: &str| -> crate::bridge::Bridge {
+            format!("{line} {fingerprint}").parse().unwrap()
+        };
+        let config = || Config::new("underneath-test").keep(crate::Keep::Nothing);
+        let made = |config: Config| Session::new(config).is_ok();
+        let inet = |address: &str| Some(crate::gate::Endpoint::Inet(address.parse().unwrap()));
+        assert!(made(config().strict().bridge(bridge("192.0.2.7:443"))));
+        assert!(made(config().bridge(bridge("127.0.0.1:9001"))));
+        assert_eq!(
+            mistake(config().strict().bridge(bridge("127.0.0.1:9001"))),
+            (ErrorKind::InvalidConfig, inet("127.0.0.1:9001"))
+        );
+        assert_eq!(
+            mistake(
+                config()
+                    .refuse(Exposure::LocalNetwork)
+                    .bridge(bridge("10.0.0.5:443"))
+            ),
+            (ErrorKind::InvalidConfig, inet("10.0.0.5:443"))
+        );
+        assert!(made(
+            config()
+                .refuse(Exposure::LocalNetwork)
+                .bridge(bridge("127.0.0.1:9001"))
+        ));
+        // A bridge that names a transport needs one that serves it.
+        let obfs4: crate::bridge::Bridge = format!("obfs4 192.0.2.7:443 {fingerprint} cert=abc")
+            .parse()
+            .unwrap();
+        // Its public address is a secret, and the error does not carry it.
+        assert_eq!(
+            mistake(config().bridge(obfs4.clone())),
+            (ErrorKind::InvalidConfig, None)
+        );
+        let transport =
+            || crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["obfs4"]).unwrap();
+        assert!(made(config().bridge(obfs4).transport(transport())));
+        // A bridge's address is checked whether or not a transport's program
+        // is what connects to it.
+        let private_obfs4: crate::bridge::Bridge =
+            format!("obfs4 10.1.1.1:443 {fingerprint} cert=abc")
+                .parse()
+                .unwrap();
+        assert_eq!(
+            mistake(
+                config()
+                    .refuse(Exposure::LocalNetwork)
+                    .bridge(private_obfs4)
+                    .transport(transport())
+            ),
+            (ErrorKind::InvalidConfig, inet("10.1.1.1:443"))
+        );
+        // The Tor client reaches a transport's program on loopback, and the
+        // program reaches the network itself.
+        let program = Some(crate::gate::Endpoint::Program(
+            crate::bridge::A_PROGRAM.into(),
+        ));
+        for refusing in [
+            config().refuse(Exposure::Loopback),
+            config().refuse(Exposure::Transport),
+            config().strict(),
+        ] {
+            assert_eq!(
+                mistake(refusing.transport(transport())),
+                (ErrorKind::InvalidConfig, program.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_used_makes_no_session() {
+        let error = Session::new(Config::new("../elsewhere")).unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+        assert!(error.to_string().contains("plain file name"), "{error}");
+        assert_eq!(
+            mistake(Config::new("underneath-test").resolve("localhost", [])),
+            (ErrorKind::InvalidConfig, None)
+        );
+        assert_eq!(
+            mistake(Config::new("underneath-test").hosts_file("hosts")),
+            (ErrorKind::InvalidConfig, None)
+        );
+        #[cfg(feature = "private-network")]
+        assert_eq!(
+            mistake(Config::new("underneath-test").private_network([])),
+            (ErrorKind::InvalidConfig, None)
+        );
+    }
+
+    /// A transport's program must be one no other user could have put
+    /// there, and the gate reports it as it admits it.
+    #[cfg(unix)]
+    #[test]
+    fn a_transports_program_must_be_safe_to_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("session-transport");
+        let program = dir.join("transport");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        let mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&program, 0o755);
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let bridge: crate::bridge::Bridge = format!("obfs4 192.0.2.7:443 {fingerprint} cert=abc")
+            .parse()
+            .unwrap();
+        let config = |program: &std::path::Path| {
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .bridge(bridge.clone())
+                .transport(crate::bridge::Transport::new(program, ["obfs4"]).unwrap())
+        };
+        let ways = |config: Config| Session::new(config).unwrap().shared.admit_ways();
+        assert_eq!(
+            ways(config(&program)).unwrap(),
+            [Event::Exposed {
+                exposure: Exposure::Transport,
+                to: crate::gate::Endpoint::Program(program.clone()),
+            }]
+        );
+        let not_safe = |program: &std::path::Path, why: &str| {
+            let error = ways(config(program)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidConfig);
+            assert_eq!(
+                error.endpoint(),
+                Some(&crate::gate::Endpoint::Program(program.to_owned()))
+            );
+            let error = std::io::Error::from(error);
+            assert!(error.to_string().contains(why), "{error}");
+        };
+        // Another user could change it, or put another in its place.
+        mode(&program, 0o757);
+        not_safe(&program, "may be changed by other users");
+        mode(&program, 0o755);
+        mode(&dir, 0o777);
+        not_safe(&program, "may be changed by other users");
+        mode(&dir, 0o700);
+        not_safe(&dir.join("missing"), "does not exist");
+        not_safe(&dir, "not a file");
+        assert!(ways(config(&program)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queue that is closed hands out no stream that was waiting in it.
+    #[tokio::test]
+    async fn a_closed_queue_hands_out_no_waiting_stream() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let mut streams = Streams::new(receiver);
+        sender
+            .send(crate::Stream::new(tokio::io::duplex(1).0))
+            .await
+            .unwrap();
+        streams.close();
+        let (polled, _) =
+            streams.poll_recv(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(matches!(polled, std::task::Poll::Ready(None)));
+        assert!(
+            sender
+                .send(crate::Stream::new(tokio::io::duplex(1).0))
+                .await
+                .is_err()
+        );
+    }
+
+    /// A waiting task's waker may call back into the listener: the tasks a
+    /// poll wakes are woken once the queue's lock is released.
+    #[tokio::test]
+    async fn a_waker_that_calls_back_finds_the_queue_free() {
+        struct CallsBack(Arc<Mutex<Streams>>, Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CallsBack {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                // A callback that a waker runs, which would hang on a lock
+                // the caller still held; counted only if the lock is free.
+                if self.0.try_lock().is_ok() {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let (_sender, receiver) = tokio::sync::mpsc::channel(4);
+        let streams = Arc::new(Mutex::new(Streams::new(receiver)));
+        let free = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..MOST_WAITING {
+            let waker = std::task::Waker::from(Arc::new(CallsBack(
+                Arc::clone(&streams),
+                Arc::clone(&free),
+            )));
+            let (polled, _woken) =
+                crate::locked(&streams).poll_recv(&mut std::task::Context::from_waker(&waker));
+            assert!(polled.is_pending());
+        }
+        // One more wakes them all, to ask again, as a listener's `poll_accept`
+        // does: with its lock held until the poll returns.
+        let woken = {
+            let mut queue = crate::locked(&streams);
+            let (polled, woken) =
+                queue.poll_recv(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(polled.is_pending());
+            woken
+        };
+        assert_eq!(free.load(Ordering::SeqCst), 0);
+        drop(woken);
+        assert_eq!(free.load(Ordering::SeqCst), MOST_WAITING);
+    }
+
+    /// Every task waiting for one of a listener's streams is woken when one
+    /// arrives, whichever asked last.
+    #[tokio::test]
+    async fn two_tasks_that_accept_on_one_listener_are_both_served() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let streams = Arc::new(Mutex::new(Streams::new(receiver)));
+        let accept = |streams: &Arc<Mutex<Streams>>| {
+            let streams = Arc::clone(streams);
+            tokio::spawn(async move {
+                // Held, as a task serving what it accepted holds it.
+                let stream =
+                    std::future::poll_fn(|cx| crate::locked(&streams).poll_recv(cx).0).await;
+                (
+                    stream.is_some(),
+                    tokio::time::sleep(Duration::from_secs(60)).await,
+                )
+                    .0
+            })
+        };
+        let first = accept(&streams);
+        let second = accept(&streams);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = || crate::Stream::new(tokio::io::duplex(1).0);
+        sender.send(stream()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sender.send(stream()).await.unwrap();
+        tokio::time::pause();
+        let served = tokio::time::timeout(Duration::from_secs(120), async {
+            (first.await.unwrap(), second.await.unwrap())
+        })
+        .await;
+        assert_eq!(served, Ok((true, true)));
+    }
+
+    #[cfg(feature = "private-network")]
+    #[test]
+    fn no_onion_key_is_kept_on_a_private_network() {
+        let authority = crate::private_network::DirectoryAuthority::new(
+            "198.18.0.1:5000".parse().unwrap(),
+            "6AAEF07C151A471448123805617269B2C0E8D788",
+            "88584302E35882D30E4D42861FBEE0486276BC39",
+            "lHnbJGPofM3jXXeMasE7lNSpS8MI7aH8X4l6RQXPRwo",
+        )
+        .unwrap();
+        let session =
+            Session::new(Config::new("underneath-test").private_network([authority])).unwrap();
+        let error = session.keep_onion_key("web").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("private network"), "{error}");
+    }
+
+    /// A handle that refuses loopback or the local network uses no client of
+    /// a private network, whose relays it cannot know ahead.
+    #[cfg(feature = "private-network")]
+    #[tokio::test]
+    async fn a_strict_handle_uses_no_client_of_a_private_network() {
+        let authority = crate::private_network::DirectoryAuthority::new(
+            "127.0.0.1:1".parse().unwrap(),
+            "6AAEF07C151A471448123805617269B2C0E8D788",
+            "88584302E35882D30E4D42861FBEE0486276BC39",
+            "lHnbJGPofM3jXXeMasE7lNSpS8MI7aH8X4l6RQXPRwo",
+        )
+        .unwrap();
+        let session =
+            Session::new(Config::new("underneath-test").private_network([authority])).unwrap();
+        for net in [
+            session.net().strict(),
+            session.net().refusing(Exposure::LocalNetwork),
+        ] {
+            let error = net.start().await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert!(!session.is_started());
+    }
+
+    #[test]
+    fn a_close_during_a_start_says_that_nothing_was_sealed() {
+        let session = session();
+        // As a start in progress holds it.
+        let starting = session.shared.starting.try_lock().unwrap();
+        let error = session.clone().close().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy);
+        drop(starting);
+        session.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_a_session_that_has_stopped() {
+        let session = session();
+        session.stop();
+        let error = session.start().await.unwrap_err();
+        assert_eq!(Error::of(&error).map(Error::kind), Some(ErrorKind::Stopped));
+        assert!(!session.is_started());
+    }
+
+    #[test]
+    fn offline_is_said_once_it_lasts_and_online_once_it_was_said() {
+        let start = tokio::time::Instant::now();
+        let mut health = Health::default();
+        assert_eq!(health.online(), None);
+        health.offline(Blockage::NoNetwork, start);
+        assert_eq!(health.settled(start + Duration::from_secs(5)), None);
+        // Back before it lasted: nothing was reported, and nothing is.
+        assert_eq!(health.online(), None);
+        assert_eq!(health.settled(start + OFFLINE_AFTER), None);
+        health.offline(Blockage::NoNetwork, start);
+        health.offline(Blockage::Filtered, start + Duration::from_secs(10));
+        assert_eq!(
+            health.settled(start + OFFLINE_AFTER),
+            Some(Event::Offline {
+                why: Blockage::Filtered
+            })
+        );
+        assert_eq!(health.settled(start + OFFLINE_AFTER * 2), None);
+        // Already reported: nothing more until it is back.
+        health.offline(Blockage::NoNetwork, start + OFFLINE_AFTER * 2);
+        assert_eq!(health.settled(start + OFFLINE_AFTER * 3), None);
+        assert_eq!(health.online(), Some(Event::Online));
+        assert_eq!(health.online(), None);
+    }
+
+    #[test]
+    fn a_configuration_mistake_says_what_and_where() {
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let bridge: crate::bridge::Bridge = format!("obfs4 192.0.2.7:443 {fingerprint} cert=abc")
+            .parse()
+            .unwrap();
+        let transport = crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["obfs4"]).unwrap();
+        let config = || Config::new("underneath-test").keep(crate::Keep::Nothing);
+        let error = Session::new(
+            config()
+                .strict()
+                .bridge(bridge.clone())
+                .transport(transport),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(crate::bridge::A_PROGRAM),
+            "{error}"
+        );
+        // A bridge's address is a secret: the message names its transport.
+        let error = Session::new(config().bridge(bridge)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the configuration cannot be used: no transport is given for the bridges of obfs4"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_the_network_has_left_behind_reaches_tor_no_more() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let session = Session::new(
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .on_event(move |event| crate::locked(&told).push(event.clone())),
+        )
+        .unwrap();
+        session.shared.become_obsolete("Link=60".to_owned());
+        session.shared.become_obsolete("Link=61".to_owned());
+        assert_eq!(
+            *crate::locked(&seen),
+            [Event::Obsolete {
+                lacking: "Link=60".to_owned()
+            }]
+        );
+        let error = session.start().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            Error::of(&error).map(Error::kind),
+            Some(ErrorKind::Obsolete)
+        );
+        session.close().unwrap();
+    }
+}

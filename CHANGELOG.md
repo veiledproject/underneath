@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to Underneath are recorded in this file. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Before 1.0, as Cargo reads versions, a release that changes the interface
+in a way that breaks code raises the minor version (0.1 to 0.2), and a
+patch release (0.1.0 to 0.1.1) breaks nothing. Underneath and
+`underneath-macros` are released together, at one version. Raising the
+oldest supported Rust is not counted as breaking.
+
+## [0.1.0] - Unreleased
+
+The first release.
+
+### Added
+
+- `net`, with the items of `tokio::net`, and `net::blocking`, with those
+  of `std::net`: TCP streams and listeners, sockets, UDP sockets, Unix
+  sockets and pipes, and Windows named pipes. Every connection to the
+  Internet goes through Tor, and names are never looked up on the
+  machine.
+- `Session` and `Config`: the Tor client built in, started when a
+  connection first needs it, with its state kept sealed between runs
+  (`Keep`), and `purge` to remove it.
+- The exposure gate (`gate`): every direct connection to this machine or
+  its network, Unix socket, named pipe, pluggable transport and Multipath
+  TCP socket is reported through `Event`, and can be refused on its own
+  or with all the others in strict mode.
+- Onion services (`onion`): listening on onion addresses, keys kept
+  between runs or read from and written to C Tor's files, client
+  authorization with clients replaced while an address runs, addresses
+  kept from being published, and defences against floods of clients.
+- Bridges and pluggable transports (`bridge`), such as obfs4.
+- Tor's own options on a handle: isolation keys, an exit kept for a
+  host, an exit chosen for later ports, and new circuits on demand.
+- Names the application keeps (`names`): an address book and the hosts
+  file.
+- What only direct connections have (`local`): keepalive, binding to an
+  interface, the packet mark of Tor's own connections, Multipath TCP and
+  datagram sockets bound for a destination.
+- `runtime`, `#[underneath::main]` and `#[underneath::test]`, so a
+  program never has to name tokio.
+- Features: `macros` (default), `static-sqlite`, `proof-of-work` and
+  `private-network`.

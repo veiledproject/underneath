@@ -1,0 +1,1760 @@
+//! Arti, the Tor client. This is the only module that may use it, and
+//! nothing of Arti leaves it: no type, error, configuration or log line.
+
+mod ending;
+mod listen;
+mod mistrust;
+mod protocols;
+mod relays;
+mod runtime;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::{Instant, SystemTime};
+
+use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
+use arti_client::{ErrorKind as ArtiKind, HasKind, StreamPrefs, TorAddr, TorClient};
+use tor_circmgr::isolation::{IsolationHelper, StreamIsolation};
+use tor_circmgr::{ClientDataTunnel, TargetPort};
+use tor_config::ExplicitOrAuto;
+use tor_hscrypto::pk::{HsClientDescEncKey, HsClientDescEncSecretKey, HsId};
+use tor_keymgr::KeystoreSelector;
+use tor_keymgr::config::ArtiKeystoreKind;
+use tor_llcrypto::pk::curve25519::StaticSecret;
+use tor_netdir::DirEvent;
+use tor_netdir::Timeliness;
+use tor_netdoc::doc::netstatus::ProtoStatuses;
+use tor_rtcompat::{CompoundRuntime, PreferredRuntime};
+
+pub(crate) use listen::{
+    Listening, Reach, address_of, address_of_public, client_public_of, expand, public_of,
+};
+pub(crate) use mistrust::{check_private, check_program};
+
+use crate::client::IpVersion;
+use crate::direct::ConnectRelay;
+use crate::error::{Error, ErrorKind};
+use crate::locked;
+use crate::onion::ClientKey;
+use crate::stream::Stream;
+
+/// How long a stream on a circuit chosen for its exit's ports may take to
+/// open: Arti's own default for every stream.
+const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many circuits are kept for later streams at once. Most of them are
+/// one circuit kept for several hosts of one isolation key, and a session
+/// does not hold a circuit open for every host it ever reached.
+const KEPT_CIRCUITS: usize = 256;
+
+/// How long a kept circuit is kept without taking a stream: as long as
+/// C Tor's `TrackHostExitsExpire`, which keeps a host's exit relay for the
+/// same purpose. A circuit stops taking new streams from Tor after ten
+/// minutes; a kept one takes a host's streams for as long as they come at
+/// least this often.
+const KEPT_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
+
+/// The name of the empty folder, in the working folder, from which an onion
+/// address kept from being published reads the client keys it admits.
+pub(crate) const ADMITTED: &str = "admitted";
+
+/// Ends a client from outside, whether it is running or still starting:
+/// every Arti task ends where it waits, and everything waiting on it fails.
+#[derive(Clone, Debug)]
+pub(crate) struct Ender(runtime::Held);
+
+impl Ender {
+    /// Ends the client.
+    pub(crate) fn end(&self) {
+        self.0.end();
+    }
+
+    /// Waits for the client's tasks that were ended to stop, up to a short
+    /// limit, so that none of them still works in the client's folder, and
+    /// returns whether they all did. It blocks, in async code too.
+    pub(crate) fn wait(&self) -> bool {
+        self.0.wait_ended()
+    }
+
+    /// Returns how many of the client's tasks have not ended.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        self.0.running()
+    }
+}
+
+/// The circuits a stream may use: those of one isolation key since the
+/// circuits were last renewed.
+///
+/// Streams with the same value may share a circuit, and streams with
+/// different values never do. Arti is given it with each stream, so
+/// nothing is kept for a key but the circuits built for it.
+#[derive(Clone, PartialEq, Eq)]
+struct Apart {
+    /// How many times the session's circuits had been renewed.
+    renewed: u64,
+    key: Arc<str>,
+}
+
+impl std::fmt::Debug for Apart {
+    /// Shows no key, since a key names a host and Arti may write this to
+    /// its log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Apart").finish_non_exhaustive()
+    }
+}
+
+impl IsolationHelper for Apart {
+    fn compatible_same_type(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn join_same_type(&self, other: &Self) -> Option<Self> {
+        (self == other).then(|| self.clone())
+    }
+}
+
+/// What a kept circuit's streams lead to: an address, or a name that the
+/// exit relay looks up. Names are compared without regard to case.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Toward {
+    Address(IpAddr),
+    Name(String),
+}
+
+/// The circuits kept for later streams, by isolation key and what they lead
+/// to: those chosen for their exits' ports, and those a stream kept so that
+/// later streams to the same host leave through the same exit relay.
+///
+/// At most `limit` are kept; the one used longest ago is dropped to make
+/// room for a new one. One that has not taken a stream for [`KEPT_IDLE`] is
+/// dropped too, so a kept circuit carries a host's streams only while they
+/// keep coming.
+struct Kept<T> {
+    limit: usize,
+    /// Each with the turn and time it was last kept or used; the turn
+    /// identifies the one used longest ago.
+    circuits: HashMap<(String, Toward), (u64, Instant, T)>,
+    turn: u64,
+}
+
+impl<T: Clone> Kept<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            circuits: HashMap::new(),
+            turn: 0,
+        }
+    }
+
+    /// Keeps `circuit` for `key`, replacing any kept for it. Circuits that
+    /// `closed` reports as closed carry nothing more, and are dropped, as
+    /// are those idle for longer than [`KEPT_IDLE`] at `now`.
+    fn keep(
+        &mut self,
+        key: (String, Toward),
+        circuit: T,
+        now: Instant,
+        closed: impl Fn(&T) -> bool,
+    ) {
+        self.circuits.retain(|_, (_, used, kept)| {
+            !closed(kept) && now.saturating_duration_since(*used) < KEPT_IDLE
+        });
+        self.circuits.remove(&key);
+        while self.circuits.len() >= self.limit.max(1) {
+            let Some(longest) = self
+                .circuits
+                .iter()
+                .min_by_key(|(_, (turn, _, _))| *turn)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.circuits.remove(&longest);
+        }
+        self.turn += 1;
+        self.circuits.insert(key, (self.turn, now, circuit));
+    }
+
+    /// Returns the circuit kept for `key`, unless it has been idle for
+    /// longer than [`KEPT_IDLE`] at `now`.
+    fn get(&self, key: &(String, Toward), now: Instant) -> Option<T> {
+        self.circuits
+            .get(key)
+            .filter(|(_, used, _)| now.saturating_duration_since(*used) < KEPT_IDLE)
+            .map(|(_, _, kept)| kept.clone())
+    }
+
+    /// Records that the circuit kept for `key` took a stream at `now`.
+    fn used(&mut self, key: &(String, Toward), now: Instant) {
+        self.turn += 1;
+        if let Some((turn, used, _)) = self.circuits.get_mut(key) {
+            *turn = self.turn;
+            *used = now;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.circuits.clear();
+    }
+}
+
+/// The Tor client, with its circuits kept apart by isolation key.
+pub(crate) struct Tor {
+    /// Arti's client, on a runtime whose connections to relays the
+    /// application makes and which has no other sockets to give.
+    #[cfg(unix)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the boundary of this module forbids a type alias in it"
+    )]
+    client: Arc<
+        TorClient<
+            CompoundRuntime<
+                runtime::Held,
+                runtime::Held,
+                PreferredRuntime,
+                relays::Relays,
+                relays::Nothing,
+                PreferredRuntime,
+                relays::Nothing,
+            >,
+        >,
+    >,
+    /// Arti's client, as above, on systems without Unix sockets, where the
+    /// system's runtime has none to give.
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the boundary of this module forbids a type alias in it"
+    )]
+    client: Arc<
+        TorClient<
+            CompoundRuntime<
+                runtime::Held,
+                runtime::Held,
+                PreferredRuntime,
+                relays::Relays,
+                PreferredRuntime,
+                PreferredRuntime,
+                relays::Nothing,
+            >,
+        >,
+    >,
+    /// What Arti's tasks and timers run on, which ends them when the client
+    /// is dropped, whoever still holds the runtime.
+    runtime: runtime::Ending,
+    /// How many times the circuits were renewed: streams from before and
+    /// after a renewal never share a circuit.
+    renewed: AtomicU64,
+    /// The circuits kept for later streams.
+    kept: Mutex<Kept<Arc<ClientDataTunnel>>>,
+    /// The folder of client keys that an onion address kept from being
+    /// published reads, which is empty.
+    admitted: std::path::PathBuf,
+}
+
+impl Tor {
+    /// Starts Arti with its state and cache in `dir`, on the crate's own
+    /// runtime, and waits until it can build circuits.
+    ///
+    /// `begun` is given the means to end the client as soon as there is
+    /// anything to end, so a start in progress can be ended from outside. A
+    /// start that is cut short, by its future being dropped at any point,
+    /// ends what it began: no Arti task is left, and no connection.
+    ///
+    /// Client authorization keys go in an in-memory key store, never on
+    /// disk; they are added and removed after the client has started.
+    pub(crate) async fn start(
+        dir: &Path,
+        relays: Arc<dyn ConnectRelay>,
+        ways: Ways<'_>,
+        begun: &(dyn Fn(Ender) + Sync),
+    ) -> Result<Self, Error> {
+        // Arti's TLS takes the process's default cryptography provider, and
+        // panics when it builds its configuration if there is none. A
+        // provider the application installed stays.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Both fail on this machine, not on the network, and say so.
+        let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
+        let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
+        // From here on, whatever ends this call ends the client with it,
+        // whether a failure or the caller giving up, as at its own time
+        // limit. Only a client that started is handed on, with its ending.
+        let ending = runtime::Ending(held.clone());
+        begun(Ender(held.clone()));
+        let client = {
+            let _entered = held.enter();
+            TorClient::with_runtime(runtime_of(&held, relays))
+                .config(config)
+                .create_unbootstrapped()
+                .map_err(|error| local_failure(&error))?
+        };
+        // Watched from before it starts: its directory is created as the
+        // start begins, before any consensus arrives, and a consensus that
+        // requires what the build lacks then keeps Arti's timers from
+        // firing. The client holds the runtime, which holds this, so it is
+        // held weakly here and the two do not keep each other alive.
+        let watched = Arc::downgrade(&client);
+        let directory = std::sync::OnceLock::new();
+        held.watch_obsolete(move || {
+            if directory.get().is_none()
+                && let Some(made) = watched.upgrade().and_then(|client| client.dirmgr().ok())
+            {
+                let _ = directory.set(Arc::downgrade(&made));
+            }
+            directory
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|directory| directory.protocol_statuses())
+                .is_some_and(|(published, statuses)| {
+                    protocols::required_and_lacking(published, &statuses).is_some()
+                })
+        });
+        // A consensus that requires what the build lacks may arrive while
+        // the client starts, and holds the timers the start waits on. The
+        // start then fails, as it does when ended from outside.
+        held.unless_stopped(async {
+            client
+                .bootstrap()
+                .await
+                .map_err(|error| start_failure(&error))
+        })
+        .await?;
+        let tor = Self {
+            client,
+            runtime: ending,
+            renewed: AtomicU64::new(0),
+            kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            admitted: dir.join(ADMITTED),
+        };
+        // What the consensus taken by this start requires is read here,
+        // once: anyone following the directory's changes from now on hears
+        // only of later ones.
+        if tor.required_and_lacking().is_some() {
+            return Err(Error::new(ErrorKind::Obsolete));
+        }
+        Ok(tor)
+    }
+
+    /// Returns a client that is never started, in `dir`, for the tests.
+    /// Nothing is reached.
+    #[cfg(test)]
+    pub(crate) fn unstarted(dir: &Path) -> Self {
+        struct NoRelays;
+        impl ConnectRelay for NoRelays {
+            fn connect(&self, _: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+                Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) })
+            }
+        }
+        let held = runtime::Held::new().unwrap();
+        let client = {
+            let _entered = held.enter();
+            TorClient::with_runtime(runtime_of(&held, Arc::new(NoRelays)))
+                .config(config(dir, Ways::default()).unwrap())
+                .bootstrap_behavior(arti_client::BootstrapBehavior::Manual)
+                .create_unbootstrapped()
+                .unwrap()
+        };
+        Self {
+            client,
+            runtime: runtime::Ending(held),
+            renewed: AtomicU64::new(0),
+            kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            admitted: dir.join(ADMITTED),
+        }
+    }
+
+    /// Returns whether the key store holds a key for `service`, an onion
+    /// address without `.onion`.
+    #[cfg(test)]
+    pub(crate) fn has_key(&self, service: &str) -> bool {
+        let service: HsId = format!("{service}.onion").parse().unwrap();
+        self.client
+            .get_service_discovery_key(service)
+            .unwrap()
+            .is_some()
+    }
+
+    /// Puts `key` in the in-memory key store, replacing any key for its
+    /// service.
+    pub(crate) fn insert_key(&self, key: &ClientKey) -> Result<(), Error> {
+        let service = key
+            .address()
+            .parse::<HsId>()
+            .map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
+        let secret = HsClientDescEncSecretKey::from(StaticSecret::from(key.secret));
+        let public = HsClientDescEncKey::from(&secret);
+        let held = self
+            .client
+            .get_service_discovery_key(service)
+            .map_err(|_| Error::new(ErrorKind::Failed))?;
+        match held {
+            // The same key given again: a caller that adds its key before
+            // each connection must not fail on the second.
+            Some(held) if held == public => return Ok(()),
+            // Arti refuses to insert over a key it holds.
+            Some(_) => {
+                self.client
+                    .remove_service_discovery_key(KeystoreSelector::Primary, service)
+                    .map_err(|_| Error::new(ErrorKind::Failed))?;
+            }
+            None => {}
+        }
+        self.client
+            .insert_service_discovery_key(KeystoreSelector::Primary, service, secret)
+            .map(|_| ())
+            .map_err(|_| Error::new(ErrorKind::Failed))
+    }
+
+    /// Removes the key of `service`, an onion address, from the key store.
+    pub(crate) fn remove_key(&self, service: &str) -> Result<(), Error> {
+        let service = format!("{}.onion", service.trim_end_matches(".onion"))
+            .parse::<HsId>()
+            .map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
+        self.client
+            .remove_service_discovery_key(KeystoreSelector::Primary, service)
+            .map(|_| ())
+            .map_err(|_| Error::new(ErrorKind::Failed))
+    }
+
+    /// Returns the subprotocols that the Tor network recommends or requires
+    /// of clients and this build's Arti lacks, in Tor's notation, if any.
+    /// Arti reports this only in a log line.
+    pub(crate) fn lacking_protocols(&self) -> Option<String> {
+        let (_, statuses) = self.client.dirmgr().ok()?.protocol_statuses()?;
+        protocols::lacking(&statuses.client.recommended, &statuses.client.required)
+    }
+
+    /// Returns what keeps the client from carrying traffic now, if
+    /// anything.
+    ///
+    /// This is read on request rather than followed: Arti's status changes
+    /// many times a second while it fetches its directory, and following
+    /// each change would take runtime its other tasks need.
+    pub(crate) fn blockage(&self) -> Option<crate::Blockage> {
+        let status = self.client.bootstrap_status();
+        if status.ready_for_traffic() {
+            return None;
+        }
+        Some(
+            status
+                .blocked()
+                .map_or(crate::Blockage::TorUnreachable, |blockage| {
+                    blockage_of(&blockage.kind())
+                }),
+        )
+    }
+
+    /// Returns the subprotocols the network requires of clients that this
+    /// build lacks, as its directory stands, if that stops the client.
+    fn required_and_lacking(&self) -> Option<String> {
+        let (published, statuses) = self.client.dirmgr().ok()?.protocol_statuses()?;
+        protocols::required_and_lacking(published, &statuses)
+    }
+
+    /// Returns the changes in the client's directory as it runs: each
+    /// consensus it takes, and whether the network requires what the build
+    /// lacks, both now and as it changes.
+    pub(crate) fn changes(&self) -> Changes {
+        let Ok(directory) = self.client.dirmgr() else {
+            return Changes {
+                first: None,
+                events: None,
+                obsolete: Box::new(|| None),
+            };
+        };
+        let weak = Arc::downgrade(&directory);
+        changes_of(directory.events(), move || {
+            weak.upgrade()
+                .and_then(|directory| directory.protocol_statuses())
+        })
+    }
+
+    /// Ends the client now: every Arti task ends where it waits, every
+    /// stream through Tor ends with it, and everything waiting on it for
+    /// the application fails with [`ErrorKind::Stopped`].
+    pub(crate) fn end(&self) {
+        self.runtime.0.end();
+    }
+
+    /// Returns what ends this client from outside, and waits for its tasks
+    /// to stop once they have been ended.
+    pub(crate) fn ender(&self) -> Ender {
+        Ender(self.runtime.0.clone())
+    }
+
+    /// Ends the client like [`Tor::end`], because the network requires what
+    /// the build lacks. Everything waiting on it fails with
+    /// [`ErrorKind::Obsolete`].
+    pub(crate) fn end_obsolete(&self) {
+        self.runtime.0.end_obsolete();
+    }
+
+    /// Runs `task` on the client's runtime, alongside the client: it does
+    /// not end with the client.
+    pub(crate) fn spawn_beside(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.0.spawn_beside(task);
+    }
+
+    /// Returns what Arti produces for the application from `work`, unless
+    /// the client ends first. Once it has ended, Arti's own time limits run
+    /// on timers that never run out, so nothing else would report it.
+    async fn unless_ended<T>(
+        &self,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        self.runtime.0.unless_stopped(work).await
+    }
+
+    /// Looks `host` up through Tor, by an exit relay, on the circuit of
+    /// `isolation`.
+    pub(crate) async fn resolve(
+        &self,
+        isolation: &str,
+        host: &str,
+        version: IpVersion,
+    ) -> Result<Vec<IpAddr>, Error> {
+        let mut prefs = self.prefs(isolation);
+        match version {
+            IpVersion::Any => {}
+            IpVersion::V4 => {
+                prefs.ipv4_only();
+            }
+            IpVersion::V6 => {
+                prefs.ipv6_only();
+            }
+        }
+        self.unless_ended(async {
+            self.client
+                .resolve_with_prefs(host, &prefs)
+                .await
+                .map_err(|error| failure(error.kind()))
+        })
+        .await
+    }
+
+    /// Connects to `address` through Tor, on the circuit of `isolation`.
+    pub(crate) async fn connect(
+        &self,
+        isolation: &str,
+        address: SocketAddr,
+    ) -> Result<Stream, Error> {
+        let target = TorAddr::dangerously_from(address)
+            .map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
+        let mut prefs = self.prefs(isolation);
+        // Arti picks an exit relay that supports IPv6 only when asked to.
+        if address.is_ipv6() {
+            prefs.ipv6_only();
+        } else {
+            prefs.ipv4_only();
+        }
+        self.open(target, &prefs).await
+    }
+
+    /// Opens a stream to `target` as `prefs` say, unless the client ends
+    /// first.
+    async fn open(&self, target: TorAddr, prefs: &StreamPrefs) -> Result<Stream, Error> {
+        self.unless_ended(async {
+            let stream = self
+                .client
+                .connect_with_prefs(target, prefs)
+                .await
+                .map_err(|error| failure(error.kind()))?;
+            Ok(ending::stream(stream))
+        })
+        .await
+    }
+
+    /// Connects to port `port` of the onion service `host`, by name, on the
+    /// circuit of `isolation`. The name is never looked up: Tor finds the
+    /// service itself.
+    pub(crate) async fn connect_onion(
+        &self,
+        isolation: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Stream, Error> {
+        let target =
+            TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
+        let mut prefs = self.prefs(isolation);
+        prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
+        self.open(target, &prefs).await
+    }
+
+    /// Connects to port `port` of `host` through Tor, on the circuit of
+    /// `isolation`. The exit relay looks the name up, or Tor finds the
+    /// onion service it names; the name is never looked up here.
+    pub(crate) async fn connect_host(
+        &self,
+        isolation: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Stream, Error> {
+        if crate::net::names_onion(host) {
+            return self.connect_onion(isolation, host, port).await;
+        }
+        let target =
+            TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
+        self.open(target, &self.prefs(isolation)).await
+    }
+
+    /// Connects to `address` through Tor, on a circuit of `isolation` whose
+    /// exit relay also allows `ports`, and keeps that circuit for
+    /// [`Tor::connect_beside`]. If no such exit relay is available, this
+    /// connects as [`Tor::connect`] does.
+    pub(crate) async fn connect_with_ports(
+        &self,
+        isolation: &str,
+        address: SocketAddr,
+        ports: &[u16],
+    ) -> Result<Stream, Error> {
+        let ports: Vec<TargetPort> = std::iter::once(address.port())
+            .chain(ports.iter().copied())
+            .map(|port| target_port(address.is_ipv6(), port))
+            .collect();
+        let toward = Toward::Address(address.ip());
+        match self
+            .keep_new(isolation, toward, &Leading::Address(address), &ports)
+            .await?
+        {
+            Some(stream) => stream,
+            None => self.connect(isolation, address).await,
+        }
+    }
+
+    /// Connects to `address` through Tor, on the circuit that
+    /// [`Tor::connect_with_ports`] or [`Tor::connect_keeping`] kept for
+    /// `isolation` and that address, if it is still kept and open and its
+    /// exit relay allows the port; otherwise as [`Tor::connect`] does.
+    pub(crate) async fn connect_beside(
+        &self,
+        isolation: &str,
+        address: SocketAddr,
+    ) -> Result<Stream, Error> {
+        let key = (isolation.to_owned(), Toward::Address(address.ip()));
+        let kept = self.kept_tunnels().get(&key, Instant::now());
+        if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed())
+            && let Ok(stream) = self.begin(&tunnel, &Leading::Address(address)).await?
+        {
+            self.kept_tunnels().used(&key, Instant::now());
+            return Ok(stream);
+        }
+        self.connect(isolation, address).await
+    }
+
+    /// Connects to `address` through Tor on the circuit kept for `isolation`
+    /// and that address, and keeps the circuit it uses when none is, so that
+    /// later streams to the address leave through the same exit relay.
+    ///
+    /// If the kept circuit has closed, a new one is kept in its place. If its
+    /// exit relay refuses the port, this connects as [`Tor::connect`] does
+    /// and the kept circuit stays.
+    pub(crate) async fn connect_keeping(
+        &self,
+        isolation: &str,
+        address: SocketAddr,
+    ) -> Result<Stream, Error> {
+        let leading = Leading::Address(address);
+        let ports = [target_port(address.is_ipv6(), address.port())];
+        match self
+            .keeping(isolation, Toward::Address(address.ip()), &leading, &ports)
+            .await?
+        {
+            Some(stream) => stream,
+            None => self.connect(isolation, address).await,
+        }
+    }
+
+    /// Connects to port `port` of `host` through Tor as
+    /// [`Tor::connect_keeping`] connects to an address: on the circuit kept
+    /// for `isolation` and that name, keeping one when none is. The exit
+    /// relay looks the name up. An onion service has no exit relay, and is
+    /// reached as [`Tor::connect_host`] reaches it.
+    pub(crate) async fn connect_host_keeping(
+        &self,
+        isolation: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Stream, Error> {
+        if crate::net::names_onion(host) {
+            return self.connect_onion(isolation, host, port).await;
+        }
+        let target =
+            TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
+        // An address written as a name is kept as the address.
+        if let Some(ip) = target.as_ip_address() {
+            return self
+                .connect_keeping(isolation, SocketAddr::new(*ip, port))
+                .await;
+        }
+        let name = host.to_ascii_lowercase();
+        let leading = Leading::Name(&name, port);
+        let ports = [target_port(false, port)];
+        match self
+            .keeping(isolation, Toward::Name(name.clone()), &leading, &ports)
+            .await?
+        {
+            Some(stream) => stream,
+            None => self.open(target, &self.prefs(isolation)).await,
+        }
+    }
+
+    /// Opens a stream to `leading` on the circuit kept for `isolation` and
+    /// `toward`, or on a new one whose exit relay allows `ports`, which is
+    /// then kept. Returns `None` where the stream should take its usual
+    /// path instead.
+    async fn keeping(
+        &self,
+        isolation: &str,
+        toward: Toward,
+        leading: &Leading<'_>,
+        ports: &[TargetPort],
+    ) -> Result<Option<Result<Stream, Error>>, Error> {
+        let key = (isolation.to_owned(), toward);
+        let kept = self.kept_tunnels().get(&key, Instant::now());
+        if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed()) {
+            return Ok(match self.begin(&tunnel, leading).await? {
+                Ok(stream) => {
+                    self.kept_tunnels().used(&key, Instant::now());
+                    Some(Ok(stream))
+                }
+                Err(Some(ArtiKind::RemoteConnectionRefused)) => {
+                    Some(Err(Error::new(ErrorKind::ConnectionRefused)))
+                }
+                // Its exit relay refuses the port, or the stream failed on
+                // the circuit. The circuit stays kept for the host's other
+                // streams, and this one takes its usual path.
+                Err(_) => None,
+            });
+        }
+        self.keep_new(isolation, key.1, leading, ports).await
+    }
+
+    /// Opens a stream to `leading` on a circuit of `isolation` whose exit
+    /// relay allows `ports`, and keeps that circuit for `toward`. Returns
+    /// `None` if no such circuit is available or the stream failed on it
+    /// for a reason of the circuit's.
+    async fn keep_new(
+        &self,
+        isolation: &str,
+        toward: Toward,
+        leading: &Leading<'_>,
+        ports: &[TargetPort],
+    ) -> Result<Option<Result<Stream, Error>>, Error> {
+        let renewed = self.renewed.load(Ordering::SeqCst);
+        let Some(tunnel) = self.tunnel_for(isolation, ports).await else {
+            return Ok(None);
+        };
+        Ok(match self.begin(&tunnel, leading).await? {
+            Ok(stream) => {
+                let mut kept = self.kept_tunnels();
+                // A circuit chosen before the circuits were renewed is not
+                // kept for the streams after. The count is read under the
+                // lock that the renewal clears the kept circuits under.
+                if self.renewed.load(Ordering::SeqCst) == renewed {
+                    kept.keep(
+                        (isolation.to_owned(), toward),
+                        tunnel,
+                        Instant::now(),
+                        |kept| kept.is_closed(),
+                    );
+                }
+                Some(Ok(stream))
+            }
+            // The destination itself refused, so it would on another
+            // circuit too.
+            Err(Some(ArtiKind::RemoteConnectionRefused)) => {
+                Some(Err(Error::new(ErrorKind::ConnectionRefused)))
+            }
+            Err(_) => None,
+        })
+    }
+
+    /// Returns a circuit whose exit relay allows every one of `ports`,
+    /// isolated like `isolation`'s circuits: built for it now or earlier.
+    /// Returns `None` if Arti cannot provide one.
+    async fn tunnel_for(
+        &self,
+        isolation: &str,
+        ports: &[TargetPort],
+    ) -> Option<Arc<ClientDataTunnel>> {
+        let isolation = StreamIsolation::builder()
+            .stream_isolation(Box::new(self.apart(isolation)))
+            .build()
+            .ok()?;
+        let netdir = self.client.dirmgr().ok()?.netdir(Timeliness::Timely).ok()?;
+        let circuits = self.client.circmgr().ok()?;
+        // A client that ends in the meantime provides none; the stream then
+        // fails as any stream does on a client that has ended.
+        self.unless_ended(async {
+            Ok(circuits
+                .get_or_launch_exit(netdir.as_ref().into(), ports, isolation)
+                .await
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(Arc::new)
+    }
+
+    /// Opens a stream to `leading` on `tunnel`, as [`begin`] does, unless
+    /// the client ends first, which is the outer failure.
+    async fn begin(
+        &self,
+        tunnel: &ClientDataTunnel,
+        leading: &Leading<'_>,
+    ) -> Result<Result<Stream, Option<ArtiKind>>, Error> {
+        self.unless_ended(async { Ok(begin(tunnel, leading).await) })
+            .await
+    }
+
+    /// Drops every isolation key's circuits, so the next streams build new
+    /// ones: none of them uses a circuit built before.
+    pub(crate) fn renew_circuits(&self) {
+        self.renewed.fetch_add(1, Ordering::SeqCst);
+        self.kept_tunnels().clear();
+    }
+
+    fn kept_tunnels(&self) -> MutexGuard<'_, Kept<Arc<ClientDataTunnel>>> {
+        locked(&self.kept)
+    }
+
+    /// Returns the circuits a stream of `isolation` may use.
+    fn apart(&self, isolation: &str) -> Apart {
+        Apart {
+            renewed: self.renewed.load(Ordering::SeqCst),
+            key: Arc::from(isolation),
+        }
+    }
+
+    fn prefs(&self, isolation: &str) -> StreamPrefs {
+        let mut prefs = StreamPrefs::new();
+        prefs.set_isolation(self.apart(isolation));
+        prefs
+    }
+}
+
+/// Returns the runtime Arti is given, on `held`: its tasks and timers are
+/// the crate's, its connections to relays are made by `relays`, and it
+/// provides no other socket.
+#[cfg(unix)]
+fn runtime_of(
+    held: &runtime::Held,
+    relays: Arc<dyn ConnectRelay>,
+) -> CompoundRuntime<
+    runtime::Held,
+    runtime::Held,
+    PreferredRuntime,
+    relays::Relays,
+    relays::Nothing,
+    PreferredRuntime,
+    relays::Nothing,
+> {
+    let plain = held.plain();
+    CompoundRuntime::new(
+        held.clone(),
+        held.clone(),
+        plain.clone(),
+        relays::Relays::new(relays),
+        relays::Nothing,
+        plain,
+        relays::Nothing,
+    )
+}
+
+/// Returns the runtime Arti is given, as above, on systems without Unix
+/// sockets, where the system's runtime has none to give.
+#[cfg(not(unix))]
+fn runtime_of(
+    held: &runtime::Held,
+    relays: Arc<dyn ConnectRelay>,
+) -> CompoundRuntime<
+    runtime::Held,
+    runtime::Held,
+    PreferredRuntime,
+    relays::Relays,
+    PreferredRuntime,
+    PreferredRuntime,
+    relays::Nothing,
+> {
+    let plain = held.plain();
+    CompoundRuntime::new(
+        held.clone(),
+        held.clone(),
+        plain.clone(),
+        relays::Relays::new(relays),
+        plain.clone(),
+        plain,
+        relays::Nothing,
+    )
+}
+
+/// Returns the changes in a directory that reports its changes through
+/// `events` and what the network asks of clients through `statuses`: each
+/// consensus taken, and whether the network requires what the build lacks.
+///
+/// `events` is subscribed to before `statuses` is first read, and that
+/// first reading is reported first, so a requirement that came before
+/// anyone subscribed is not missed: the directory tells a subscriber only
+/// of changes after it subscribed.
+fn changes_of(
+    events: impl futures_core::Stream<Item = DirEvent> + Send + 'static,
+    statuses: impl Fn() -> Option<(SystemTime, Arc<ProtoStatuses>)> + Send + 'static,
+) -> Changes {
+    let obsolete = move || {
+        statuses()
+            .and_then(|(published, statuses)| protocols::required_and_lacking(published, &statuses))
+            .map(Change::Obsolete)
+    };
+    Changes {
+        first: obsolete(),
+        events: Some(Box::pin(events)),
+        obsolete: Box::new(obsolete),
+    }
+}
+
+/// The changes in a running client's directory, as a stream: what the
+/// network requires that the build lacks, as first read, and then each
+/// change as the directory reports it.
+pub(crate) struct Changes {
+    /// The first reading of what the network requires, told before any
+    /// event.
+    first: Option<Change>,
+    /// The directory's events, or none once they have ended or for a
+    /// client without a directory.
+    events: Option<Pin<Box<dyn futures_core::Stream<Item = DirEvent> + Send>>>,
+    /// Reads what the network requires that the build lacks, as the
+    /// directory stands.
+    obsolete: Box<dyn Fn() -> Option<Change> + Send>,
+}
+
+impl futures_core::Stream for Changes {
+    type Item = Change;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Change>> {
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(first));
+        }
+        loop {
+            let Some(events) = self.events.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match std::task::ready!(events.as_mut().poll_next(cx)) {
+                Some(DirEvent::NewConsensus) => return Poll::Ready(Some(Change::Consensus)),
+                Some(DirEvent::NewProtocolRecommendation) => {
+                    if let Some(change) = (self.obsolete)() {
+                        return Poll::Ready(Some(change));
+                    }
+                }
+                Some(_) => {}
+                None => self.events = None,
+            }
+        }
+    }
+}
+
+/// Converts a failure that Arti reports into this crate's kinds.
+fn failure(kind: ArtiKind) -> Error {
+    Error::new(match kind {
+        ArtiKind::RemoteHostNotFound => ErrorKind::NameNotFound,
+        ArtiKind::RemoteHostResolutionFailed => ErrorKind::LookupFailed,
+        ArtiKind::RemoteConnectionRefused => ErrorKind::ConnectionRefused,
+        ArtiKind::ExitPolicyRejected => ErrorKind::ExitRefused,
+        ArtiKind::ExitTimeout | ArtiKind::RemoteNetworkTimeout => ErrorKind::TimedOut,
+        // This client's own path: its guards could not be reached, no path
+        // fits, or its own circuits timed out.
+        ArtiKind::TorAccessFailed | ArtiKind::NoPath | ArtiKind::TorNetworkTimeout => {
+            ErrorKind::NoPath
+        }
+        ArtiKind::RemoteStreamReset => ErrorKind::Reset,
+        ArtiKind::RemoteStreamClosed => ErrorKind::Closed,
+        // An address Arti will not ask an exit relay for, as one of this
+        // machine or its network: no circuit reaches it.
+        ArtiKind::ForbiddenStreamTarget => ErrorKind::InvalidAddress,
+        ArtiKind::OnionServiceAddressInvalid | ArtiKind::InvalidStreamTarget => {
+            ErrorKind::InvalidOnion
+        }
+        ArtiKind::OnionServiceMissingClientAuth => ErrorKind::OnionNeedsKey,
+        ArtiKind::OnionServiceWrongClientAuth => ErrorKind::OnionWrongKey,
+        ArtiKind::OnionServiceNotFound | ArtiKind::OnionServiceNotRunning => {
+            ErrorKind::OnionNotFound
+        }
+        // The service is published, and this client reached the Tor
+        // network: the service, or a relay it is reached through, failed.
+        ArtiKind::OnionServiceConnectionFailed | ArtiKind::OnionServiceProtocolViolation => {
+            ErrorKind::OnionNoAnswer
+        }
+        _ => ErrorKind::Failed,
+    })
+}
+
+/// Returns the relay addresses of the fallback directories the client is
+/// built with, which it may contact before it has a directory.
+pub(crate) fn fallback_relays() -> Vec<SocketAddr> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the default network configuration is Arti's own and always builds"
+    )]
+    let network = arti_client::config::dir::NetworkConfigBuilder::default()
+        .build()
+        .expect("the default network configuration builds");
+    network
+        .fallback_caches()
+        .iter()
+        .flat_map(tor_linkspec::HasAddrs::addrs)
+        .collect()
+}
+
+/// Returns Arti's configuration, with its state and cache in `dir` and its
+/// key store in memory, or `None` if Arti rejects it.
+fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
+    let mut builder = TorClientConfigBuilder::from_directories(
+        dir.join(crate::state::STATE),
+        dir.join(crate::state::CACHE),
+    );
+    // By default Arti trusts the group named after the user, and finds it
+    // by asking the system's user database for the user's name, groups and
+    // entry. A user database on a network server (LDAP, NIS) is then asked
+    // outside Tor. The working folder is private to the user, so a trusted
+    // group adds nothing: the permission checks still refuse any folder the
+    // group or others can write or read.
+    #[cfg(all(
+        target_family = "unix",
+        not(target_os = "ios"),
+        not(target_os = "android"),
+        not(target_os = "tvos"),
+    ))]
+    builder.storage().permissions().trust_no_group_id();
+    // The checks apply whatever the environment says: no variable may let
+    // another user's folder hold the Tor client's files.
+    builder.storage().permissions().ignore_environment();
+    // By default Arti's key store is a folder of files in its state. Here
+    // it is held in memory only, so keys given at any time leave nothing on
+    // disk; C Tor's folders are read by the crate, not by Arti.
+    builder
+        .storage()
+        .keystore()
+        .primary()
+        .kind(ExplicitOrAuto::Explicit(ArtiKeystoreKind::Ephemeral));
+    // If there are bridges, Tor's connections go to them alone.
+    for bridge in ways.bridges {
+        builder
+            .bridges()
+            .bridges()
+            .push(bridge.line().parse().ok()?);
+    }
+    // Each transport by its literal path, so nothing in it is expanded,
+    // started only when one of its bridges needs it.
+    for transport in ways.transports {
+        let mut made = arti_client::config::pt::TransportConfigBuilder::default();
+        made.protocols(
+            transport
+                .names()
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?,
+        )
+        .path(arti_client::config::CfgPath::new_literal(
+            transport.program(),
+        ))
+        .arguments(transport.arguments().map(str::to_owned).collect())
+        .run_on_startup(false);
+        builder.bridges().transports().push(made);
+    }
+    #[cfg(feature = "private-network")]
+    if let Some(authorities) = ways.network {
+        private_network(&mut builder, authorities)?;
+    }
+    builder.build().ok()
+}
+
+/// Puts the client on the private network of `authorities` in place of the
+/// public one.
+///
+/// Only their signatures make a consensus, and their relays are the only
+/// caches the directory is first fetched from. The public network's
+/// authorities are not configured at all, so nothing is ever sent to them.
+/// A private network runs its relays on one or a few machines, often in
+/// one address block, which Arti would never put in one circuit, so every
+/// relay is treated as being in a block of its own.
+#[cfg(feature = "private-network")]
+fn private_network(
+    builder: &mut TorClientConfigBuilder,
+    authorities: &[crate::private_network::DirectoryAuthority],
+) -> Option<()> {
+    use tor_llcrypto::pk::ed25519::Ed25519Identity;
+    use tor_llcrypto::pk::rsa::RsaIdentity;
+    let network = builder.tor_network();
+    let contacts = network.authorities();
+    contacts.set_v3idents(
+        authorities
+            .iter()
+            .map(|authority| RsaIdentity::from_hex(authority.v3_identity()))
+            .collect::<Option<Vec<_>>>()?,
+    );
+    contacts.set_uploads(Vec::new());
+    contacts.set_downloads(Vec::new());
+    contacts.set_votes(Vec::new());
+    let mut caches = Vec::new();
+    for authority in authorities {
+        let mut cache = arti_client::config::dir::FallbackDir::builder();
+        cache
+            .rsa_identity(RsaIdentity::from_hex(authority.rsa_identity())?)
+            .ed_identity(Ed25519Identity::from_base64(authority.ed25519_identity())?)
+            .orports()
+            .push(authority.addr());
+        caches.push(cache);
+    }
+    network.set_fallback_caches(caches);
+    // Wider than any address, so no two relays share a block.
+    builder
+        .path_rules()
+        .ipv4_subnet_family_prefix(33)
+        .ipv6_subnet_family_prefix(129);
+    Some(())
+}
+
+/// Returns whether `hex` is an RSA identity in Tor's notation: 40
+/// hexadecimal digits.
+#[cfg(feature = "private-network")]
+pub(crate) fn is_rsa_identity(hex: &str) -> bool {
+    tor_llcrypto::pk::rsa::RsaIdentity::from_hex(hex).is_some()
+}
+
+/// Returns whether `base64` is an Ed25519 identity in Tor's notation.
+#[cfg(feature = "private-network")]
+pub(crate) fn is_ed25519_identity(base64: &str) -> bool {
+    tor_llcrypto::pk::ed25519::Ed25519Identity::from_base64(base64).is_some()
+}
+
+/// How the client reaches the Tor network when it does not do so on its
+/// own: the bridges it uses exclusively, the transports that carry the
+/// connections to bridges that name one, and the private network it uses
+/// in place of the public one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ways<'a> {
+    pub(crate) bridges: &'a [crate::bridge::Bridge],
+    pub(crate) transports: &'a [crate::bridge::Transport],
+    #[cfg(feature = "private-network")]
+    pub(crate) network: Option<&'a [crate::private_network::DirectoryAuthority]>,
+}
+
+/// Returns whether `name` is a pluggable transport name, as Tor reads one.
+pub(crate) fn is_transport_name(name: &str) -> bool {
+    name.parse::<arti_client::config::PtTransportName>().is_ok()
+}
+
+/// A change in a running client's directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// The client took a new consensus.
+    Consensus,
+    /// The network now requires what the build lacks, in Tor's notation.
+    Obsolete(String),
+}
+
+/// Converts what Arti finds blocking the client into the crate's terms.
+fn blockage_of(kind: &arti_client::status::BlockageKind) -> crate::Blockage {
+    use arti_client::status::BlockageKind as Kind;
+    match kind {
+        Kind::Offline => crate::Blockage::NoNetwork,
+        Kind::Filtering => crate::Blockage::Filtered,
+        Kind::ClockSkewed => crate::Blockage::ClockSkewed,
+        Kind::CantBootstrap => crate::Blockage::NoRelayList,
+        _ => crate::Blockage::TorUnreachable,
+    }
+}
+
+/// Converts a failure to build the client, before it reaches the network,
+/// into the crate's terms: a fault of this machine, such as its working
+/// folder, not of the network. Arti's own error is not passed on; its
+/// message names the folder.
+fn local_failure(error: &arti_client::Error) -> Error {
+    let what = match error.kind() {
+        ArtiKind::FsPermissions => "the Tor client's working folder is not the user's alone",
+        ArtiKind::PersistentStateAccessFailed | ArtiKind::CacheAccessFailed => {
+            "the Tor client could not use its working folder"
+        }
+        ArtiKind::InvalidConfig | ArtiKind::InvalidConfigTransition => {
+            "the Tor client refused its configuration"
+        }
+        _ => "the Tor client could not be built on this machine",
+    };
+    Error::io(ErrorKind::Failed, std::io::Error::other(what))
+}
+
+/// Returns the crate's error for a client that could not start:
+/// [`ErrorKind::Obsolete`] if the directory it kept already requires what
+/// the build lacks, and [`ErrorKind::TorUnreachable`] otherwise.
+fn start_failure(error: &arti_client::Error) -> Error {
+    if error.kind() == ArtiKind::SoftwareDeprecated {
+        Error::new(ErrorKind::Obsolete)
+    } else {
+        Error::new(ErrorKind::TorUnreachable)
+    }
+}
+
+/// Reads `text` as Tor reads a bridge line, returning the bridge's address,
+/// the transport it names, if any, and the line in Tor's format.
+pub(crate) fn read_bridge(
+    text: &str,
+) -> Result<(SocketAddr, Option<String>, String), crate::bridge::BridgeError> {
+    use arti_client::config::{ChannelMethod, HasChanMethod as _};
+    use tor_guardmgr::bridge::BridgeConfig;
+    let malformed = crate::bridge::BridgeError::Malformed;
+    let bridge = text.parse::<BridgeConfig>().map_err(|_| malformed)?;
+    let (addr, transport) = match bridge.chan_method() {
+        ChannelMethod::Direct(addrs) => (addrs.first().copied().ok_or(malformed)?, None),
+        ChannelMethod::Pluggable(target) => match target.addr() {
+            tor_linkspec::PtTargetAddr::IpPort(addr) => {
+                (*addr, Some(target.transport().to_string()))
+            }
+            // A bridge known by a host name, or by no address at all, which
+            // some transports accept: the crate gives every bridge an
+            // address.
+            _ => return Err(malformed),
+        },
+        _ => return Err(malformed),
+    };
+    Ok((addr, transport, bridge.to_string()))
+}
+
+/// Where a stream on a given circuit leads: an address, or a name with its
+/// port, which the exit relay looks up.
+enum Leading<'a> {
+    Address(SocketAddr),
+    Name(&'a str, u16),
+}
+
+/// Returns the port a circuit's exit relay must allow, for IPv6 or IPv4.
+fn target_port(ipv6: bool, port: u16) -> TargetPort {
+    if ipv6 {
+        TargetPort::ipv6(port)
+    } else {
+        TargetPort::ipv4(port)
+    }
+}
+
+/// Opens a stream to `leading` on `tunnel` as Arti opens one, within its
+/// time limit. A failure carries its kind, if Arti reports one.
+async fn begin(
+    tunnel: &ClientDataTunnel,
+    leading: &Leading<'_>,
+) -> Result<Stream, Option<ArtiKind>> {
+    let (host, port) = match leading {
+        Leading::Address(address) => {
+            // Arti refuses to ask an exit relay for an address of this
+            // machine or its network when it opens a stream itself. Here the
+            // stream is opened on a given circuit, where Arti does not
+            // check.
+            if crate::net::zone::zone_of(*address) != crate::net::zone::Zone::Tor {
+                return Err(Some(ArtiKind::ForbiddenStreamTarget));
+            }
+            (address.ip().to_string(), address.port())
+        }
+        // A name that is an address is led here as the address, so this
+        // is a name for the exit relay to look up.
+        Leading::Name(name, port) => ((*name).to_owned(), *port),
+    };
+    let opening = tunnel.begin_stream(&host, port, None);
+    match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
+        Ok(Ok(stream)) => Ok(ending::stream(stream)),
+        Ok(Err(error)) => Err(Some(error.kind())),
+        Err(_) => Err(None),
+    }
+}
+
+/// Returns whether `host` names a valid onion service, judged by its last
+/// two labels, as Tor reads it.
+pub(crate) fn is_onion_address(host: &str) -> bool {
+    let service = host
+        .rmatch_indices('.')
+        .nth(1)
+        .map_or(host, |(at, _)| &host[at + 1..]);
+    service.parse::<HsId>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fallback_relays_are_public_tor_relays() {
+        let relays = fallback_relays();
+        assert!(relays.len() > 100, "only {} fallback relays", relays.len());
+        for relay in &relays {
+            assert_eq!(
+                crate::net::zone::zone(relay.ip()),
+                crate::gate::Zone::Tor,
+                "{relay}"
+            );
+            assert_ne!(relay.port(), 0, "{relay}");
+        }
+    }
+
+    /// Reaches no relay, and counts how many it was asked for.
+    #[derive(Default)]
+    struct NoRelays(std::sync::atomic::AtomicUsize);
+
+    impl ConnectRelay for NoRelays {
+        fn connect(&self, _: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) })
+        }
+    }
+
+    /// Returns a folder belonging to the user alone, for a test client.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("underneath-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        dir
+    }
+
+    /// Waits until `done` returns true, for a few seconds at most.
+    async fn eventually(done: impl Fn() -> bool) -> bool {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        done()
+    }
+
+    /// A key is added to the client's store while it runs, given again,
+    /// replaced and removed, on a client that is never bootstrapped, so
+    /// nothing is reached.
+    #[tokio::test]
+    async fn keys_come_and_go_while_the_client_runs() {
+        let dir = folder("keystore");
+        let tor = Tor::unstarted(&dir);
+        let service = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad";
+        let mut secret = [7; 32];
+        let key = ClientKey::from_bytes(service, &mut secret).unwrap();
+        assert!(!tor.has_key(service));
+        tor.insert_key(&key).unwrap();
+        assert!(tor.has_key(service));
+        // The same key again, and then another key for the same service,
+        // which replaces it.
+        tor.insert_key(&key).unwrap();
+        let mut other = [8; 32];
+        let replacing = ClientKey::from_bytes(service, &mut other).unwrap();
+        tor.insert_key(&replacing).unwrap();
+        assert!(tor.has_key(service));
+        tor.remove_key(&format!("{service}.onion")).unwrap();
+        assert!(!tor.has_key(service));
+        // Nothing of the key was written to disk.
+        let mut written = Vec::new();
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    written.push(entry.path());
+                }
+            }
+        }
+        // Arti's lock files and its directory database, and nothing of a
+        // key.
+        assert!(
+            written.iter().all(|path| {
+                let below = path.strip_prefix(&dir).unwrap_or(path);
+                !below.to_string_lossy().contains("key")
+            }),
+            "{written:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start goes as far as the unreachable network allows: it waits for
+    /// relays, and does not fail before it has tried them, as a start that
+    /// read the client too early would.
+    #[tokio::test]
+    async fn a_start_waits_for_the_network() {
+        let dir = folder("start");
+        let starting = Tor::start(
+            &dir,
+            Arc::new(NoRelays::default()),
+            Ways::default(),
+            &|_| {},
+        );
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), starting).await;
+        assert!(
+            waited.is_err(),
+            "the start ended: {:?}",
+            waited.map(Result::err)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start whose caller gives up, as at its own time limit, ends what it
+    /// began: no Arti task is left, no relay is asked for any more, and
+    /// nothing holds the client's tasks once the caller has dropped its
+    /// means of ending them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_cut_short_leaves_nothing_running() {
+        let dir = folder("cut-short");
+        let relays = Arc::new(NoRelays::default());
+        let begun = Mutex::new(None);
+        let took = |ender| *locked(&begun) = Some(ender);
+        let starting = Tor::start(&dir, relays.clone(), Ways::default(), &took);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), starting).await;
+        assert!(waited.is_err());
+        let ender = locked(&begun).take().unwrap();
+        assert!(eventually(|| ender.running() == 0).await);
+        // Asked for while it started, and never again.
+        let asked = relays.0.load(Ordering::SeqCst);
+        assert!(asked > 0);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(relays.0.load(Ordering::SeqCst), asked);
+        let held = ender.0.held();
+        drop(ender);
+        assert!(eventually(|| !held()).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start in progress can be ended from outside, and then fails, where
+    /// it would otherwise have waited for the network forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_ended_from_outside_fails_at_once() {
+        let dir = folder("ended");
+        let (begun, mut ender) = tokio::sync::mpsc::unbounded_channel();
+        let starting = {
+            let dir = dir.clone();
+            tokio::spawn(async move {
+                Tor::start(
+                    &dir,
+                    Arc::new(NoRelays::default()),
+                    Ways::default(),
+                    &move |ender| {
+                        let _ = begun.send(ender);
+                    },
+                )
+                .await
+                .map(|_| ())
+            })
+        };
+        let ender = ender.recv().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ender.end();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(5), starting)
+            .await
+            .expect("the start went on")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::Stopped);
+        assert!(eventually(|| ender.running() == 0).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lookup or connection in progress when the client ends fails, and so
+    /// does one made afterwards: Arti's own time limits never run out then.
+    #[tokio::test]
+    async fn what_waits_on_a_client_that_ends_fails() {
+        let dir = folder("waits");
+        let tor = Arc::new(Tor::unstarted(&dir));
+        let waiting = {
+            let tor = Arc::clone(&tor);
+            tokio::spawn(async move {
+                tor.unless_ended(std::future::pending::<Result<(), Error>>())
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        tor.end();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("it waits on")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::Stopped);
+        let limit = std::time::Duration::from_secs(5);
+        let address = "192.0.2.7:443".parse().unwrap();
+        let connected = tokio::time::timeout(limit, tor.connect("a", address)).await;
+        assert_eq!(
+            connected.expect("it waits").map(|_| ()).unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
+        let looked_up =
+            tokio::time::timeout(limit, tor.resolve("a", "example.com", IpVersion::Any)).await;
+        assert_eq!(
+            looked_up.expect("it waits").unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
+        // Ended because the network left the build behind, it says so.
+        let obsolete = Tor::unstarted(&dir);
+        obsolete.end_obsolete();
+        let connected = tokio::time::timeout(limit, obsolete.connect("a", address)).await;
+        assert_eq!(
+            connected.expect("it waits").map(|_| ()).unwrap_err().kind(),
+            ErrorKind::Obsolete
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Streams of one isolation key may share a circuit, those of two never
+    /// do, and none shares a circuit built before the circuits were
+    /// renewed; nothing is kept for a key.
+    #[tokio::test]
+    async fn isolation_keys_keep_circuits_apart_and_renewing_starts_anew() {
+        use tor_circmgr::isolation::Isolation as _;
+        let dir = folder("apart");
+        let tor = Tor::unstarted(&dir);
+        let one = tor.apart("k\0one");
+        assert!(one.compatible(&tor.apart("k\0one")));
+        assert!(one.join(&tor.apart("k\0one")).is_some());
+        assert!(!one.compatible(&tor.apart("k\0two")));
+        assert!(one.join(&tor.apart("h\0one")).is_none());
+        tor.renew_circuits();
+        assert!(!one.compatible(&tor.apart("k\0one")));
+        assert!(tor.apart("k\0one").compatible(&tor.apart("k\0one")));
+        // Arti may write it to its log, so the key is not shown.
+        assert!(!format!("{one:?}").contains("one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_more_circuits_are_kept_than_the_limit() {
+        let now = Instant::now();
+        let ip = |last: u8| IpAddr::from([192, 0, 2, last]);
+        let key = |last: u8| ("a".to_owned(), Toward::Address(ip(last)));
+        let mut kept = Kept::new(3);
+        for last in 1..=3 {
+            kept.keep(key(last), last, now, |_| false);
+        }
+        // A circuit kept again counts as the most recent.
+        kept.keep(key(1), 1, now, |_| false);
+        kept.keep(key(4), 4, now, |_| false);
+        assert_eq!(kept.circuits.len(), 3);
+        assert_eq!(kept.get(&key(2), now), None);
+        assert_eq!(kept.get(&key(1), now), Some(1));
+        // Circuits that have closed are dropped first.
+        kept.keep(key(5), 5, now, |circuit| *circuit == 3);
+        assert_eq!(kept.get(&key(3), now), None);
+        assert_eq!(kept.get(&key(1), now), Some(1));
+        assert_eq!(kept.circuits.len(), 3);
+        for last in 6..=200 {
+            kept.keep(key(last), last, now, |_| false);
+        }
+        assert_eq!(kept.circuits.len(), 3);
+        kept.clear();
+        assert_eq!(kept.get(&key(200), now), None);
+    }
+
+    #[test]
+    fn a_circuit_used_lately_is_kept_longest() {
+        let now = Instant::now();
+        let name = |name: &str| ("a".to_owned(), Toward::Name(name.to_owned()));
+        let mut kept = Kept::new(2);
+        kept.keep(name("one.example"), 1, now, |_| false);
+        kept.keep(name("two.example"), 2, now, |_| false);
+        kept.used(&name("one.example"), now);
+        kept.keep(name("three.example"), 3, now, |_| false);
+        assert_eq!(kept.get(&name("one.example"), now), Some(1));
+        assert_eq!(kept.get(&name("two.example"), now), None);
+        // Names and addresses, and isolation keys, are kept apart.
+        let address = (
+            "a".to_owned(),
+            Toward::Address(IpAddr::from([192, 0, 2, 1])),
+        );
+        assert_eq!(kept.get(&address, now), None);
+        assert_eq!(
+            kept.get(
+                &("b".to_owned(), Toward::Name("one.example".to_owned())),
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_circuit_idle_too_long_is_no_longer_kept() {
+        let start = Instant::now();
+        let later = |seconds| start + std::time::Duration::from_secs(seconds);
+        let key = ("a".to_owned(), Toward::Name("example.com".to_owned()));
+        let mut kept = Kept::new(4);
+        kept.keep(key.clone(), 1, start, |_| false);
+        assert_eq!(kept.get(&key, later(KEPT_IDLE.as_secs() - 1)), Some(1));
+        // Each stream it takes keeps it longer, past the circuit's own ten
+        // minutes and past the idle limit counted from the start.
+        kept.used(&key, later(KEPT_IDLE.as_secs() - 1));
+        assert_eq!(kept.get(&key, later(KEPT_IDLE.as_secs() + 600)), Some(1));
+        assert_eq!(kept.get(&key, later(2 * KEPT_IDLE.as_secs() - 1)), None);
+        // An idle one is dropped when another is kept.
+        let other = ("a".to_owned(), Toward::Name("example.org".to_owned()));
+        kept.keep(other.clone(), 2, later(3 * KEPT_IDLE.as_secs()), |_| false);
+        assert_eq!(kept.circuits.len(), 1);
+        assert_eq!(kept.get(&other, later(3 * KEPT_IDLE.as_secs())), Some(2));
+    }
+
+    /// The given bridges go into Arti's configuration, and Arti then
+    /// reaches the network through them alone.
+    #[test]
+    fn bridges_given_are_the_ones_arti_uses() {
+        use tor_guardmgr::GuardMgrConfig as _;
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let bridges: Vec<crate::bridge::Bridge> = ["192.0.2.7:443", "[2001:db8::7]:9001"]
+            .iter()
+            .map(|addr| format!("{addr} {fingerprint}").parse().unwrap())
+            .collect();
+        let made = config(
+            Path::new("/nonexistent"),
+            Ways {
+                bridges: &bridges,
+                ..Ways::default()
+            },
+        )
+        .unwrap();
+        assert!(made.bridges_enabled());
+        let used: &[tor_guardmgr::bridge::BridgeConfig] = made.as_ref();
+        let used: Vec<String> = used.iter().map(ToString::to_string).collect();
+        let given: Vec<&str> = bridges.iter().map(crate::bridge::Bridge::line).collect();
+        assert_eq!(used, given);
+        let none = config(Path::new("/nonexistent"), Ways::default()).unwrap();
+        assert!(!none.bridges_enabled());
+    }
+
+    #[test]
+    fn transports_given_are_the_ones_arti_starts() {
+        use tor_guardmgr::GuardMgrConfig as _;
+        let fingerprint = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let bridges: Vec<crate::bridge::Bridge> = vec![
+            format!("obfs4 192.0.2.7:443 {fingerprint} cert=abc iat-mode=0")
+                .parse()
+                .unwrap(),
+        ];
+        let transports = vec![
+            crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["obfs4"])
+                .unwrap()
+                .arg("-enableLogging"),
+        ];
+        let made = config(
+            Path::new("/nonexistent"),
+            Ways {
+                bridges: &bridges,
+                transports: &transports,
+                #[cfg(feature = "private-network")]
+                network: None,
+            },
+        )
+        .unwrap();
+        assert!(made.bridges_enabled());
+        // What Arti was given, as it prints its own configuration back.
+        let written = format!("{made:?}");
+        assert!(written.contains("lyrebird"), "{written}");
+        assert!(written.contains("-enableLogging"), "{written}");
+        assert!(written.contains("obfs4"), "{written}");
+        // Arti rejects a bridge whose transport is not given.
+        assert!(
+            config(
+                Path::new("/nonexistent"),
+                Ways {
+                    bridges: &bridges,
+                    ..Ways::default()
+                },
+            )
+            .is_none()
+        );
+    }
+
+    /// A private network's authorities are the only ones Arti trusts, and
+    /// their relays the only caches it starts from.
+    #[cfg(feature = "private-network")]
+    #[test]
+    fn a_private_network_replaces_the_public_one() {
+        let authorities = [crate::private_network::DirectoryAuthority::new(
+            "198.18.0.1:5000".parse().unwrap(),
+            "6AAEF07C151A471448123805617269B2C0E8D788",
+            "88584302E35882D30E4D42861FBEE0486276BC39",
+            "lHnbJGPofM3jXXeMasE7lNSpS8MI7aH8X4l6RQXPRwo",
+        )
+        .unwrap()];
+        let made = config(
+            Path::new("/nonexistent"),
+            Ways {
+                network: Some(&authorities),
+                ..Ways::default()
+            },
+        )
+        .unwrap();
+        // What Arti was given, as it prints its own configuration back,
+        // next to what it uses for the public network.
+        let written = format!("{made:?}");
+        let public = format!(
+            "{:?}",
+            config(Path::new("/nonexistent"), Ways::default()).unwrap()
+        );
+        assert!(written.contains("198.18.0.1:5000"), "{written}");
+        assert!(
+            written.contains("ipv4_subnet_family_prefix: 33"),
+            "{written}"
+        );
+        assert!(public.contains("ipv4_subnet_family_prefix: 16"), "{public}");
+        // One authority, and none of the public network's.
+        let v3 = |text: &str| {
+            text.split("v3idents")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .map(str::to_owned)
+        };
+        assert_ne!(v3(&written), v3(&public));
+        assert!(
+            v3(&written).is_some_and(|ids| ids.matches("RsaIdentity").count() == 1),
+            "{written}"
+        );
+    }
+
+    /// Onion service keys are held in memory, and Arti reads no folder of
+    /// keys: it keeps no key file of its own.
+    #[test]
+    fn keys_are_held_in_memory_alone() {
+        let config = config(Path::new("/nonexistent"), Ways::default()).unwrap();
+        assert_eq!(
+            config.keystore().primary_kind(),
+            Some(ArtiKeystoreKind::Ephemeral)
+        );
+        assert_eq!(config.keystore().ctor_client_stores().count(), 0);
+        assert_eq!(config.keystore().ctor_svc_stores().count(), 0);
+    }
+
+    /// A fault of this client's own path and a fault of the service it
+    /// dials are told apart, and both from a timeout at the destination.
+    #[test]
+    fn a_path_is_told_from_a_service() {
+        let kind = |k| failure(k).kind();
+        for k in [
+            ArtiKind::TorAccessFailed,
+            ArtiKind::NoPath,
+            ArtiKind::TorNetworkTimeout,
+        ] {
+            assert_eq!(kind(k), ErrorKind::NoPath);
+        }
+        for k in [
+            ArtiKind::OnionServiceNotFound,
+            ArtiKind::OnionServiceNotRunning,
+        ] {
+            assert_eq!(kind(k), ErrorKind::OnionNotFound);
+        }
+        for k in [
+            ArtiKind::OnionServiceConnectionFailed,
+            ArtiKind::OnionServiceProtocolViolation,
+        ] {
+            assert_eq!(kind(k), ErrorKind::OnionNoAnswer);
+        }
+        assert_eq!(kind(ArtiKind::ExitTimeout), ErrorKind::TimedOut);
+        assert_eq!(kind(ArtiKind::CircuitCollapse), ErrorKind::Failed);
+    }
+}

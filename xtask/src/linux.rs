@@ -1,0 +1,422 @@
+//! `cargo xtask proof`, `lab` and `mingw`, which run Underneath in
+//! containers, each with the checkout mounted read-only and its own
+//! volumes. The crate's image has `strace` for the proof and what the lab
+//! needs to build a private Tor network; the Windows build's image has
+//! MinGW-w64, and Wine where it can run.
+
+use std::path::Path;
+use std::process::Command;
+
+/// An image the checks run in: its tag and the folder of its `Dockerfile`.
+struct Image {
+    tag: &'static str,
+    folder: &'static str,
+    /// The platform it is built for, if not Docker's native one.
+    platform: Option<&'static str>,
+}
+
+/// Underneath's image, from `container/Dockerfile`.
+const UNDERNEATH: Image = Image {
+    tag: "underneath-checks",
+    folder: "container",
+    platform: None,
+};
+
+/// The Windows build's image, from `xtask/mingw/Dockerfile`, for Docker's
+/// native architecture. MinGW-w64 builds for Windows from any architecture,
+/// and the image has Wine only on `x86_64`, the only architecture on which
+/// Wine runs these Windows programs here.
+const MINGW: Image = Image {
+    tag: "underneath-mingw",
+    folder: "xtask/mingw",
+    platform: None,
+};
+
+/// The same image for `x86_64`, with Wine, for Docker on another
+/// architecture that emulates `x86_64`, as Docker Desktop does on Apple
+/// silicon with Rosetta.
+const MINGW_X86_64: Image = Image {
+    tag: "underneath-mingw-x86_64",
+    folder: "xtask/mingw",
+    platform: Some("linux/amd64"),
+};
+
+/// Where a container builds: its own volume, because the source is mounted
+/// read-only.
+const TARGET: &str = "/target";
+
+/// Where Cargo keeps the crates it downloads.
+const REGISTRY: &str = "/usr/local/cargo/registry";
+
+/// The Windows target that MinGW builds for.
+const MINGW_TARGET: &str = "x86_64-pc-windows-gnu";
+
+/// `cargo xtask proof [name]`: the run-time proof of the crate's guarantee.
+///
+/// Runs the proof's ignored tests in the crate's container, which has
+/// `strace` and, for this check, the network. Tracing another process needs
+/// the `SYS_PTRACE` capability. With `only`, runs only the scenarios whose
+/// names contain it, as `cargo test` filters.
+pub(crate) fn proof(workspace: &Path, only: Option<&str>) -> Result<(), String> {
+    names_a_scenario(workspace, "tests/proof.rs", only)?;
+    prepare_image(workspace, &UNDERNEATH, "proof")?;
+    let mut test = vec![
+        "run".to_owned(),
+        "--cap-add".to_owned(),
+        "SYS_PTRACE".to_owned(),
+    ];
+    test.extend(inside_image(workspace, &UNDERNEATH, "proof"));
+    test.extend(
+        [
+            UNDERNEATH.tag,
+            "cargo",
+            "test",
+            "--package",
+            "underneath",
+            "--test",
+            "proof",
+            "--locked",
+            "--offline",
+            "--",
+            "--ignored",
+            // One Tor client at a time, with output in order.
+            "--test-threads=1",
+        ]
+        .map(str::to_owned),
+    );
+    test.extend(only.map(str::to_owned));
+    docker(&test)
+}
+
+/// Fails if `only` matches no test of `file`, as `cargo test` filters by a
+/// part of a name: a mistyped name would otherwise run nothing and pass.
+fn names_a_scenario(workspace: &Path, file: &str, only: Option<&str>) -> Result<(), String> {
+    let Some(only) = only else {
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(workspace.join(file))
+        .map_err(|error| format!("{file}: {error}"))?;
+    if traced_tests(&text).iter().any(|name| name.contains(only)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "no traced scenario in {file} has a name that contains \"{only}\""
+        ))
+    }
+}
+
+/// Returns the names of the tests in `text` that trace a scenario: the
+/// functions marked `#[test]`, other than `scenario`, which runs inside the
+/// traced copy and traces nothing itself.
+fn traced_tests(text: &str) -> Vec<&str> {
+    let mut tests = Vec::new();
+    let mut marked = false;
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with("#[test]") {
+            marked = true;
+        } else if let Some(rest) = line.strip_prefix("fn ") {
+            let name = rest.split('(').next().unwrap_or("");
+            if marked && name != "scenario" {
+                tests.push(name);
+            }
+            marked = false;
+        } else if !line.starts_with("#[") && !line.starts_with("//") && !line.is_empty() {
+            marked = false;
+        }
+    }
+    tests
+}
+
+/// `cargo xtask mingw`: the Windows build for the `x86_64-pc-windows-gnu`
+/// target with MinGW-w64, in a container with no network.
+///
+/// Runs clippy over the whole workspace, so that code compiled only for
+/// Windows is held to the same lints, including the ban on calls that
+/// connect without Tor, and builds the crate's tests. Where Docker runs on
+/// `x86_64` itself, the tests run under Wine; elsewhere, emulated `x86_64`
+/// included, they are only built, and the output says so. Wine is not
+/// Windows, and MinGW is not the MSVC toolchain Windows builds with, but
+/// this catches what fails to build or lint, and what fails even under
+/// Wine, before a Windows machine does.
+pub(crate) fn mingw(workspace: &Path) -> Result<(), String> {
+    let image = mingw_image(workspace);
+    let check = image.tag.trim_start_matches("underneath-");
+    prepare_image(workspace, image, check)?;
+    // Rosetta's emulation of x86_64 kills a program that loads a segment
+    // selector Wine sets for a thread it starts. The crate's own runtime
+    // starts threads in every test process, so under emulation the tests
+    // fail at random, in tests that have nothing wrong with them. There they
+    // are built and not run, and only Docker on x86_64 itself runs them.
+    let emulated = image.platform.is_some();
+    if emulated {
+        eprintln!(
+            "==> emulated: the tests are built, not run under Wine, as Rosetta cannot run \
+             the threads Wine starts; they run where Docker is of x86_64 itself"
+        );
+    }
+    let script = format!(
+        "set -e\n\
+         target={MINGW_TARGET}\n\
+         cargo clippy --workspace --all-targets --locked --offline --target $target -- --deny warnings\n\
+         if [ {emulated} = false ] && command -v wine >/dev/null; then\n\
+             export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine\n\
+             cargo test --package underneath --features static-sqlite --locked --offline --target $target --no-fail-fast\n\
+         else\n\
+             if [ {emulated} = false ]; then echo \"==> under Wine: not run, as Wine runs Windows programs of x86_64 only on x86_64, and this is $(uname -m); built only\" >&2; fi\n\
+             cargo test --package underneath --features static-sqlite --locked --offline --target $target --no-run\n\
+         fi\n"
+    );
+    let mut run = vec!["run".to_owned(), "--network".to_owned(), "none".to_owned()];
+    run.extend(inside_image(workspace, image, check));
+    run.extend([image.tag, "sh", "-c", &script].map(str::to_owned));
+    docker(&run)
+}
+
+/// Returns the image the Windows build runs in: the native one where
+/// Docker is `x86_64` or cannot run anything else, and the `x86_64` image
+/// where Docker emulates it well enough for Rust's compiler to run, which
+/// QEMU emulation does not.
+fn mingw_image(workspace: &Path) -> &'static Image {
+    let architecture = Command::new("docker")
+        .args(["info", "--format", "{{.Architecture}}"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if architecture == "x86_64" {
+        return &MINGW;
+    }
+    let base = std::fs::read_to_string(workspace.join(MINGW.folder).join("Dockerfile"))
+        .ok()
+        .and_then(|file| {
+            file.lines()
+                .find_map(|line| line.strip_prefix("FROM ").map(str::to_owned))
+        });
+    let emulated = base.is_some_and(|base| {
+        Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--platform",
+                "linux/amd64",
+                &base,
+                "rustc",
+                "-vV",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    if emulated {
+        eprintln!("==> Docker is of {architecture}, and emulates x86_64: Wine runs there");
+        &MINGW_X86_64
+    } else {
+        eprintln!(
+            "==> Docker is of {architecture}, and Rust's compiler does not run where it \
+             emulates x86_64: the Windows build is not run under Wine"
+        );
+        &MINGW
+    }
+}
+
+/// `cargo xtask lab [name]`: Underneath on a private Tor network in its
+/// container, with every scenario's system calls traced. With `name`, runs
+/// only the scenarios whose names contain it.
+///
+/// The container has no network. The lab's nodes get their addresses on
+/// its loopback interface, which needs the `NET_ADMIN` capability, and the
+/// trace needs `SYS_PTRACE`. The lab builds the crate with proof of work,
+/// which its onion services require.
+pub(crate) fn lab(workspace: &Path, only: Option<&str>) -> Result<(), String> {
+    names_a_scenario(workspace, "tests/lab.rs", only)?;
+    prepare_image(workspace, &UNDERNEATH, "lab")?;
+    let mut test = vec![
+        "run".to_owned(),
+        "--network".to_owned(),
+        "none".to_owned(),
+        "--cap-add".to_owned(),
+        "NET_ADMIN".to_owned(),
+        "--cap-add".to_owned(),
+        "SYS_PTRACE".to_owned(),
+        "--env".to_owned(),
+        "UNDERNEATH_LAB_CONTAINER=1".to_owned(),
+    ];
+    test.extend(inside_image(workspace, &UNDERNEATH, "lab"));
+    test.extend(
+        [
+            UNDERNEATH.tag,
+            "cargo",
+            "test",
+            "--package",
+            "underneath",
+            "--features",
+            "private-network,proof-of-work",
+            "--test",
+            "lab",
+            "--locked",
+            "--offline",
+            "--",
+            "--ignored",
+            // One scenario at a time, with output in order, and the
+            // figures that scenarios report.
+            "--test-threads=1",
+            "--nocapture",
+        ]
+        .map(str::to_owned),
+    );
+    test.extend(only.map(str::to_owned));
+    docker(&test)
+}
+
+/// `cargo xtask linux`: every offline test of the workspace, with every
+/// feature, on Linux in the crate's container, which has no network.
+///
+/// A development machine of another system never runs what is Linux's
+/// own: abstract Unix names, Multipath TCP, `bind_device`, the in-memory
+/// working folder. The proof and the lab are left out, as `cargo test`
+/// leaves them out anywhere.
+pub(crate) fn linux_tests(workspace: &Path) -> Result<(), String> {
+    prepare_image(workspace, &UNDERNEATH, "linux")?;
+    let mut test = vec!["run".to_owned(), "--network".to_owned(), "none".to_owned()];
+    test.extend(inside_image(workspace, &UNDERNEATH, "linux"));
+    test.extend(
+        [
+            UNDERNEATH.tag,
+            "cargo",
+            "test",
+            "--workspace",
+            "--features",
+            "underneath/private-network,underneath/proof-of-work",
+            "--locked",
+            "--offline",
+        ]
+        .map(str::to_owned),
+    );
+    docker(&test)
+}
+
+/// Builds `image` and downloads the dependencies into the registry volume
+/// of the check `check`.
+fn prepare_image(workspace: &Path, image: &Image, check: &str) -> Result<(), String> {
+    let folder = workspace.join(image.folder);
+    let mut build = vec!["build".to_owned()];
+    build.extend(platform(image));
+    build.extend(["--tag", image.tag, &folder.display().to_string()].map(str::to_owned));
+    docker(&build)?;
+    let mut fetch = vec!["run".to_owned()];
+    fetch.extend(inside_image(workspace, image, check));
+    fetch.extend([image.tag, "cargo", "fetch", "--locked"].map(str::to_owned));
+    docker(&fetch)
+}
+
+/// Returns the arguments shared by every run in `image`'s container for the
+/// check `check`.
+///
+/// The source is mounted read-only, because nothing a container runs,
+/// including build scripts and tests running as root, has reason to change
+/// the checkout or its `.git` (Cargo runs with `--locked` and writes no
+/// lock file). Two volumes belong to the check, one for downloaded crates
+/// and one for build output. They belong to the check rather than the
+/// image, so that the proof, whose container has the network, shares
+/// neither sources nor builds with the lab, whose container has none. With
+/// `--init`, the command is not the container's first process, which would
+/// ignore the signal a stopped `docker run` forwards and leave the
+/// container running. The variables that make a scenario print the Tor
+/// client's log are passed in when they are set, and otherwise not.
+fn inside_image(workspace: &Path, image: &Image, check: &str) -> Vec<String> {
+    let mut arguments = platform(image);
+    arguments.extend([
+        "--rm".to_owned(),
+        "--init".to_owned(),
+        "--volume".to_owned(),
+        format!("{}:/src:ro", workspace.display()),
+        "--volume".to_owned(),
+        format!("underneath-{check}-registry:{REGISTRY}"),
+        "--volume".to_owned(),
+        format!("underneath-{check}-target:{TARGET}"),
+        "--workdir".to_owned(),
+        "/src".to_owned(),
+        "--env".to_owned(),
+        format!("CARGO_TARGET_DIR={TARGET}"),
+        "--env".to_owned(),
+        "UNDERNEATH_PROOF_TRACE".to_owned(),
+        "--env".to_owned(),
+        "UNDERNEATH_LAB_TRACE".to_owned(),
+    ]);
+    arguments
+}
+
+/// Returns `--platform` and the platform of `image`, if it has one.
+fn platform(image: &Image) -> Vec<String> {
+    image
+        .platform
+        .map(|platform| vec!["--platform".to_owned(), platform.to_owned()])
+        .unwrap_or_default()
+}
+
+fn docker(args: &[String]) -> Result<(), String> {
+    crate::run(Command::new("docker").args(args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UNDERNEATH, inside_image, traced_tests};
+    use std::path::Path;
+
+    #[test]
+    fn only_the_tests_that_trace_a_scenario_are_named() {
+        let text = "
+            #[test]
+            #[ignore = \"run by each scenario, under strace\"]
+            fn scenario() {}
+
+            fn on_network(description: &Path) -> Config {}
+
+            /// A comment.
+            #[test]
+            #[ignore = \"needs the lab's container\"]
+            fn a_bridge_is_the_only_relay_connected_to() {}
+
+            #[cfg(feature = \"proof-of-work\")]
+            #[test]
+            fn proof_of_work_is_reached() {}
+        ";
+        assert_eq!(
+            traced_tests(text),
+            [
+                "a_bridge_is_the_only_relay_connected_to",
+                "proof_of_work_is_reached"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_container_reads_the_source_and_keeps_its_crates_and_build_to_its_check() {
+        let proof = inside_image(Path::new("/checkout"), &UNDERNEATH, "proof");
+        let lab = inside_image(Path::new("/checkout"), &UNDERNEATH, "lab");
+        let volumes = |arguments: &[String]| -> Vec<String> {
+            arguments
+                .windows(2)
+                .filter(|pair| pair[0] == "--volume")
+                .map(|pair| pair[1].clone())
+                .collect()
+        };
+        assert_eq!(
+            volumes(&proof),
+            [
+                "/checkout:/src:ro",
+                "underneath-proof-registry:/usr/local/cargo/registry",
+                "underneath-proof-target:/target",
+            ]
+        );
+        // Only the source is shared with the lab, which has no network.
+        let shared: Vec<String> = volumes(&lab)
+            .into_iter()
+            .filter(|volume| volumes(&proof).contains(volume))
+            .collect();
+        assert_eq!(shared, ["/checkout:/src:ro"]);
+        assert!(proof.contains(&"CARGO_TARGET_DIR=/target".to_owned()));
+        assert!(proof.contains(&"UNDERNEATH_PROOF_TRACE".to_owned()));
+        assert!(proof.contains(&"--rm".to_owned()) && proof.contains(&"--init".to_owned()));
+    }
+}

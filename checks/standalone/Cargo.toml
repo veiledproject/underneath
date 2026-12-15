@@ -1,0 +1,25 @@
+# Programs that use Underneath as an application would, with no tokio of
+# their own: `cargo xtask ci` builds them, and fails if any of them names
+# tokio or depends on it. They are never run, except the tests, which
+# reach nothing beyond this machine.
+[package]
+name = "standalone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+underneath = { version = "0.1.0", path = "../.." }
+# TLS over a stream through Underneath, as a program would speak it to a
+# web server: the library built on tokio's I/O traits that most programs
+# use for TLS. Arti does not bring it in. It uses rustls's aws-lc-rs
+# provider, which the crate already builds.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# The configuration tokio-rustls takes. Arti already depends on it, at
+# this version.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+[lints]
+workspace = true

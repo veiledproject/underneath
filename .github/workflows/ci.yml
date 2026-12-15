@@ -1,0 +1,70 @@
+# Runs `cargo xtask ci` on every system Underneath supports. Nothing here
+# reaches the Tor network; the proof and the lab have their own workflows.
+name: ci
+
+on:
+  # Branches only: a release tag runs this workflow through the release workflow.
+  push:
+    branches: ["**"]
+  pull_request:
+  # The release runs it on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read # to check out the repository
+
+concurrency:
+  # A newer push to a pull request supersedes the run of the one before.
+  # Runs of a branch and of a release are never cancelled.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: ci (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      # The newest image of each system, named rather than `-latest`, so a
+      # move to another release of a system is a change of its own here.
+      # Linux runs on x86_64 and arm64; macOS on arm64.
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm, macos-26, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      # Actions are pinned by commit, because a tag can be moved to other
+      # code. The token is not kept in the checkout, where any dependency's
+      # build script could read it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The oldest Rust the crate supports, as Cargo.toml's rust-version
+      # names it, which `cargo xtask ci` also builds with.
+      - name: Install the oldest supported Rust
+        shell: bash
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          rustup toolchain install "$oldest" --profile minimal
+      # The release of cargo-deny that this release of the action names, so
+      # Dependabot's update of the action moves it.
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask ci
+
+  # Builds and lints the workspace for Windows with MinGW-w64 in a
+  # container, and runs the crate's tests under Wine, which the x86_64
+  # runner supports.
+  mingw:
+    name: Windows build with MinGW
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo xtask mingw

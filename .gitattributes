@@ -1,0 +1,7 @@
+# Text is kept with LF line ends everywhere.
+* text=auto eol=lf
+
+# Not part of release archives.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.editorconfig export-ignore

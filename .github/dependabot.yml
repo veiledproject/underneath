@@ -1,0 +1,39 @@
+# Proposes updates of the workflows' actions, the containers' images and
+# the crates, each as a pull request to review before it is merged.
+# Actions are pinned to a commit hash with their version in a comment,
+# and images to a digest beside their release tag. A release is proposed
+# only a week after it is out, so one that is pulled or found to be
+# compromised soon after is never proposed.
+#
+# Arti's crates are pinned to one release, and the Rust of both images
+# must stay the release rust-toolchain.toml names: a proposal of either
+# is a notice to move by hand, with the checks that come with it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directories: ["/container", "/xtask/mingw"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        patterns: ["*"]

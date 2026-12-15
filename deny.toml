@@ -1,0 +1,188 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Unmaintained crates anywhere in the build, not only those Underneath names
+# itself: most of the build comes through Arti.
+unmaintained = "all"
+# Unsound crates likewise: one whose safe interface can be made to break
+# memory safety, anywhere in the build.
+unsound = "all"
+# Every entry needs a reason, and is removed as soon as it no longer applies.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Fixed in `rsa` 0.10, which Arti 0.49 does not accept. The attack needs RSA private-key operations; a Tor client only verifies RSA signatures." },
+    { id = "RUSTSEC-2024-0436", reason = "`paste` is unmaintained, not vulnerable. Arti depends on it; Underneath cannot replace it." },
+    { id = "RUSTSEC-2026-0542", reason = "`humantime` is unmaintained, not vulnerable. Arti depends on it throughout; Underneath cannot replace it." },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Licences accepted for one named crate only.
+exceptions = [
+    # Arti's runtime traits and its watch of configuration files, in every
+    # build: public-domain dedications, which ask for nothing.
+    { crate = "async_executors", allow = ["Unlicense"] },
+    { crate = "notify", allow = ["CC0-1.0"] },
+    # Under the crate that finds Arti's default folders, in every build:
+    # MPL-2.0 is copyleft per file, and asks only that this crate's own
+    # files stay open, which as a published crate they are.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # The hash of the Bloom filter Arti's onion addresses keep their replay
+    # log in: the Boost licence, which asks for its text in source copies
+    # only, not in binaries.
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+    # Tor's proof of work for onion services, Arti's equix puzzle and the
+    # hashx hash it is built on, and the compiler hashx makes its code
+    # with: only behind the `proof-of-work` feature, off by default. The
+    # LGPL asks that a statically linked program be given out so that its
+    # user can relink it with a changed library; MPL-2.0 is copyleft per
+    # file.
+    { crate = "equix", allow = ["LGPL-3.0-only"] },
+    { crate = "hashx", allow = ["LGPL-3.0-only"] },
+    { crate = "dynasm", allow = ["MPL-2.0"] },
+    { crate = "dynasmrt", allow = ["MPL-2.0"] },
+]
+
+[bans]
+# Arti's own dependency tree contains duplicate versions, so this cannot be an
+# error. The warnings still show when Underneath adds a duplicate of its own.
+multiple-versions = "warn"
+wildcards = "deny"
+# Crates that open connections, resolve names, read proxy settings or check
+# certificates online by themselves.
+deny = [
+    { crate = "reqwest", reason = "HTTP client that connects, resolves and reads proxy settings by itself" },
+    { crate = "ureq", reason = "HTTP client that connects and resolves by itself" },
+    { crate = "isahc", reason = "HTTP client built on libcurl's own networking" },
+    { crate = "curl", reason = "libcurl does its own networking" },
+    { crate = "curl-sys", reason = "libcurl does its own networking" },
+    { crate = "attohttpc", reason = "HTTP client that connects and resolves by itself" },
+    { crate = "surf", reason = "HTTP client that connects and resolves by itself" },
+    { crate = "hickory-resolver", reason = "DNS client" },
+    { crate = "trust-dns-resolver", reason = "DNS client" },
+    { crate = "native-tls", reason = "platform TLS stacks can fetch certificates and revocation data online" },
+    { crate = "rustls-platform-verifier", reason = "platform verifiers can fetch certificates and revocation data online" },
+    { crate = "hyper-util", reason = "its clients connect, resolve and read the system's proxy settings by themselves" },
+    { crate = "tower-http", reason = "it can follow redirects by itself, past Underneath's own name resolution and routing" },
+    { crate = "hyper", reason = "HTTP over connections of its user's making; with it come the clients that make them" },
+    { crate = "hyper-rustls", reason = "HTTP client connections, with roots of its own choosing" },
+    { crate = "hyper-tls", reason = "HTTP client connections over a platform TLS stack" },
+    { crate = "minreq", reason = "HTTP client that connects and resolves by itself" },
+    { crate = "tonic", reason = "gRPC client and server that connect and listen by themselves" },
+    { crate = "quinn", reason = "QUIC, over UDP sockets of its own, which Tor cannot carry" },
+    { crate = "tungstenite", reason = "WebSocket client that connects and resolves by itself" },
+    { crate = "tokio-tungstenite", reason = "WebSocket client that connects and resolves by itself" },
+    { crate = "hickory-proto", reason = "DNS protocol and transports of its own" },
+    { crate = "hickory-client", reason = "DNS client" },
+    { crate = "trust-dns-proto", reason = "DNS protocol and transports of its own" },
+    { crate = "trust-dns-client", reason = "DNS client" },
+    { crate = "c-ares", reason = "DNS resolver" },
+    { crate = "c-ares-sys", reason = "DNS resolver" },
+    { crate = "dns-lookup", reason = "the system's resolver, by name" },
+    { crate = "async-std", reason = "a runtime with sockets and a resolver of its own, outside the ban on direct calls" },
+    { crate = "smol", reason = "a runtime with sockets of its own, outside the ban on direct calls" },
+    { crate = "async-io", reason = "sockets of its own, outside the ban on direct calls" },
+    { crate = "async-net", reason = "sockets and a resolver of its own, outside the ban on direct calls" },
+    { crate = "async-process", reason = "starts programs, outside the check on where one is run" },
+    { crate = "nix", reason = "the system's socket and resolver calls, safe to call" },
+    { crate = "openssl", reason = "a TLS stack that can fetch certificates and revocation data online, and reads its own configuration and environment" },
+    { crate = "openssl-sys", reason = "a TLS stack that can fetch certificates and revocation data online, and reads its own configuration and environment" },
+    { crate = "tokio-native-tls", reason = "platform TLS stacks can fetch certificates and revocation data online" },
+    { crate = "async-native-tls", reason = "platform TLS stacks can fetch certificates and revocation data online" },
+    { crate = "schannel", reason = "Windows' TLS stack, which can fetch certificates and revocation data online" },
+    { crate = "security-framework", reason = "macOS's TLS stack and trust evaluation, which can fetch certificates and revocation data online" },
+    { crate = "rustls-native-certs", reason = "reads the system's trust store, which Tor's connections to its relays do not use" },
+    { crate = "tokio-socks", reason = "connects through a proxy, and resolves the proxy's name by itself" },
+    { crate = "socks", reason = "connects through a proxy, and resolves the proxy's name by itself" },
+    { crate = "whoami", reason = "reads the user's and the machine's names" },
+    { crate = "hostname", reason = "reads the machine's name" },
+    { crate = "gethostname", reason = "reads the machine's name" },
+    { crate = "os_info", reason = "reads what the machine runs, by running programs" },
+    { crate = "sys-info", reason = "reads the machine's name and what it runs" },
+    { crate = "if-addrs", reason = "lists the machine's network interfaces and addresses" },
+    { crate = "local-ip-address", reason = "finds the machine's addresses, with sockets of its own" },
+    { crate = "network-interface", reason = "lists the machine's network interfaces and addresses" },
+    { crate = "netdev", reason = "lists the machine's network interfaces, routes and gateways" },
+    { crate = "igd", reason = "asks the local network's gateway to open ports, over UDP to every machine of it" },
+    { crate = "igd-next", reason = "asks the local network's gateway to open ports, over UDP to every machine of it" },
+    { crate = "mdns", reason = "multicast DNS, to every machine of the local network" },
+    { crate = "sentry", reason = "sends reports of failures to a server" },
+    { crate = "opentelemetry", reason = "sends telemetry to a server" },
+    { crate = "human-panic", reason = "writes a report of a panic, with the machine's details, to a file" },
+    { crate = "color-backtrace", reason = "prints source paths and the environment on a panic" },
+]
+
+# Features that would open a way round the crate, in crates the build
+# holds for other things. A dependency's manifest can turn one on for
+# every crate of the build; this is what says so.
+[[bans.features]]
+crate = "rustix"
+deny = ["net", "all-apis", "io_uring", "runtime"]
+reason = "the system's socket calls, safe to call, its io_uring, which the proof cannot see into, and its calls that run a program; the crate takes rustix for one file-system call"
+
+[[bans.features]]
+crate = "tokio"
+deny = ["full", "io-uring"]
+reason = "io_uring, whose operations the proof cannot see; `process`, which Arti's runtime turns on, cannot be banned, and tokio's process module is named nowhere in the crate"
+
+[[bans.features]]
+crate = "sysinfo"
+deny = ["network", "user", "disk", "component", "linux-netdevs", "c-interface"]
+reason = "Arti asks it for the machine's memory alone: not its network interfaces, users, disks or sensors"
+
+[[bans.features]]
+crate = "tor-rtcompat"
+deny = ["native-tls", "async-std", "smol", "full"]
+reason = "a platform TLS stack, and runtimes with sockets and resolvers of their own"
+
+[[bans.features]]
+crate = "arti-client"
+deny = ["native-tls", "static-native-tls", "accel-openssl", "async-std", "smol", "rpc", "full"]
+reason = "a platform TLS stack, OpenSSL, runtimes with sockets of their own, and Arti's RPC server, which listens"
+
+[[bans.features]]
+crate = "tor-circmgr"
+deny = ["geoip"]
+reason = "it adds a parameter to the circuit manager's call that chooses an exit by its ports, which the crate makes, so the crate would not build"
+
+[[bans.features]]
+crate = "rusqlite"
+deny = ["load_extension", "loadable_extension", "bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl"]
+reason = "SQLite loading code from a file named in a database's query, and OpenSSL"
+
+[[bans.features]]
+crate = "tor-proto"
+deny = ["relay"]
+reason = "a relay's code, which counts circuits and streams for the application's `metrics` recorder"
+
+[[bans.features]]
+crate = "tor-chanmgr"
+deny = ["relay", "metrics"]
+reason = "a relay's code, and channel counts for the application's `metrics` recorder"
+
+[[bans.features]]
+crate = "tor-hsservice"
+deny = ["metrics"]
+reason = "an onion service's counts, labelled with its nickname, for the application's `metrics` recorder"
+
+[[bans.features]]
+crate = "tracing"
+deny = ["log", "log-always"]
+reason = "Arti's events would go to whatever logger the application installed for the `log` crate: the crate promises they reach only a `tracing` subscriber"
+
+# Every crate from crates.io, as published: no other registry, and no
+# repository.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

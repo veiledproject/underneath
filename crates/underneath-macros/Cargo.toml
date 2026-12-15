@@ -1,0 +1,42 @@
+[package]
+name = "underneath-macros"
+description = "The #[main] and #[test] attributes of Underneath, a networking library for Rust in which every connection is anonymous by default. They run async code on its runtime."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+keywords = ["async", "macros", "networking"]
+categories = ["asynchronous"]
+readme = "README.md"
+repository = "https://github.com/veiledproject/underneath"
+homepage = "https://underneath.dev"
+documentation = "https://docs.rs/underneath-macros"
+include = ["/src/**/*.rs", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+[lib]
+proc-macro = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+match_same_arms = "allow"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+allow_attributes = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

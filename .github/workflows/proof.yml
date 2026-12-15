@@ -1,0 +1,36 @@
+# Proves the Tor guarantee on the live Tor network, tracing every scenario
+# for leaks. It runs nightly and on demand rather than on every push,
+# because the live network is outside the project's control and sometimes
+# fails.
+name: proof
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  # The release runs it on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read # to check out the repository
+
+concurrency:
+  # Runs on schedule, on demand and of a release are never cancelled.
+  group: proof-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  proof:
+    name: Proof on the live Tor network
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      # Pinned by commit, because a tag can be moved. The token is not kept
+      # in the checkout, which is mounted into the container.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo xtask proof

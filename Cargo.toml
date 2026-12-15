@@ -1,0 +1,284 @@
+[package]
+name = "underneath"
+description = "A networking library for Rust in which every connection is anonymous by default. Nothing to install, no proxy to configure, no server of your own to run."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+keywords = ["networking", "socket", "anonymity", "privacy", "tor"]
+categories = ["network-programming", "asynchronous"]
+readme = "README.md"
+repository = "https://github.com/veiledproject/underneath"
+homepage = "https://underneath.dev"
+documentation = "https://docs.rs/underneath"
+# What crates.io gets: the library, its examples and its documents, with
+# the data its unit tests read and the documents the README links to. The
+# other tests, the lab's container and the lint configuration belong to the
+# repository, and need it around them.
+include = [
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+    "/tests/fixtures/*.bin",
+    "/docs/GUIDE.md",
+    "/docs/STATE.md",
+    "/README.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/MAINTAINERS.md",
+    "/CHANGELOG.md",
+    "/NOTICE.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
+
+[features]
+default = ["macros"]
+# `#[underneath::main]` and `#[underneath::test]`, which run an `async fn`
+# on the crate's runtime.
+macros = ["dep:underneath-macros"]
+# Compiles SQLite, which holds Arti's directory cache, into the build
+# instead of linking the system's.
+static-sqlite = ["arti-client/static-sqlite"]
+# Tor's proof of work for onion services (`Defences::proof_of_work`):
+# requested from clients by an address defended with it, and computed by
+# the client for an address that requests it. Off by default because it
+# links LGPL-licensed dependencies.
+proof-of-work = ["arti-client/hs-pow-full"]
+# `Config::private_network`: a session on a private Tor network, for
+# testing, as the lab uses.
+private-network = []
+
+[dependencies]
+# The attributes `#[main]` and `#[test]`, a companion crate released with
+# this one at the same version. It is the one crate found by its path, so
+# that the two are built and checked together; the exact version is what
+# crates.io takes once both are published.
+underneath-macros = { version = "=0.1.0", path = "crates/underneath-macros", optional = true }
+# Each Arti crate is pinned to exactly one release. The crate copies
+# private parts of that arti-client and relies on others, which a later
+# release in the same series may change without notice, and an
+# application's build is resolved from these requirements, not from this
+# repository's lock file. For an application built on the crate, this
+# means: its build contains exactly these releases of the crates named
+# here; if it depends on one of them itself, it must ask for a version
+# these satisfy, or cargo finds none that serves both; and to move to
+# another Arti release, it moves to the release of this crate made for it.
+# Arti crates not named here are chosen by Arti's own requirements and may
+# be later patch releases.
+#
+# The Tor client. `onion-service-client` reaches .onion addresses by name,
+# and `vanguards` protects the circuits to them, as Tor does by default.
+# `experimental-api` exposes the circuit manager and the network
+# directory, for a circuit whose exit allows more ports than the first
+# stream's. `onion-service-service` listens on onion addresses. `keymgr`
+# and `ephemeral-keystore` hold the client authorization keys of onion
+# services in an in-memory key store. `bridge-client` reaches the Tor
+# network through bridges the application names, and `pt-client` through
+# the pluggable transports it names, each a program Arti starts.
+arti-client = { version = "=0.49.0", default-features = false, features = [
+    "tokio",
+    "rustls",
+    "compression",
+    "onion-service-client",
+    "onion-service-service",
+    "vanguards",
+    "experimental-api",
+    "keymgr",
+    "ephemeral-keystore",
+    "bridge-client",
+    "pt-client",
+] }
+# The runtime the client runs on, with relay connections made through the
+# application.
+tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
+# Listening on onion addresses: their configuration, the clients they
+# admit, those clients' requests, and the streams they open. Arti already
+# depends on it, at this version, through `onion-service-service`.
+tor-hsservice = { version = "=0.49.0", default-features = false, features = ["restricted-discovery"] }
+# Formats an onion address from its key. Arti already depends on it, at
+# this version.
+safelog = { version = "=0.10.1", default-features = false }
+# The messages that accept or refuse a stream requested of an onion
+# address. Arti already depends on it, at this version.
+tor-cell = { version = "=0.49.0", default-features = false }
+# Parses bridge lines as Tor does, and formats them. Arti already depends
+# on it, at this version, through `bridge-client`.
+tor-guardmgr = { version = "=0.49.0", default-features = false, features = ["bridge-client", "pt-client"] }
+# The address a bridge line gives for a pluggable transport. Arti already
+# depends on it, at this version, through `pt-client`.
+tor-linkspec = { version = "=0.49.0", default-features = false, features = ["pt-client"] }
+# The circuit manager and the network directory, which arti-client's
+# experimental API exposes, for circuits whose exit allows given ports.
+tor-circmgr = { version = "=0.49.0", default-features = false }
+tor-netdir = { version = "=0.49.0", default-features = false }
+# Offline checks of onion addresses, and client authorization keys: the
+# key store type, where a key goes in it, the setting that selects the
+# type, and the x25519 secret that a key is.
+tor-hscrypto = { version = "=0.49.0", default-features = false }
+tor-keymgr = { version = "=0.49.0", default-features = false }
+tor-config = { version = "=0.49.0", default-features = false }
+tor-llcrypto = { version = "=0.49.0", default-features = false }
+# Arti's checks that a file or folder is private to the user.
+fs-mistrust = { version = "=0.16.1", default-features = false }
+# The subprotocols Arti supports as a client, taken from the crates that
+# list them, to compare with what the Tor network recommends; arti-client's
+# own list is private.
+tor-dirmgr = { version = "=0.49.0", default-features = false }
+tor-hsclient = { version = "=0.49.0", default-features = false }
+tor-netdoc = { version = "=0.49.0", default-features = false }
+tor-proto = { version = "=0.49.0", default-features = false }
+tor-protover = { version = "=0.49.0", default-features = false }
+# Each dependency below stays for one reason, given first: trait identity,
+# unsafe system calls, cryptography, a file format, or the foundation. Each
+# is already in every build, through Arti or tokio, at this version.
+#
+# Trait identity: `Stream`, `Spawn` with `FutureObj`, and `AsyncRead`
+# and `AsyncWrite`, which Arti's runtime names.
+futures-core = { version = "0.3", default-features = false, features = ["std"] }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+futures-io = { version = "0.3", default-features = false, features = ["std"] }
+# The foundation: the runtime, sockets and timers that the crate's `net`
+# is built on.
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
+# Trait identity: `BufMut`, which the read methods take, as tokio's do.
+bytes = "1"
+# Unsafe system calls: the socket options tokio does not set (keepalive
+# interval and count, type of service, priority).
+socket2 = { version = "0.6", features = ["all"] }
+# Cryptography: ChaCha20-Poly1305, HKDF and the system's random source,
+# which seal the kept state. The same library is rustls's provider, so
+# a build holds one; its pre-built NASM objects spare a Windows build NASM.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
+# Cryptography: Arti's TLS takes the process's default provider and
+# panics without one, so aws-lc-rs's is installed if the application
+# installed none.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# Cryptography: clears keys from memory with writes that the compiler
+# cannot optimise away.
+zeroize = { version = "1.9", default-features = false }
+# File format: Arti's directory database, read to prune it; the release
+# Arti links, since a build links one SQLite.
+rusqlite = { version = "0.42", default-features = false }
+
+# Unsafe system calls: statfs, which tells whether a folder's file
+# system keeps the working files in memory.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+# The Tor client's log in the proof and the lab, shown only when a
+# scenario asks for it. Arti already depends on it, at this version.
+tracing = "0.1"
+
+# The lab runs its sessions on a private Tor network.
+[[test]]
+name = "lab"
+required-features = ["private-network"]
+
+# The examples that start with `#[underneath::main]` need the macros.
+[[example]]
+name = "echo_server"
+required-features = ["macros"]
+
+[[example]]
+name = "fetch"
+required-features = ["macros"]
+
+[[example]]
+name = "onion_client"
+required-features = ["macros"]
+
+[[example]]
+name = "onion_server"
+required-features = ["macros"]
+
+# docs.rs builds the documentation with every feature enabled, and marks
+# items available only on some systems.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Ignoring a function's return value is not always a mistake.
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+# Arms that do the same thing for different reasons stay separate, each
+# with its reason.
+match_same_arms = "allow"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+# Failures are returned as errors, not panics: a session still has its
+# state to save when it ends.
+panic = "warn"
+unreachable = "warn"
+# Lints are silenced with `expect`, which warns once the lint no longer
+# fires; `allow` is kept for lints that fire on some systems but not others.
+allow_attributes = "warn"
+# Only the application prints. This crate never does, and none of Arti's
+# output reaches anyone through it.
+print_stdout = "warn"
+print_stderr = "warn"
+
+# The workspace: Underneath above is its root package, and its other
+# members are the macros, the program that uses the crate as an
+# application would, and the automation. `cargo publish` leaves this
+# part out of the package.
+[workspace]
+resolver = "3"
+members = ["crates/underneath-macros", "checks/standalone", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+# The lints for xtask and checks/standalone. They match the crate's own,
+# which the crate sets itself because it takes nothing from the workspace.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+match_same_arms = "allow"
+format_push_string = "allow"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+allow_attributes = "warn"
+
+[profile.dev]
+# Line numbers are enough for a backtrace. Full debug information makes
+# every test binary and its object files several times larger, and each
+# build of a test keeps its own copy.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Nothing is debugged inside a dependency.
+debug = false

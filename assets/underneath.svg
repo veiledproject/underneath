@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Underneath</title>
+  <rect width="512" height="512" rx="104" fill="#04060b"/>
+  <path fill="#eef4f9" d="M128 268V134L192 86V268ZM320 268V86L384 134V268Z"/>
+  <path stroke="#7b9cb4" stroke-width="8" d="M56 288H456"/>
+  <path fill="none" stroke="#ff5a3c" stroke-width="30" d="M160 308V340L202 406H310L352 340V308"/>
+</svg>

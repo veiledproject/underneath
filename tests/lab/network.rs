@@ -1,0 +1,528 @@
+//! The lab's private Tor network: directory authorities, exit relays, a
+//! bridge with an obfs4 port, a destination for the exits, and a resolver
+//! that gives the exits the destination's name. Each is a C Tor, socat or
+//! dnsmasq process with its own address on the loopback interface of a
+//! container that has no other network.
+//!
+//! The addresses are in 198.18.0.0/15, the block reserved for testing
+//! networks, which is neither private nor routed. The crate reaches it
+//! through Tor like any public address, and the relays and the bridge treat
+//! it as the internet. Nothing else is reachable in the container, so the
+//! exits can accept every address; clients would read an exit policy that
+//! names only the destination as one that exits nowhere.
+//!
+//! The network is built afresh for each run of the lab, when the first
+//! scenario starts, and its processes end with the run. Each runs under a
+//! shell that stops it once the lab's end of a pipe closes, which happens
+//! however the lab ends.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// The number of directory authorities, enough for a majority to sign a
+/// consensus.
+const AUTHORITIES: u8 = 3;
+
+/// The number of relays besides the authorities, all of them exits.
+/// Together with the authorities, there are enough for the circuits of an
+/// onion service and its clients, which may not share a relay.
+const RELAYS: u8 = 5;
+
+/// The last octet of the bridge's address.
+const BRIDGE: u8 = 20;
+
+/// The onion router port of every node, the authorities' directory port,
+/// and the bridge's obfs4 port.
+const OR_PORT: u16 = 5000;
+const DIR_PORT: u16 = 7000;
+const OBFS4_PORT: u16 = 6000;
+
+/// The destination the exits connect to, the name the lab's resolver gives
+/// it, and what it sends on each connection.
+const DESTINATION_IP: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 1);
+pub(crate) const DESTINATION: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(DESTINATION_IP), 80);
+pub(crate) const DESTINATION_NAME: &str = "destination.example.net";
+pub(crate) const ANSWER: &str = "from the destination of the lab";
+
+/// Two more ports of the destination, each of which sends the address a
+/// connection came from, which is the exit relay it left through: every
+/// relay connects out from its own address.
+pub(crate) const PEER_PORTS: [u16; 2] = [81, 82];
+
+/// A port of the destination that sends back what it reads until the end
+/// of the stream, and then ends its own.
+pub(crate) const ECHO_PORT: u16 = 83;
+
+/// The resolver the exits ask, which knows only the destination's name.
+/// C Tor's exits cannot answer any name without a resolver.
+const RESOLVER: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 53);
+
+/// How long the network may take to agree on its first consensus.
+const FORMING: Duration = Duration::from_secs(240);
+
+/// Returns the address of node `node`.
+fn address(node: u8) -> Ipv4Addr {
+    Ipv4Addr::new(198, 18, 0, node)
+}
+
+/// Returns the network the lab runs on, started once per run.
+pub(crate) fn network() -> &'static Network {
+    static NETWORK: OnceLock<Network> = OnceLock::new();
+    NETWORK.get_or_init(Network::start)
+}
+
+/// The running network: where its description is, and what a scenario may
+/// connect to.
+pub(crate) struct Network {
+    /// The folder that holds its nodes and its description.
+    dir: PathBuf,
+    /// The bridge's RSA identity.
+    bridge_identity: String,
+    /// Its processes, which run as long as the lab does.
+    _processes: Vec<Lifelong>,
+}
+
+impl Network {
+    /// Gives the nodes their addresses, creates the authorities' keys and
+    /// every node's configuration, starts the nodes and the destination,
+    /// and waits for the bridge and for a consensus that lists every relay.
+    fn start() -> Self {
+        assert!(
+            std::env::var_os("UNDERNEATH_LAB_CONTAINER").is_some(),
+            "the lab changes the container it runs in: run it with cargo xtask lab"
+        );
+        let dir = std::env::temp_dir().join(format!("underneath-lab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the lab's folder");
+        let nodes: Vec<u8> = (1..=AUTHORITIES + RELAYS).chain([BRIDGE]).collect();
+        for node in &nodes {
+            add_address(address(*node));
+        }
+        add_address(DESTINATION_IP);
+        add_address(RESOLVER);
+        std::fs::write(dir.join("resolv.conf"), format!("nameserver {RESOLVER}\n"))
+            .expect("the exits' resolver's configuration");
+
+        let authorities: Vec<Authority> = (1..=AUTHORITIES)
+            .map(|node| Authority::make(&dir, node))
+            .collect();
+        let mut lifelines = Vec::new();
+        for node in &nodes {
+            let folder = node_folder(&dir, *node);
+            std::fs::create_dir_all(&folder).expect("a node's folder");
+            private(&folder);
+            let torrc = folder.join("torrc");
+            std::fs::write(&torrc, torrc_of(*node, &dir, &folder, &authorities)).expect("a torrc");
+            lifelines.push(lifelong(
+                Command::new("tor").arg("-f").arg(&torrc).arg("--quiet"),
+                &folder.join("tor.log"),
+            ));
+        }
+        lifelines.push(lifelong(
+            Command::new("dnsmasq")
+                .args([
+                    "--keep-in-foreground",
+                    "--no-resolv",
+                    "--no-hosts",
+                    "--bind-interfaces",
+                    "--user=root",
+                    "--port=53",
+                ])
+                .arg(format!("--listen-address={RESOLVER}"))
+                .arg(format!("--address=/{DESTINATION_NAME}/{DESTINATION_IP}")),
+            &dir.join("resolver.log"),
+        ));
+        lifelines.push(lifelong(
+            Command::new("socat")
+                .arg(format!(
+                    "TCP-LISTEN:{},bind={},reuseaddr,fork",
+                    DESTINATION.port(),
+                    DESTINATION.ip()
+                ))
+                .arg(format!("SYSTEM:echo '{ANSWER}'")),
+            &dir.join("destination.log"),
+        ));
+        for port in PEER_PORTS {
+            lifelines.push(lifelong(
+                Command::new("socat")
+                    .arg(format!(
+                        "TCP-LISTEN:{port},bind={},reuseaddr,fork",
+                        DESTINATION.ip()
+                    ))
+                    .arg("SYSTEM:echo \"$SOCAT_PEERADDR\""),
+                &dir.join(format!("destination-{port}.log")),
+            ));
+        }
+        lifelines.push(lifelong(
+            Command::new("socat")
+                .arg(format!(
+                    "TCP-LISTEN:{ECHO_PORT},bind={},reuseaddr,fork",
+                    DESTINATION.ip()
+                ))
+                .arg("EXEC:cat"),
+            &dir.join("destination-echo.log"),
+        ));
+
+        let network = Self {
+            bridge_identity: wait_for(&dir, || fingerprint(&node_folder(&dir, BRIDGE))),
+            dir,
+            _processes: lifelines,
+        };
+        network.describe(&authorities);
+        network
+    }
+
+    /// Writes the network's description for the scenarios into its folder:
+    /// a line for each authority, and the bridge's two lines.
+    fn describe(&self, authorities: &[Authority]) {
+        let relays = usize::from(AUTHORITIES + RELAYS);
+        // The bridge serves the consensus it holds itself, which can be an
+        // earlier one than the authorities', made before the relays joined.
+        for node in [1, BRIDGE] {
+            let consensus = node_folder(&self.dir, node).join("cached-microdesc-consensus");
+            wait_for(&self.dir, || {
+                let listed = std::fs::read_to_string(&consensus).ok()?;
+                (listed.lines().filter(|line| line.starts_with("r ")).count() >= relays)
+                    .then_some(())
+            });
+        }
+        let lines: Vec<String> = authorities.iter().map(Authority::line).collect();
+        std::fs::write(self.dir.join("authorities"), lines.join("\n")).expect("written");
+        let obfs4 = wait_for(&self.dir, || {
+            let made = std::fs::read_to_string(
+                node_folder(&self.dir, BRIDGE).join("pt_state/obfs4_bridgeline.txt"),
+            )
+            .ok()?;
+            let options = made
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Bridge obfs4 <IP ADDRESS>:<PORT> <FINGERPRINT> ")
+                })?
+                .to_owned();
+            Some(options)
+        });
+        std::fs::write(
+            self.dir.join("bridge"),
+            format!("{} {}", bridge(), self.bridge_identity),
+        )
+        .expect("written");
+        std::fs::write(
+            self.dir.join("bridge-obfs4"),
+            format!("obfs4 {} {} {obfs4}", obfs4_bridge(), self.bridge_identity),
+        )
+        .expect("written");
+    }
+
+    /// Returns the folder a scenario reads the network's description from.
+    pub(crate) fn description(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Returns the onion router ports of the authorities and relays, which are
+/// every relay in the consensus.
+pub(crate) fn relays() -> HashSet<SocketAddr> {
+    (1..=AUTHORITIES + RELAYS)
+        .map(|node| SocketAddr::new(address(node).into(), OR_PORT))
+        .collect()
+}
+
+/// Returns the bridge's onion router port.
+pub(crate) fn bridge() -> SocketAddr {
+    SocketAddr::new(address(BRIDGE).into(), OR_PORT)
+}
+
+/// Returns the bridge's obfs4 port.
+pub(crate) fn obfs4_bridge() -> SocketAddr {
+    SocketAddr::new(address(BRIDGE).into(), OBFS4_PORT)
+}
+
+/// A directory authority and the identities of its keys.
+struct Authority {
+    node: u8,
+    /// The node's folder.
+    folder: PathBuf,
+    /// The v3 identity, from its certificate.
+    v3_identity: String,
+    /// The RSA identity of its relay.
+    rsa_identity: String,
+}
+
+impl Authority {
+    /// Creates the keys of authority `node`: its v3 identity and
+    /// certificate with `tor-gencert`, and its relay's keys with Tor.
+    fn make(dir: &Path, node: u8) -> Self {
+        let folder = node_folder(dir, node);
+        let keys = folder.join("keys");
+        std::fs::create_dir_all(&keys).expect("an authority's keys' folder");
+        private(&folder);
+        let mut gencert = Command::new("tor-gencert")
+            .current_dir(&keys)
+            .args([
+                "--create-identity-key",
+                "--passphrase-fd",
+                "0",
+                "-m",
+                "12",
+                "-a",
+            ])
+            .arg(format!("{}:{DIR_PORT}", address(node)))
+            .args([
+                "-i",
+                "authority_identity_key",
+                "-s",
+                "authority_signing_key",
+                "-c",
+                "authority_certificate",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("tor-gencert, to make an authority's keys");
+        // An empty passphrase.
+        drop(gencert.stdin.take().map(|mut input| input.write_all(b"\n")));
+        assert!(gencert.wait().expect("tor-gencert ran").success());
+        let listed = Command::new("tor")
+            .args(["--quiet", "--ignore-missing-torrc", "-f", "/dev/null"])
+            .args(["--list-fingerprint", "--orport", "1", "--datadirectory"])
+            .arg(&folder)
+            .output()
+            .expect("tor, to make a relay's keys");
+        assert!(listed.status.success(), "{listed:?}");
+        let certificate =
+            std::fs::read_to_string(keys.join("authority_certificate")).expect("a certificate");
+        let v3_identity = certificate
+            .lines()
+            .find_map(|line| line.strip_prefix("fingerprint "))
+            .expect("the certificate's fingerprint")
+            .trim()
+            .to_owned();
+        Self {
+            node,
+            v3_identity,
+            rsa_identity: fingerprint(&folder).expect("the relay's fingerprint"),
+            folder,
+        }
+    }
+
+    /// Returns its `DirAuthority` line, for every node's torrc.
+    fn dir_authority(&self) -> String {
+        format!(
+            "DirAuthority lab{} orport={OR_PORT} no-v2 v3ident={} {}:{DIR_PORT} {}",
+            self.node,
+            self.v3_identity,
+            address(self.node),
+            self.rsa_identity
+        )
+    }
+
+    /// Returns its line in the network's description: its relay's address,
+    /// its v3 identity, and its relay's RSA and Ed25519 identities, in the
+    /// form `DirectoryAuthority::new` takes.
+    fn line(&self) -> String {
+        format!(
+            "{}:{OR_PORT} {} {} {}",
+            address(self.node),
+            self.v3_identity,
+            self.rsa_identity,
+            ed25519_identity(&self.folder)
+        )
+    }
+}
+
+/// Returns the folder of node `node`.
+fn node_folder(dir: &Path, node: u8) -> PathBuf {
+    dir.join(format!("node{node}"))
+}
+
+/// A floor of two seconds on the circuit build timeout clients learn. On
+/// loopback a hop takes about a millisecond, so after a hundred builds a
+/// client's learned timeout falls to Tor's floor of 10 ms; the waits for
+/// an onion service, scaled from it, then end before the service can act,
+/// and jitter abandons ordinary builds until the session's guards are all
+/// marked down. A real network's builds take hundreds of milliseconds,
+/// which this floor stands for.
+const FLOOR: &str = "ConsensusParams cbtmintimeout=2000";
+
+/// Returns the torrc of node `node`, whose folder is `folder` in the lab's
+/// folder `dir`. It holds Tor's settings for a testing network, voting
+/// every twenty seconds so a consensus forms within a minute, and the
+/// node's role.
+fn torrc_of(node: u8, dir: &Path, folder: &Path, authorities: &[Authority]) -> String {
+    let at = address(node);
+    let mut torrc = format!(
+        "TestingTorNetwork 1\n\
+         DataDirectory {folder}\n\
+         RunAsDaemon 0\n\
+         Nickname lab{node}\n\
+         ContactInfo lab\n\
+         Log notice file {folder}/notice.log\n\
+         SafeLogging 0\n\
+         ShutdownWaitLength 0\n\
+         SocksPort 0\n\
+         AssumeReachable 1\n\
+         TestingDirAuthVoteExit *\n\
+         TestingDirAuthVoteGuard *\n\
+         TestingDirAuthVoteHSDir *\n\
+         V3AuthVotingInterval 20\n\
+         V3AuthVoteDelay 4\n\
+         V3AuthDistDelay 4\n\
+         TestingV3AuthInitialVotingInterval 20\n\
+         TestingV3AuthInitialVoteDelay 4\n\
+         TestingV3AuthInitialDistDelay 4\n\
+         V3AuthNIntervalsValid 3\n\
+         Address {at}\n\
+         OutboundBindAddress {at}\n\
+         ORPort {at}:{OR_PORT}\n",
+        folder = folder.display()
+    );
+    for authority in authorities {
+        torrc.push_str(&authority.dir_authority());
+        torrc.push('\n');
+    }
+    let role = if node <= AUTHORITIES {
+        format!(
+            "DirPort {at}:{DIR_PORT}\n\
+             AuthoritativeDirectory 1\n\
+             V3AuthoritativeDirectory 1\n\
+             {FLOOR}\n\
+             ExitPolicy reject *:*\n"
+        )
+    } else if node == BRIDGE {
+        format!(
+            "BridgeRelay 1\n\
+             PublishServerDescriptor 0\n\
+             ExitPolicy reject *:*\n\
+             ServerTransportPlugin obfs4 exec /usr/bin/obfs4proxy\n\
+             ServerTransportListenAddr obfs4 {at}:{OBFS4_PORT}\n\
+             ExtORPort auto\n"
+        )
+    } else {
+        format!(
+            "ExitRelay 1\n\
+             ExitPolicyRejectPrivate 0\n\
+             ExitPolicy accept *:*\n\
+             ServerDNSResolvConfFile {}\n\
+             ServerDNSDetectHijacking 0\n",
+            dir.join("resolv.conf").display()
+        )
+    };
+    torrc + &role
+}
+
+/// Adds `address` to the container's loopback interface.
+fn add_address(address: Ipv4Addr) {
+    let added = Command::new("ip")
+        .args(["address", "add"])
+        .arg(format!("{address}/32"))
+        .args(["dev", "lo"])
+        .status()
+        .expect("ip, to give the loopback interface the lab's addresses");
+    assert!(
+        added.success(),
+        "{address} not added: run the lab with cargo xtask lab"
+    );
+}
+
+/// Makes `folder` private to the user, as Tor requires of its data
+/// directory.
+fn private(folder: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+        .expect("a private folder");
+}
+
+/// Returns the RSA identity in the `fingerprint` file of the node in
+/// `folder`.
+fn fingerprint(folder: &Path) -> Option<String> {
+    let written = std::fs::read_to_string(folder.join("fingerprint")).ok()?;
+    Some(written.split_whitespace().nth(1)?.to_owned())
+}
+
+/// Returns the Ed25519 identity in the `fingerprint-ed25519` file of the
+/// node in `folder`.
+fn ed25519_identity(folder: &Path) -> String {
+    let written = std::fs::read_to_string(folder.join("fingerprint-ed25519"))
+        .expect("a relay's Ed25519 fingerprint");
+    written
+        .split_whitespace()
+        .nth(1)
+        .expect("the identity after the nickname")
+        .to_owned()
+}
+
+/// Waits while the network forms, until `found` returns an answer.
+fn wait_for<T>(dir: &Path, mut found: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = found() {
+            return found;
+        }
+        assert!(
+            started.elapsed() < FORMING,
+            "the lab's network did not form:\n{}",
+            logs(dir)
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Returns the end of each node's log, for a network that did not form.
+fn logs(dir: &Path) -> String {
+    let mut all = String::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return all;
+    };
+    for entry in entries.flatten() {
+        let log = entry.path().join("notice.log");
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            let lines: Vec<&str> = text.lines().collect();
+            let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+            let _ = writeln!(all, "{}:\n{tail}", log.display());
+        }
+    }
+    all
+}
+
+/// A lab process, under the shell that stops it.
+struct Lifelong {
+    _shell: Child,
+    /// The lab's end of the pipe; closing it stops the process.
+    _lifeline: ChildStdin,
+}
+
+/// Starts `command` under a shell that stops it once the lab's end of a
+/// pipe closes: when the handle is dropped, or when the lab ends in a way
+/// no `Drop` sees. Its output goes to `log`.
+fn lifelong(command: &mut Command, log: &Path) -> Lifelong {
+    let program = command.get_program().to_owned();
+    let arguments: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+    let log = std::fs::File::create(log).expect("a log");
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        // A background job gets /dev/null as standard input, so the job
+        // that waits for the pipe to close reads a copy kept on fd 3.
+        .arg(concat!(
+            r#"exec 3<&0; "$0" "$@" 3<&- & running=$!; "#,
+            r#"(read _ <&3; kill "$running") & exec 3<&-; wait "$running""#,
+        ))
+        .arg(program)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(log.try_clone().expect("the log"))
+        .stderr(log)
+        .spawn()
+        .expect("a shell, to run the lab's processes");
+    Lifelong {
+        _lifeline: child.stdin.take().expect("its standard input"),
+        _shell: child,
+    }
+}

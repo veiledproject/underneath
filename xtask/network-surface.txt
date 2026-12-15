@@ -1,0 +1,307 @@
+# The reviewed network surface of the crates Underneath is built from.
+#
+# `cargo xtask network-audit` scans every dependency, with every optional
+# feature on and for every platform, for calls that open a connection,
+# resolve a name, listen, send, connect to a Unix socket, read proxy
+# settings or the file TLS keys are logged to, run another program, or
+# record a value for the `metrics` crate, and fails unless the result
+# matches this list exactly:
+# each call, in each file, as many times. `cargo xtask network-audit --print`
+# prints what the scan finds. Add or change an entry only after reading the
+# code it is about.
+#
+# Format: crate: call=file*count ... | why they are acceptable. A line that
+# starts with a blank continues the entry above it.
+
+# Tor itself
+tor-rtcompat: .connect(=src/compound.rs*2 .connect(=src/general.rs*2 .connect(=src/impls.rs*1
+  .connect(=src/impls/native_tls.rs*1 .connect(=src/impls/rustls.rs*1
+  .connect(=src/impls/tokio.rs*1 .connect(=src/lib.rs*5 .connect(=src/opaque.rs*2
+  .listen(=src/compound.rs*2 .listen(=src/general.rs*1 .listen(=src/impls.rs*1
+  .listen(=src/lib.rs*3 .listen(=src/opaque.rs*2 TcpListener::bind=src/impls/streamops.rs*2
+  TcpListener::bind=src/lib.rs*1 UdpSocket::bind=src/impls/tokio.rs*1
+  UnixListener::bind=src/impls/async_std.rs*1 UnixListener::bind=src/impls/smol.rs*1
+  UnixStream::connect=src/impls/async_std.rs*1 UnixStream::connect=src/impls/smol.rs*1
+  send_to=src/impls/async_std.rs*1 send_to=src/impls/smol.rs*1 send_to=src/impls/tokio.rs*1
+  | Arti's connections to Tor relays, always to an IP address and port. Its UDP provider, which `send_to` belongs to, is not called by any crate in the build. `.listen(` and `TcpListener::bind` are the provider's listening side (a relay, which the crate never runs, and an onion service, whose streams come over Tor's circuits, not a socket), the Unix socket sites are the async-std and smol runtimes, which are not built, and the rest are its tests and documentation.
+tor-chanmgr: .connect(=src/builder.rs*3 .connect(=src/transport/default.rs*1
+  .connect(=src/transport/proxied.rs*1 .listen(=src/transport/default.rs*2 _proxy"=src/config.rs*1
+  | Arti's connections to Tor relays, through tor-rtcompat's runtime above, always to an IP address and port. The one in `transport/proxied.rs` goes to the local proxy a pluggable transport's program opens on loopback, for the transports an application gives underneath; `_proxy"` is the name of Arti's own outbound proxy setting (`outbound_proxy`), which underneath never sets. The `.listen(` calls are in its test module.
+tor-ptmgr: _PROXY"=src/ipc.rs*1
+  | The pluggable-transport manager, which starts the program of a transport the application gives underneath, with the environment the pluggable transport protocol defines added to the process's own. `_PROXY"` is `TOR_PT_PROXY`, set only from Arti's own outbound proxy, which underneath never sets, so none is passed. The program it starts makes connections of its own, to the bridges that name its transports: that is underneath's `Exposure::Transport`, refused by strict mode.
+tor-proto: .connect(=src/channel/handshake.rs*2
+  | The handshake method of a channel that is already open, called in its test module. It opens nothing.
+tor-linkspec: socket_addrs=src/transport.rs*7
+  | An accessor returning the addresses stored for a relay. It resolves nothing.
+tor-guardmgr: socket_addrs=src/filter.rs*1
+  | Calls tor-linkspec's accessor above to filter guards by address. It resolves nothing.
+tor-hsclient: .connect(=src/connect.rs*4
+  | Its own `Context::connect`, which builds circuits to an onion service through Arti's circuit manager (and in its tests). It opens no socket itself; the channels under it are tor-chanmgr's.
+arti-client: .connect(=src/client.rs*2 connect_timeout=src/client.rs*1
+  connect_timeout=src/config.rs*1
+  | `connect_timeout` is a configuration field and its use as a timeout, not a call. `.connect(` is the client's own method, which opens a stream through Tor, called in its test module.
+tor-dirmgr: .listen(=src/event.rs*6
+  | `event.listen()` of the event-listener crate: a waiter for a notification inside the process. It opens no socket.
+event-listener: .listen(=src/lib.rs*3
+  | Its own `listen` method, a waiter for a notification inside the process. It opens no socket.
+
+# The async runtime Arti runs on
+tokio: .connect(=src/net/tcp/socket.rs*1 .connect(=src/net/udp.rs*1
+  .connect(=src/net/unix/datagram/socket.rs*1 .connect(=src/net/unix/socket.rs*1
+  .connect(=src/net/windows/named_pipe.rs*2 .listen(=src/net/tcp/socket.rs*1
+  .listen(=src/net/unix/socket.rs*1 TcpListener::bind=src/net/tcp/listener.rs*1
+  TcpStream::connect=src/net/tcp/stream.rs*1 UdpSocket::bind=src/net/udp.rs*1
+  UnixDatagram::bind=src/net/unix/datagram/socket.rs*1
+  connect_addr=src/net/tcp/stream.rs*2 connect_addr=src/net/unix/stream.rs*3
+  lookup_host=src/net/lookup_host.rs*1 lookup_host=src/net/mod.rs*3 send_to=src/net/udp.rs*4
+  send_to=src/net/unix/datagram/socket.rs*4 to_socket_addrs=src/net/addr.rs*24
+  to_socket_addrs=src/net/lookup_host.rs*1 to_socket_addrs=src/net/mod.rs*1
+  to_socket_addrs=src/net/tcp/listener.rs*2 to_socket_addrs=src/net/tcp/stream.rs*2
+  to_socket_addrs=src/net/udp.rs*4
+  | Arti opens its relay connections through tokio, by address. No Arti crate calls lookup_host, and none sends datagrams or listens: `send_to` is tokio's UDP and Unix datagram sockets, `.listen(` and `TcpListener::bind` its listeners, `UnixDatagram::bind` its Unix datagram socket, and `connect_addr` the Unix stream's connect by address, which nothing in the build opens. The crate's own code may call these only in its direct module (clippy.toml).
+mio: .connect(=src/net/udp.rs*1 .connect(=src/net/uds/datagram.rs*1
+  UdpSocket::bind=src/sys/windows/net.rs*1 connect_addr=src/net/uds/stream.rs*3
+  connect_addr=src/sys/shell/uds.rs*1 connect_addr=src/sys/unix/uds/stream.rs*1
+  send_to=src/net/udp.rs*2 send_to=src/net/uds/datagram.rs*2
+  syscall!(connect(=src/sys/unix/tcp.rs*1 syscall!(connect(=src/sys/unix/uds/stream.rs*1
+  syscall!(connect(=src/sys/windows/tcp.rs*1
+  | tokio's socket layer, under every TCP connection tokio makes: Arti's to its relays and underneath's direct ones to private addresses. The `syscall!(connect(` sites are where the system call is made, for the address or the Unix socket path its caller hands it, on a socket made just above; mio chooses none. `send_to` and the Unix sites are its datagram and Unix sockets, reached only through tokio's, which only underneath's direct module opens, and no crate of the workspace depends on mio itself.
+socket2: .connect(=src/socket.rs*1 UdpSocket::bind=src/sys/windows.rs*1
+  WSASendTo=src/sys/windows.rs*1 connect_timeout=src/socket.rs*1 send_to=src/socket.rs*2
+  send_to=src/sys/unix.rs*1 send_to=src/sys/windows.rs*1 sendmsg=src/socket.rs*5
+  sendmsg=src/sys/unix.rs*4 sendmsg=src/sys/windows.rs*1 sendto=src/socket.rs*1
+  sendto=src/sys/unix.rs*1 sendto=src/sys/windows.rs*1 syscall!(connect(=src/sys/unix.rs*1
+  syscall!(connect(=src/sys/windows.rs*1
+  | Socket helpers under tokio and mio, and underneath's own use in its direct module, which tunes the TCP connections it opens (clippy.toml bans its connect, listen and send methods elsewhere). The `syscall!(connect(` sites are the system call behind `Socket::connect` and `connect_timeout`, to the address the caller gives. `send_to`, `sendto` and `sendmsg` are methods of a socket a caller has opened; none opens a datagram socket for the crate. `WSASendTo` is Windows' call behind `send_to`.
+
+# Brought in by Arti (tor-chanmgr).
+url: socket_addrs=src/lib.rs*1 to_socket_addrs=src/lib.rs*1
+  | Url::socket_addrs resolves names with the system resolver. The crate's own code may not call it (clippy.toml), and no Arti crate does.
+
+# Declarations of system calls only, for platforms or interfaces that declare them
+libc: connectx=src/unix/bsd/apple/mod.rs*1 getaddrinfo=src/fuchsia/mod.rs*1
+  getaddrinfo=src/hermit.rs*1 getaddrinfo=src/unix/mod.rs*1 getaddrinfo=src/vxworks/mod.rs*1
+  getaddrinfo=src/wasi/p2.rs*1 getnameinfo=src/fuchsia/mod.rs*1 getnameinfo=src/unix/aix/mod.rs*1
+  getnameinfo=src/unix/bsd/apple/mod.rs*1 getnameinfo=src/unix/bsd/freebsdlike/mod.rs*1
+  getnameinfo=src/unix/bsd/netbsdlike/netbsd/mod.rs*1
+  getnameinfo=src/unix/bsd/netbsdlike/openbsd/mod.rs*1 getnameinfo=src/unix/cygwin/mod.rs*1
+  getnameinfo=src/unix/haiku/mod.rs*1 getnameinfo=src/unix/hurd/mod.rs*1
+  getnameinfo=src/unix/linux_like/android/mod.rs*1
+  getnameinfo=src/unix/linux_like/emscripten/mod.rs*1
+  getnameinfo=src/unix/linux_like/l4re/uclibc/mod.rs*1
+  getnameinfo=src/unix/linux_like/linux/uclibc/mod.rs*1
+  getnameinfo=src/unix/linux_like/linux_l4re_shared.rs*1 getnameinfo=src/unix/newlib/mod.rs*1
+  getnameinfo=src/unix/nto/mod.rs*1 getnameinfo=src/unix/redox/mod.rs*1
+  getnameinfo=src/unix/solarish/mod.rs*1 res_init=src/fuchsia/mod.rs*1 res_init=src/unix/mod.rs*1
+  sendmmsg=src/fuchsia/mod.rs*1 sendmmsg=src/new/bionic_libc/sys/socket.rs*1
+  sendmmsg=src/new/musl/sys/socket.rs*1 sendmmsg=src/unix/aix/mod.rs*1
+  sendmmsg=src/unix/bsd/freebsdlike/freebsd/mod.rs*1 sendmmsg=src/unix/bsd/netbsdlike/mod.rs*1
+  sendmmsg=src/unix/linux_like/emscripten/mod.rs*1 sendmmsg=src/unix/linux_like/linux/gnu/mod.rs*1
+  sendmmsg=src/unix/linux_like/linux/uclibc/mod.rs*1 sendmmsg=src/unix/nto/io_pkt/mod.rs*1
+  sendmmsg=src/unix/nto/io_sock/mod.rs*1 sendmsg=src/fuchsia/mod.rs*1 sendmsg=src/unix/aix/mod.rs*1
+  sendmsg=src/unix/bsd/mod.rs*2 sendmsg=src/unix/cygwin/mod.rs*1 sendmsg=src/unix/haiku/mod.rs*1
+  sendmsg=src/unix/hurd/mod.rs*1 sendmsg=src/unix/linux_like/mod.rs*1
+  sendmsg=src/unix/newlib/espidf/mod.rs*1 sendmsg=src/unix/newlib/vita/mod.rs*1
+  sendmsg=src/unix/nto/mod.rs*1 sendmsg=src/unix/nuttx/mod.rs*1 sendmsg=src/unix/redox/mod.rs*1
+  sendmsg=src/unix/solarish/mod.rs*1 sendmsg=src/vxworks/mod.rs*1 sendto=src/fuchsia/mod.rs*1
+  sendto=src/hermit.rs*1 sendto=src/unix/mod.rs*2 sendto=src/vxworks/mod.rs*1
+  sendto=src/wasi/p2.rs*1 sendto=src/windows/mod.rs*1
+  | Declarations for the system's calls, for every operating system libc supports. No call: the crate's code is forbidden unsafe code, and the safe wrappers it uses make none of these. `connectx`, macOS's own connect, and `res_init`, which sets the resolver up, are declared the same way.
+rustix: c::connect(=src/backend/libc/net/syscalls.rs*2
+  gethostbyname=src/not_implemented.rs*1 sendmmsg=src/backend/libc/net/syscalls.rs*2
+  sendmmsg=src/backend/linux_raw/net/syscalls.rs*1 sendmmsg=src/net/send_recv/msg.rs*2
+  sendmsg=src/backend/libc/net/syscalls.rs*3 sendmsg=src/backend/linux_raw/net/syscalls.rs*1
+  sendmsg=src/net/send_recv/msg.rs*2 sendto=src/backend/libc/net/syscalls.rs*2
+  sendto=src/backend/linux_raw/net/syscalls.rs*1 sendto=src/net/send_recv/mod.rs*2
+  | The `net` module's source, whose feature the crate and Arti do not turn on (the crate asks for fs and std), and a function rustix deliberately does not implement. `c::connect(` is the system call behind its `connect` and `connect_unspec`, in that module's libc backend; its other backend makes the call by number, which the scan does not see. clippy.toml bans its socket calls.
+windows-sys: DnsQueryEx=src/Windows/Win32/NetworkManagement/Dns/mod.rs*4
+  DnsQuery_A=src/Windows/Win32/NetworkManagement/Dns/mod.rs*4
+  DnsQuery_UTF8=src/Windows/Win32/NetworkManagement/Dns/mod.rs*4
+  DnsQuery_W=src/Windows/Win32/NetworkManagement/Dns/mod.rs*4
+  GetAddrInfoExA=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  GetAddrInfoExW=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  GetAddrInfoW=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  WSAConnect=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  WSAConnectByNameW=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  WSASendTo=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  WinHttpGetDefaultProxyConfiguration=src/Windows/Win32/Networking/WinHttp/mod.rs*4
+  WinHttpGetIEProxyConfigForCurrentUser=src/Windows/Win32/Networking/WinHttp/mod.rs*4
+  WinHttpGetProxyForUrl=src/Windows/Win32/Networking/WinHttp/mod.rs*4
+  getaddrinfo=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  gethostbyaddr=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  gethostbyname=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  getnameinfo=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  sendto=src/Windows/Win32/Networking/WinSock/mod.rs*4
+  | Windows API declarations, the WinHTTP proxy lookups among them. No call: the crate reads no proxy settings. Windows' resolver (`GetAddrInfoW`, `GetAddrInfoExA`, `GetAddrInfoExW`, `DnsQuery_A`, `DnsQuery_W`, `DnsQuery_UTF8`, `DnsQueryEx`, `gethostbyaddr`) and its `WSAConnect`, `WSAConnectByNameW` and `WSASendTo` are declared with them, and called by no crate in the build but socket2, for `WSASendTo` alone.
+windows: DnsQueryEx=src/Windows/Win32/NetworkManagement/Dns/mod.rs*3
+  DnsQuery_A=src/Windows/Win32/NetworkManagement/Dns/mod.rs*3
+  DnsQuery_UTF8=src/Windows/Win32/NetworkManagement/Dns/mod.rs*3
+  DnsQuery_W=src/Windows/Win32/NetworkManagement/Dns/mod.rs*3
+  GetAddrInfoExA=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  GetAddrInfoExW=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  GetAddrInfoW=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  WSAConnect=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  WSAConnectByNameW=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  WSASendTo=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  WinHttpGetDefaultProxyConfiguration=src/Windows/Win32/Networking/WinHttp/mod.rs*3
+  WinHttpGetIEProxyConfigForCurrentUser=src/Windows/Win32/Networking/WinHttp/mod.rs*3
+  WinHttpGetProxyForUrl=src/Windows/Win32/Networking/WinHttp/mod.rs*3
+  getaddrinfo=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  gethostbyaddr=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  gethostbyname=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  getnameinfo=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  sendto=src/Windows/Win32/Networking/WinSock/mod.rs*3
+  | Windows API declarations, the WinHTTP proxy lookups among them. No call: the crate reads no proxy settings. Windows' resolver (`GetAddrInfoW`, `GetAddrInfoExA`, `GetAddrInfoExW`, `DnsQuery_A`, `DnsQuery_W`, `DnsQuery_UTF8`, `DnsQueryEx`, `gethostbyaddr`) and its `WSAConnect`, `WSAConnectByNameW` and `WSASendTo` are declared with them: no call.
+winapi: GetAddrInfoExA=src/um/ws2tcpip.rs*1 GetAddrInfoExW=src/um/ws2tcpip.rs*1
+  GetAddrInfoW=src/um/ws2tcpip.rs*1 WSAConnect=src/um/winsock2.rs*1
+  WSAConnectByNameW=src/um/winsock2.rs*1 WSASendTo=src/um/winsock2.rs*1
+  WinHttpGetDefaultProxyConfiguration=src/um/winhttp.rs*1
+  WinHttpGetIEProxyConfigForCurrentUser=src/um/winhttp.rs*1
+  WinHttpGetProxyForUrl=src/um/winhttp.rs*1 getaddrinfo=src/um/ws2tcpip.rs*1
+  gethostbyaddr=src/um/winsock2.rs*1 gethostbyname=src/um/winsock2.rs*1
+  getnameinfo=src/um/ws2tcpip.rs*1 sendto=src/um/winsock2.rs*1
+  | Windows API declarations, the WinHTTP proxy lookups among them. No call: the crate reads no proxy settings. Windows' resolver (`GetAddrInfoW`, `GetAddrInfoExA`, `GetAddrInfoExW`, `gethostbyaddr`) and its `WSAConnect`, `WSAConnectByNameW` and `WSASendTo` are declared with them: no call.
+wasip2: connect_timeout=src/proxy.rs*1
+  | A WebAssembly interface accessor for a timeout value. No call; WebAssembly is not a target of the crate's.
+wasix: getaddrinfo=src/lib_generated32.rs*2 getaddrinfo=src/lib_generated64.rs*2
+  | Text in a documentation string of WebAssembly bindings. No call; WebAssembly is not a target of the crate's.
+
+# The file TLS session keys would be written to
+rustls: SSLKEYLOGFILE=src/key_log_file.rs*2 SSLKEYLOGFILE=src/manual/howto.rs*4
+  | `KeyLogFile::new` reads `SSLKEYLOGFILE` and writes the session keys of every connection to the file it names; the other four are its manual's text. A `KeyLogFile` is made only by who asks for one: no crate in the build does, tor-rtcompat's rustls provider builds its configurations with no key log, and the crate builds none of its own.
+
+# Programs run
+#
+# Each crate's entry for the calls that start another program is named
+# `crate programs`. Only one starts a program in an application built on
+# the crate: tor-ptmgr, the transport's. The rest run as the build is made,
+# on the machine that makes it, in their tests, or not at all.
+
+# In an application
+tor-ptmgr programs: Command::new=src/ipc.rs*1
+  | Starts the program of a pluggable transport the application gives underneath, by the path given, read as it is written, with the transport's arguments and the process's environment with the pluggable transport protocol's variables added; its standard output and input are pipes, its standard error the application's. That program connects by itself, to the bridges that name its transports: underneath's `Exposure::Transport`, refused by strict mode. Nothing is started where no transport is given.
+sysinfo programs: Command::new=src/unix/apple/cpu.rs*1 Command::new=src/windows/process.rs*1
+  Command::new=test_bin/main.rs*1
+  | `src/windows/process.rs` runs `taskkill.exe` in `Process::kill_with`, which ends another process: tor-memquota, the one crate that uses sysinfo, asks it for the machine's memory alone and ends nothing. The other two are a test of the crate and the program its tests start.
+tokio programs: Command::new=src/process/unix/pidfd_reaper.rs*4 StdCommand::new=src/process/mod.rs*1
+  | `StdCommand::new` is `tokio::process::Command::new`, tokio's process support, which Arti's `async_executors` turns on and no crate in the build calls: tor-ptmgr starts its program with the standard library's. underneath's own code may not name `tokio::process` (the arti-boundary check). The others are tokio's tests of it.
+redox_users programs: Command::new=src/lib.rs*1
+  | `User::shell_cmd` and `login_cmd`, which make the command of a user's shell: Redox only, and called by nothing in the build, which takes the crate for the user's folders.
+
+# As the build is made, on the machine that makes it
+cc programs: Command::new=src/build_env.rs*3 Command::new=src/lib.rs*4 Command::new=src/logger.rs*1
+  Command::new=src/parallel/job_token.rs*1 Command::new=src/target/llvm.rs*2
+  Command::new=src/target/parser.rs*2 Command::new=src/tool.rs*6
+  | Runs the C compiler and its tools, for the build scripts of aws-lc-sys, SQLite where it is compiled in, zstd and xz: `src/lib.rs` and `src/tool.rs` start the compiler, the archiver and their probes (`--version`, `-E`), with the environment the build script gives. `src/parallel/job_token.rs` makes a command it never starts, to read cargo's job server from; the rest are its tests, which ask rustc for its targets.
+aws-lc-sys programs: Command::new=builder/cc_builder.rs*1 Command::new=builder/cmake_builder.rs*3 Command::new=builder/main.rs*1
+  | Its build script runs the C compiler and assembler it builds AWS-LC with, through `cc`, and asks `rustc` for the host's triple, as the crate is built. Where it falls back to CMake with Microsoft's compiler, `builder/cmake_builder.rs` runs its own `printenv.bat` to read the Visual C++ environment; the other two calls there are that script's tests, which run `sh` and `cmd`. With the pre-built NASM objects it runs no NASM. Nothing runs in an application.
+cmake programs: Command::new=src/lib.rs*7
+  | CMake, run by aws-lc-sys's build script only where it falls back to CMake: a FIPS build, a build without assembly, a sanitizer, or a target its `cc` builder does not cover. Nothing runs in an application.
+find-msvc-tools programs: Command::new=src/find_tools.rs*2 Command::new=src/tool.rs*1
+  | cc's search for Microsoft's compiler on Windows: runs `cl.exe` and `vswhere`, where it finds them, as the build is made.
+pkg-config programs: Command::new=src/lib.rs*1
+  | Runs `pkg-config`, for the build script that looks for the system's SQLite, as the build is made.
+inotify-sys programs: Command::new=build.rs*1
+  | Its build script runs `pkg-config` to find libinotify on the BSDs, as the build is made.
+ring programs: Command::new=build.rs*2
+  | In the lock file only as rustls-webpki's optional dependency, which nothing in the build turns on, so it is compiled into no build. Its build script would run an assembler and Perl only where ring is built from its repository.
+proc-macro-crate programs: Command::new=src/lib.rs*1
+  | Runs `cargo locate-project` for a derive macro that asks where the workspace's manifest is, inside the compiler, as the build is made.
+wasm-bindgen-shared programs: Command::new=build.rs*1
+  | Its build script asks `git` for the revision of its own repository, for WebAssembly builds, which are no target of the crate's.
+autocfg programs: Command::new=src/rustc.rs*5
+  | Asks the compiler for its version and tries small programs on it, for the build scripts that use it. Nothing runs in an application.
+rustc_version programs: Command::new=src/lib.rs*2
+  | Asks the compiler (`RUSTC`, behind `RUSTC_WRAPPER`) for its version, for the build scripts that use it. Nothing runs in an application.
+version_check programs: Command::new=src/lib.rs*1
+  | Asks the compiler (`RUSTC`) for its version and date, for the build scripts that use it. Nothing runs in an application.
+libc programs: Command::new=build.rs*5 execve=src/fuchsia/mod.rs*1 execve=src/unix/mod.rs*1
+  execve=src/windows/mod.rs*1 execvp=src/fuchsia/mod.rs*1 execvp=src/unix/mod.rs*1
+  execvp=src/windows/mod.rs*1 posix_spawn=src/unix/aix/mod.rs*1
+  posix_spawn=src/unix/bsd/apple/mod.rs*1 posix_spawn=src/unix/bsd/freebsdlike/mod.rs*1
+  posix_spawn=src/unix/bsd/netbsdlike/mod.rs*1 posix_spawn=src/unix/cygwin/mod.rs*1
+  posix_spawn=src/unix/haiku/mod.rs*1 posix_spawn=src/unix/hurd/mod.rs*1
+  posix_spawn=src/unix/linux_like/linux/mod.rs*1 posix_spawn=src/unix/nto/mod.rs*1
+  posix_spawn=src/unix/solarish/mod.rs*1 posix_spawnp=src/unix/aix/mod.rs*1
+  posix_spawnp=src/unix/bsd/apple/mod.rs*1 posix_spawnp=src/unix/bsd/freebsdlike/mod.rs*1
+  posix_spawnp=src/unix/bsd/netbsdlike/mod.rs*1 posix_spawnp=src/unix/cygwin/mod.rs*1
+  posix_spawnp=src/unix/haiku/mod.rs*1 posix_spawnp=src/unix/hurd/mod.rs*1
+  posix_spawnp=src/unix/linux_like/linux/mod.rs*1 posix_spawnp=src/unix/nto/mod.rs*1
+  posix_spawnp=src/unix/solarish/mod.rs*1
+  | Its build script asks the compiler for its version, and `freebsd-version` and `emcc` for theirs where it is built for FreeBSD or Emscripten. The rest are declarations of `execve`, `execvp`, `posix_spawn` and `posix_spawnp` for every system: no call.
+rustix programs: Command::new=build.rs*2 execve=src/backend/linux_raw/runtime/syscalls.rs*1
+  execve=src/not_implemented.rs*1 execve=src/runtime_448b8ad740e2a26f.rs*2
+  execvp=src/not_implemented.rs*1
+  | Its build script tries small programs on the compiler it is built with. `execve` and `execvp` are in its `runtime` module, a feature no crate in the build turns on, and in the list of what it deliberately does not implement.
+portable-atomic programs: Command::new=src/imp/detect/aarch64_aa64reg.rs*1
+  Command::new=src/imp/detect/aarch64_apple.rs*1 Command::new=version.rs*1
+  | `version.rs` is its build script's, which asks the compiler for its version; the other two are in its tests, which read `sysctl`.
+crc32fast programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+filetime programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+getrandom programs: Command::new=build.rs*2
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+cpufeatures programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`) for the target features it knows, as the crate is built. Nothing runs in an application.
+httparse programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+paste programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+portable-atomic-util programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+proc-macro2 programs: Command::new=build.rs*2
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+quote programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+ref-cast programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+rustversion programs: Command::new=build/build.rs*2
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+serde programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+serde_core programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+syn programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+thiserror programs: Command::new=build.rs*3
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+zerocopy programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+zmij programs: Command::new=build.rs*1
+  | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
+
+# Declarations only, and tests
+winapi programs: CreateProcessA=src/um/processthreadsapi.rs*1
+  CreateProcessW=src/um/processthreadsapi.rs*1
+  | Declarations of `CreateProcessA` and `CreateProcessW`. No call.
+windows programs: CreateProcessA=src/Windows/Win32/System/Diagnostics/Debug/Extensions/mod.rs*88
+  CreateProcessA=src/Windows/Win32/System/Threading/mod.rs*3
+  CreateProcessW=src/Windows/Win32/System/Threading/mod.rs*3
+  | Declarations of `CreateProcessA` and `CreateProcessW`, and in `Debug/Extensions` the method of that name of the debugger's COM interfaces, which starts nothing by itself. No call.
+windows-sys programs: CreateProcessA=src/Windows/Win32/System/Threading/mod.rs*4
+  CreateProcessW=src/Windows/Win32/System/Threading/mod.rs*4
+  | Declarations of `CreateProcessA` and `CreateProcessW`. No call from any crate in the build: the standard library starts processes with its own.
+kqueue programs: Command::new=src/watcher.rs*3
+  | In its test module: `cat` and a shell, to change a file from another process.
+tor-hsservice programs: Command::new=src/replay.rs*1
+  | In its test module: a test that runs itself again.
+tor-keymgr programs: Command::new=src/test_utils.rs*1
+  | `test_utils.rs`, under `cfg(test)`: `ssh-keygen`, to make a key for its tests.
+windows-implement programs: Command::new=src/tests.rs*1
+  | `src/tests.rs`: `rustfmt`, for its tests.
+
+# Values recorded for the `metrics` crate
+#
+# Whatever a crate records this way reaches the recorder the application
+# installs for the whole process, which may export it: how much the Tor
+# client is used, under its own name. None is recorded in the crate's
+# build; `deny.toml` bans the features that would turn them on.
+metrics metrics: counter!(=src/recorder/mod.rs*8
+  | In its test module: local recorders on three threads.
+tor-chanmgr metrics: counter!(=src/mgr.rs*15
+  | Channel counts, under `cfg(feature = "metrics")`, which `deny.toml` bans.
+tor-hsservice metrics: counter!(=src/pow/v1.rs*5 histogram!(=src/pow/v1.rs*1
+  | Proof-of-work counts for an onion service, labelled with its nickname, under `cfg(feature = "metrics")`, which `deny.toml` bans.
+tor-proto metrics: counter!(=src/circuit/metrics.rs*9
+  | Circuit and stream counts, made only by its relay code (`src/relay/`, under `cfg(feature = "relay")`, which `deny.toml` bans); a client's circuits are not counted. A release that counts them fails this audit, and its counters must then be kept from the application's recorder before the list is updated.

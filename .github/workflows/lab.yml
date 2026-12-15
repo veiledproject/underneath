@@ -1,0 +1,38 @@
+# Runs Underneath on a private Tor network in its container, covering
+# bridges, obfs4, and onion services with their defences and proof of work,
+# and traces each scenario for leaks. The container has no network; only
+# building the image and downloading crates reach the internet.
+name: lab
+
+on:
+  # Branches only: a release tag runs this workflow through the release workflow.
+  push:
+    branches: ["**"]
+  pull_request:
+  # The release runs it on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read # to check out the repository
+
+concurrency:
+  # A newer push to a pull request supersedes the run of the one before.
+  # Runs of a branch and of a release are never cancelled.
+  group: lab-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lab:
+    name: Lab on a private Tor network
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      # Pinned by commit, because a tag can be moved. The token is not kept
+      # in the checkout, which is mounted into the container.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo xtask lab

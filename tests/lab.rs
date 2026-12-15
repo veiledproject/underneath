@@ -1,0 +1,840 @@
+//! The lab: the crate on a private Tor network, for what the live Tor
+//! network cannot show the same way for everyone: bridges, obfs4, and onion
+//! services with their defences, proof of work, and clients replaced while
+//! they run, whose figures each run prints. The network is built
+//! from the distribution's C Tor in a container with no other network, so
+//! the lab runs the same everywhere and, once its image is built, offline
+//! (see `network.rs`).
+//!
+//! Each scenario runs a copy of this test binary under `strace`, with
+//! `UNDERNEATH_LAB` set to the scenario's name and `UNDERNEATH_LAB_NETWORK`
+//! to the folder that describes the network. The copy runs only that
+//! scenario, through the crate's public interface, with a session on the
+//! private network. The scenario's test then checks the record as the
+//! proof does, with the lab's relays in place of the Tor network's, so a
+//! connection to anything else fails it. A scenario through a bridge may
+//! connect only to the bridge, and the one with a transport may also run
+//! its program and connect to where it listens. Each scenario keeps its
+//! state, and may leave nothing more.
+//!
+//! The scenarios need the lab's container, which `cargo xtask lab` builds
+//! before running them; they are ignored by default. One case the lab
+//! cannot cover is a network that requires a protocol the build lacks,
+//! because its authorities require only what C Tor itself supports.
+
+#![expect(
+    clippy::print_stderr,
+    reason = "a lab shows the client's log where a scenario asks for it"
+)]
+
+mod lab {
+    pub(crate) mod network;
+}
+mod support;
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use underneath::bridge::{Bridge, Transport};
+use underneath::names::{Source, lookup};
+use underneath::net::{TcpListener, TcpStream};
+use underneath::onion::{ClientKey, Defences, OnionKey};
+use underneath::private_network::DirectoryAuthority;
+use underneath::{Config, ErrorKind, Event, Keep, Net, Session};
+
+use lab::network::{self, ANSWER, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
+use support::trace::{Allowed, Printed, checked, traced};
+
+/// The environment variables that name the scenario a copy of this binary
+/// runs and the folder that describes the network.
+const SCENARIO: &str = "UNDERNEATH_LAB";
+const NETWORK: &str = "UNDERNEATH_LAB_NETWORK";
+
+/// How long a scenario may take to reach its destination. An onion
+/// service's first descriptor, or a bridge's first circuit, can take a
+/// minute or more on a network this new.
+const PATIENCE: Duration = Duration::from_secs(240);
+
+/// The path of the obfs4 transport's program in the container.
+const OBFS4: &str = "/usr/bin/obfs4proxy";
+
+// The scenarios, as run by the traced copy.
+
+/// Runs the scenario that `UNDERNEATH_LAB` names, in a copy of this binary
+/// under `strace`. Does nothing when the variable is not set.
+#[test]
+#[ignore = "run by each scenario, under strace"]
+fn scenario() {
+    let Ok(name) = std::env::var(SCENARIO) else {
+        return;
+    };
+    if std::env::var_os("UNDERNEATH_LAB_TRACE").is_some() {
+        let _ = tracing::subscriber::set_global_default(Printed);
+    }
+    let network = PathBuf::from(std::env::var_os(NETWORK).expect("the network's description"));
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(run(&name, &network));
+}
+
+/// Returns a configuration for the lab's network, from its description.
+fn on_network(description: &Path) -> Config {
+    let listed = std::fs::read_to_string(description.join("authorities")).expect("the authorities");
+    let authorities = listed.lines().map(|line| {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [addr, v3, rsa, ed25519] = fields[..] else {
+            panic!("an authority's line of four fields: {line}");
+        };
+        DirectoryAuthority::new(addr.parse().expect("an address"), v3, rsa, ed25519)
+            .expect("an authority")
+    });
+    Config::new("lab").private_network(authorities)
+}
+
+/// Returns the bridge line in `file` of the network's description.
+fn bridge(description: &Path, file: &str) -> Bridge {
+    std::fs::read_to_string(description.join(file))
+        .expect("a bridge line")
+        .trim()
+        .parse()
+        .expect("a bridge")
+}
+
+/// Retries `attempt` until it succeeds, with new circuits in between,
+/// because a network this new may not yet have what it needs.
+async fn patiently<T, F: Future<Output = std::io::Result<T>>>(
+    session: &Session,
+    what: &str,
+    mut attempt: impl FnMut() -> F,
+) -> T {
+    let started = Instant::now();
+    loop {
+        // Each attempt is given what is left of the patience, so one that
+        // never returns fails in time too.
+        let left = PATIENCE.saturating_sub(started.elapsed());
+        let tried = match tokio::time::timeout(left, attempt()).await {
+            Ok(tried) => tried,
+            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+        };
+        match tried {
+            Ok(done) => return done,
+            Err(error) if started.elapsed() < PATIENCE => {
+                eprintln!("{what}, not yet: {error}");
+                session.renew_circuits();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            Err(error) => panic!("{what}: {error}"),
+        }
+    }
+}
+
+/// Returns what the destination at `addr` answers through Tor, read until
+/// the exit closes the stream.
+async fn fetched(session: &Session, addr: &str) -> String {
+    fetched_through(session, &session.net(), addr).await
+}
+
+/// Returns what the destination at `addr` answers through Tor on `net`, a
+/// handle on `session`, read until the exit closes the stream.
+async fn fetched_through(session: &Session, net: &Net, addr: &str) -> String {
+    patiently(session, "the destination", || async {
+        let mut stream = TcpStream::connect(net, addr).await?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await?;
+        Ok(answer)
+    })
+    .await
+}
+
+async fn run(name: &str, description: &Path) {
+    let destination = DESTINATION.to_string();
+    match name {
+        "exit" => {
+            let session = Session::new(on_network(description)).expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "name" => {
+            // The exit looks the name up; the session reads no hosts file.
+            let session =
+                Session::new(on_network(description).without_hosts_file()).expect("a session");
+            let addr = format!("{DESTINATION_NAME}:{}", DESTINATION.port());
+            assert_eq!(fetched(&session, &addr).await.trim(), ANSWER);
+            // Streams to the name on a kept path: the first keeps it, the
+            // second takes it, both by name.
+            let keeping = session.net().isolated("kept").keeping_exit();
+            for _ in 0..2 {
+                assert_eq!(
+                    fetched_through(&session, &keeping, &addr).await.trim(),
+                    ANSWER
+                );
+            }
+            let net = session.net();
+            let found = patiently(&session, "the lookup", || lookup(&net, DESTINATION_NAME)).await;
+            assert_eq!(found.source(), Source::Tor);
+            assert_eq!(found.addresses(), [DESTINATION.ip()]);
+        }
+        "bridge" => {
+            let session =
+                Session::new(on_network(description).bridge(bridge(description, "bridge")))
+                    .expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "obfs4" => {
+            let transport = Transport::new(OBFS4, ["obfs4"]).expect("a transport");
+            let session = Session::new(
+                on_network(description)
+                    .bridge(bridge(description, "bridge-obfs4"))
+                    .transport(transport),
+            )
+            .expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "onion" => {
+            onion(
+                description,
+                Defences::new()
+                    .with_introduction_rate(25, 200)
+                    .with_introduction_points(3),
+            )
+            .await;
+        }
+        #[cfg(feature = "proof-of-work")]
+        "proof-of-work" => onion(description, Defences::new().with_proof_of_work()).await,
+        "clients" => clients(description).await,
+        "kept" => kept(description).await,
+        "exits" => tokio::time::timeout(Duration::from_secs(480), exits(description))
+            .await
+            .expect("the exits within eight minutes"),
+        "unpublished" => unpublished(description).await,
+        other => panic!("no scenario {other}"),
+    }
+}
+
+/// Listens on an onion address defended by `defences` and reaches it from
+/// the same session, reading what the listener writes until it closes the
+/// stream; then listens on it again once the listener is gone.
+async fn onion(description: &Path, defences: Defences) {
+    let session = Session::new(on_network(description)).expect("a session");
+    let key = OnionKey::generate().expect("a key").with_defences(defences);
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key);
+    let net = session.net();
+    let listener = TcpListener::bind(&net, &addr).await.expect("listening");
+    let served = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = stream.write_all(b"from the onion service\n").await;
+            });
+        }
+    });
+    let answer = patiently(&session, "the onion service", || async {
+        let mut stream = TcpStream::connect(&net, &addr).await?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await?;
+        Ok(answer)
+    })
+    .await;
+    assert_eq!(answer, "from the onion service\n");
+    // Its last listener gone, the address is listened on again at once,
+    // in the same session, and reached again.
+    served.abort();
+    let _ = served.await;
+    let listener = TcpListener::bind(&net, &addr)
+        .await
+        .expect("listening again");
+    let served = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = stream.write_all(b"again\n").await;
+            });
+        }
+    });
+    let answer = patiently(&session, "the onion service again", || async {
+        let mut stream = TcpStream::connect(&net, &addr).await?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await?;
+        Ok(answer)
+    })
+    .await;
+    assert_eq!(answer, "again\n");
+    served.abort();
+}
+
+/// Starts a session on the lab's network that keeps its state, reaches the
+/// destination, and ends it, sealing the state. Returns the events it
+/// reported.
+async fn a_run(description: &Path) -> Vec<Event> {
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&events);
+    let session = Session::new(
+        on_network(description).on_event(move |event| seen.lock().unwrap().push(event.clone())),
+    )
+    .expect("a session");
+    assert_eq!(
+        fetched(&session, &DESTINATION.to_string()).await.trim(),
+        ANSWER
+    );
+    session
+        .close()
+        .expect("the state sealed as the session ends");
+    drop(session);
+    std::mem::take(&mut *events.lock().unwrap())
+}
+
+/// Returns how many of `events` are `wanted`.
+fn count(events: &[Event], wanted: &Event) -> usize {
+    events.iter().filter(|event| *event == wanted).count()
+}
+
+/// Returns the file of the state kept on the lab's network, in the
+/// scenario's own cache folder.
+fn kept_state() -> PathBuf {
+    let cache = PathBuf::from(std::env::var_os("XDG_CACHE_HOME").expect("a cache folder"));
+    let folder = std::fs::read_dir(&cache)
+        .expect("the cache folder")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("lab.private-"))
+        })
+        .expect("the private network's state folder");
+    folder.join("tor-state")
+}
+
+/// The session's kept state, run after run: kept, started from, discarded
+/// once a start from nothing shows it failed, and left alone when it
+/// cannot be read at all.
+async fn kept(description: &Path) {
+    // The first run keeps its state.
+    let first = a_run(description).await;
+    assert_eq!(count(&first, &Event::StateDiscarded), 0, "{first:?}");
+    assert_eq!(count(&first, &Event::StateNotKept), 0, "{first:?}");
+    let state = kept_state();
+    let sealed = std::fs::read(&state).expect("the sealed state");
+
+    // The next starts from it: a state that did not open, or that the
+    // client could not start with, would be discarded once a start from
+    // nothing worked, and reported.
+    let second = a_run(description).await;
+    assert_eq!(count(&second, &Event::StateDiscarded), 0, "{second:?}");
+    assert_eq!(count(&second, &Event::StateNotKept), 0, "{second:?}");
+
+    // A state made unreadable is discarded, once, when a start from
+    // nothing works, and this run's state takes its place.
+    std::fs::write(&state, vec![0; sealed.len()]).expect("a broken state");
+    let third = a_run(description).await;
+    assert_eq!(count(&third, &Event::StateDiscarded), 1, "{third:?}");
+    let replaced = std::fs::read(&state).expect("the new state");
+    assert!(
+        replaced.iter().any(|byte| *byte != 0),
+        "the broken state kept"
+    );
+
+    // Something in its place that cannot be opened as a file shows nothing
+    // about a state: it is left alone, and the run keeps nothing.
+    std::fs::remove_file(&state).expect("the state removed");
+    std::fs::create_dir(&state).expect("a folder in its place");
+    let fourth = a_run(description).await;
+    assert_eq!(count(&fourth, &Event::StateNotKept), 1, "{fourth:?}");
+    assert_eq!(count(&fourth, &Event::StateDiscarded), 0, "{fourth:?}");
+    assert!(state.is_dir(), "the folder in its place was replaced");
+    std::fs::remove_dir(&state).expect("the folder removed");
+}
+
+/// Returns the exit relay a stream to the destination's `port` on `net`
+/// left through, as the destination saw it.
+async fn exit_of(net: &Net, port: u16) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(net, SocketAddr::new(DESTINATION.ip(), port)).await?;
+    let mut peer = String::new();
+    stream.read_to_string(&mut peer).await?;
+    // socat writes the address alone, which is the exit's.
+    Ok(peer.trim().to_owned())
+}
+
+/// The options that choose a stream's exit keep the exits they promise,
+/// and a stream through an exit behaves as the guide says: shut down for
+/// writing while it still reads, ended once the far end ends it, peeked
+/// at, and split into halves that work on tasks of their own.
+async fn exits(description: &Path) {
+    let session = Session::new(on_network(description)).expect("a session");
+    let [first, second] = PEER_PORTS;
+
+    // A kept exit carries every later stream to the host, on any port.
+    let keeping = session.net().isolated("kept").keeping_exit();
+    let kept = patiently(&session, "a kept exit", || exit_of(&keeping, first)).await;
+    assert!(kept.starts_with("198.18.0."), "an exit's address: {kept}");
+    for port in [first, second, first] {
+        let again = exit_of(&keeping, port)
+            .await
+            .expect("a stream on the kept exit");
+        assert_eq!(again, kept, "port {port}");
+    }
+
+    // An exit chosen to allow a later port carries the stream to it.
+    let allowing = session.net().isolated("control").exit_allowing(&[second]);
+    let control = patiently(&session, "an allowing exit", || exit_of(&allowing, first)).await;
+    let data = exit_of(&allowing.sharing_exit(), second)
+        .await
+        .expect("a stream on the shared exit");
+    assert_eq!(data, control);
+
+    // After a renewal nothing is kept: a new exit is chosen, which is
+    // another one within a few renewals.
+    let mut moved = false;
+    for _ in 0..12 {
+        session.renew_circuits();
+        let now = patiently(&session, "a renewed exit", || exit_of(&keeping, first)).await;
+        if now != kept {
+            moved = true;
+            break;
+        }
+    }
+    assert!(moved, "every renewal kept {kept}");
+
+    // A stream through an exit, shut down for writing, refuses later
+    // writes and still reads the answer. Tor closes no direction alone, so
+    // the far end sees no end until the stream is dropped.
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let net = session.net();
+    let mut stream = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+    stream.write_all(b"shut down\n").await.expect("a write");
+    stream.shutdown().await.expect("a shutdown");
+    let late = stream
+        .write(b"late")
+        .await
+        .expect_err("a write after shutdown");
+    assert_eq!(late.kind(), std::io::ErrorKind::BrokenPipe);
+    let mut back = [0; 10];
+    stream.read_exact(&mut back).await.expect("the echo");
+    assert_eq!(&back, b"shut down\n");
+    drop(stream);
+
+    // A stream the far end ends reads to its end, and then its end again,
+    // and is ready as closed for reading.
+    let mut stream = TcpStream::connect(&net, DESTINATION)
+        .await
+        .expect("the destination");
+    let mut answer = String::new();
+    stream
+        .read_to_string(&mut answer)
+        .await
+        .expect("the answer");
+    assert_eq!(answer.trim(), ANSWER);
+    let mut buf = [0; 8];
+    assert_eq!(stream.read(&mut buf).await.expect("the end again"), 0);
+    let ready = stream
+        .ready(underneath::io::Interest::READABLE)
+        .await
+        .expect("readiness");
+    assert!(ready.is_read_closed());
+
+    // What has arrived is peeked at, and then read the same.
+    let mut stream = TcpStream::connect(&net, echo).await.expect("the echo");
+    stream.write_all(b"peeked\n").await.expect("a write");
+    let mut seen = [0; 7];
+    let mut peeked = 0;
+    while peeked < seen.len() {
+        peeked = stream.peek(&mut seen).await.expect("a peek");
+    }
+    let mut read = [0; 7];
+    stream.read_exact(&mut read).await.expect("the read");
+    assert_eq!((&seen, &read), (b"peeked\n", b"peeked\n"));
+
+    // Halves on tasks of their own.
+    let stream = TcpStream::connect(&net, echo).await.expect("the echo");
+    let (mut reading, mut writing) = stream.into_split();
+    let written = tokio::spawn(async move {
+        writing.write_all(b"in halves\n").await?;
+        writing.shutdown().await
+    });
+    let mut back = [0; 10];
+    reading.read_exact(&mut back).await.expect("the echo");
+    written.await.expect("the writer").expect("the write");
+    assert_eq!(&back, b"in halves\n");
+}
+
+/// Serves each stream on the onion address `listener` listens on: a line
+/// of greeting, then every line it reads, back.
+fn serve(listener: TcpListener) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                if stream.write_all(b"hello\n").await.is_err() {
+                    return;
+                }
+                let mut buffer = [0; 256];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => {
+                            if stream.write_all(&buffer[..read]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    })
+}
+
+/// Returns a session on the lab's network that keeps nothing and holds the
+/// client key `key`.
+fn client(description: &Path, key: &ClientKey) -> Session {
+    Session::new(
+        on_network(description)
+            .keep(Keep::Nothing)
+            .client_keys([key.clone()]),
+    )
+    .expect("a session")
+}
+
+/// Opens a stream to `addr` and reads the greeting.
+async fn greeted(session: &Session, addr: &str) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(&session.net(), addr).await?;
+    let mut greeting = [0; 6];
+    stream.read_exact(&mut greeting).await?;
+    assert_eq!(&greeting, b"hello\n");
+    Ok(stream)
+}
+
+/// Sends `line` on `stream` and asserts it comes back.
+async fn echoed(stream: &mut TcpStream, line: &str) {
+    stream.write_all(line.as_bytes()).await.expect("a write");
+    let mut back = vec![0; line.len()];
+    stream.read_exact(&mut back).await.expect("the line back");
+    assert_eq!(back, line.as_bytes());
+}
+
+/// Whether `error` is the refusal of a client whose key the address no
+/// longer admits.
+fn turned_away(error: &std::io::Error) -> bool {
+    matches!(
+        underneath::Error::of(error).map(underneath::Error::kind),
+        Some(ErrorKind::OnionWrongKey | ErrorKind::OnionNeedsKey)
+    )
+}
+
+/// Keeps an onion address that admits A from being published while A holds
+/// a stream to it, then publishes it again. Checks that the address is
+/// reported unreachable and waited for while it is not published, that
+/// A's stream carries lines throughout, and that once it is published
+/// again a new session with A's key reaches it and it is reported
+/// reachable. The new session may find the descriptor uploaded before,
+/// which stays valid, so it shows the address still serves, not that a
+/// new descriptor was uploaded.
+async fn unpublished(description: &Path) {
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let service = Session::new(on_network(description).on_event(move |event| match event {
+        Event::Reachable { .. } => seen.lock().expect("the list").push((Instant::now(), true)),
+        Event::Unreachable { .. } => seen.lock().expect("the list").push((Instant::now(), false)),
+        _ => {}
+    }))
+    .expect("a session");
+    let key = OnionKey::generate().expect("a key");
+    let address = key.address().to_owned();
+    let addr = key.onion_addr(80).to_string();
+    let a = ClientKey::generate(&address).expect("a client key");
+    let again = key.clone();
+    service.add_onion_key(key.with_client(a.public_key()));
+    let listener = TcpListener::bind(&service.net(), &addr)
+        .await
+        .expect("listening");
+    let served = serve(listener);
+    let reachable_soon = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((_, true)) = events.lock().expect("the list").last() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+
+    // A client's introduction shows the address reachable, as a whole
+    // round of uploads may not end on the lab's network.
+    let for_a = client(description, &a);
+    let mut held = patiently(&for_a, "A", || greeted(&for_a, &addr)).await;
+    echoed(&mut held, "before\n").await;
+    assert!(
+        reachable_soon().await,
+        "not reported reachable once A reached it"
+    );
+
+    let paused = Instant::now();
+    service
+        .set_onion_published(&address, false)
+        .expect("kept from being published");
+    let reported = |reachable: bool, since: Instant| {
+        events
+            .lock()
+            .expect("the list")
+            .iter()
+            .find(|(at, was)| *at > since && *was == reachable)
+            .map(|(at, _)| at.duration_since(since))
+    };
+    let unreachable = loop {
+        if let Some(after) = reported(false, paused) {
+            break after;
+        }
+        assert!(paused.elapsed() < PATIENCE, "never reported unreachable");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    echoed(&mut held, "during\n").await;
+
+    let resumed = Instant::now();
+    service
+        .set_onion_published(&address, true)
+        .expect("published again");
+    let for_new = client(description, &a);
+    drop(
+        patiently(&for_new, "a new session with A's key", || {
+            greeted(&for_new, &addr)
+        })
+        .await,
+    );
+    assert!(reachable_soon().await, "not reported reachable again");
+    let reachable = reported(true, resumed).expect("reported reachable again");
+    echoed(&mut held, "after\n").await;
+    // The key given again with no clients waits for a new listener: the
+    // running address keeps admitting A alone, published or not.
+    service.add_onion_key(again);
+    for published in [false, true] {
+        service
+            .set_onion_published(&address, published)
+            .expect("published or not");
+        assert_eq!(service.onion_clients(&address), Some(vec![a.public_key()]));
+    }
+    served.abort();
+    eprintln!(
+        "figure: reported unreachable {:.1} s after publishing stopped",
+        unreachable.as_secs_f64()
+    );
+    eprintln!(
+        "figure: reported reachable {:.1} s after publishing resumed",
+        reachable.as_secs_f64()
+    );
+    eprintln!("figure: A's stream carried lines before, during and after");
+}
+
+/// Replaces the clients of an onion address while it is listened on: it
+/// admits A and B, then A and C. Measures, from the change, when a client
+/// with B's key that has not read a descriptor before is turned away, and
+/// when C first connects; checks that A's open stream is untouched, that
+/// the address never becomes unreachable, and records whether B's own
+/// session, which read the old descriptor, can still connect.
+async fn clients(description: &Path) {
+    let unreachable = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = unreachable.clone();
+    let service = Session::new(on_network(description).on_event(move |event| {
+        if let Event::Unreachable { .. } = event {
+            seen.lock().expect("the list").push(Instant::now());
+        }
+    }))
+    .expect("a session");
+    let key = OnionKey::generate().expect("a key");
+    let address = key.address().to_owned();
+    let addr = key.onion_addr(80).to_string();
+    let [a, b, c] = [(); 3].map(|()| ClientKey::generate(&address).expect("a client key"));
+    service.add_onion_key(key.with_clients([a.public_key(), b.public_key()]));
+    let listener = TcpListener::bind(&service.net(), &addr)
+        .await
+        .expect("listening");
+    let served = serve(listener);
+
+    let for_a = client(description, &a);
+    let mut held = patiently(&for_a, "A", || greeted(&for_a, &addr)).await;
+    echoed(&mut held, "before\n").await;
+    let for_b = client(description, &b);
+    drop(patiently(&for_b, "B", || greeted(&for_b, &addr)).await);
+
+    let changed = Instant::now();
+    service
+        .set_onion_clients(&address, [a.public_key(), c.public_key()])
+        .expect("the new clients");
+    assert_eq!(
+        service.onion_clients(&address),
+        Some(vec![a.public_key(), c.public_key()])
+    );
+    echoed(&mut held, "during\n").await;
+
+    // A session with B's key that has read no descriptor yet: admitted
+    // while the old descriptor stands, turned away once the new one does.
+    let mut admitted_fresh = 0;
+    let refused = loop {
+        assert!(
+            changed.elapsed() < PATIENCE,
+            "a new client with B's key was never turned away"
+        );
+        let fresh = client(description, &b);
+        match greeted(&fresh, &addr).await {
+            Ok(_) => admitted_fresh += 1,
+            Err(error) if turned_away(&error) => {
+                break (
+                    changed.elapsed(),
+                    underneath::Error::of(&error).map(underneath::Error::kind),
+                );
+            }
+            Err(error) => eprintln!("a new client with B's key, not yet decided: {error}"),
+        }
+        drop(fresh);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+
+    let for_c = client(description, &c);
+    drop(patiently(&for_c, "C", || greeted(&for_c, &addr)).await);
+    let c_connected = changed.elapsed();
+
+    // B's own session holds the old descriptor and its introduction points.
+    let old_b = match greeted(&for_b, &addr).await {
+        Ok(_) => "connects".to_owned(),
+        Err(error) => format!("fails: {error}"),
+    };
+    echoed(&mut held, "after\n").await;
+    drop(patiently(&for_a, "A again", || greeted(&for_a, &addr)).await);
+
+    let unreachable: Vec<Duration> = unreachable
+        .lock()
+        .expect("the list")
+        .iter()
+        .filter(|at| **at > changed)
+        .map(|at| at.duration_since(changed))
+        .collect();
+    eprintln!("figure: new clients with B's key admitted after the change: {admitted_fresh}");
+    eprintln!(
+        "figure: a new client with B's key turned away {:.1} s after the change, as {:?}",
+        refused.0.as_secs_f64(),
+        refused.1
+    );
+    eprintln!(
+        "figure: C first connected {:.1} s after the change",
+        c_connected.as_secs_f64()
+    );
+    eprintln!(
+        "figure: B's own session, {:.1} s after the change, {old_b}",
+        changed.elapsed().as_secs_f64()
+    );
+    eprintln!("figure: A's stream carried lines before, during and after the change");
+    eprintln!("figure: the address became unreachable after the change: {unreachable:?}");
+    assert!(unreachable.is_empty(), "the address became unreachable");
+    served.abort();
+}
+
+// The scenarios, as the lab traces them.
+
+/// What every lab scenario is allowed: the state its session keeps under
+/// the application's name.
+fn keeping_its_state() -> Allowed<'static> {
+    Allowed {
+        kept: &["lab"],
+        ..Allowed::default()
+    }
+}
+
+/// Asserts that scenario `name` passed, reached `relays`, and leaked
+/// nothing beyond what `allowed` permits, with no connection except to
+/// `relays`.
+fn proved(name: &str, relays: &HashSet<SocketAddr>, allowed: &Allowed) {
+    let network = network::network();
+    let run = traced(
+        SCENARIO,
+        name,
+        &[(NETWORK, network.description().as_os_str())],
+    );
+    checked(&run, relays, allowed);
+    let said = String::from_utf8_lossy(&run.output.stderr);
+    for figure in said.lines().filter(|line| line.starts_with("figure: ")) {
+        eprintln!("{name}: {figure}");
+    }
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_stream_leaves_the_private_network_through_its_exit() {
+    proved("exit", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_name_is_looked_up_by_the_exit_alone() {
+    proved("name", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn the_exit_options_keep_their_exits_and_a_stream_through_one_is_a_tcp_stream() {
+    proved("exits", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_kept_state_is_started_from_discarded_once_shown_broken_and_left_when_unread() {
+    proved("kept", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridge_is_the_only_relay_connected_to() {
+    let bridge = network::bridge();
+    proved("bridge", &HashSet::from([bridge]), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_obfs4_bridge_is_reached_through_its_transport_alone() {
+    let bridge = network::obfs4_bridge();
+    proved(
+        "obfs4",
+        &HashSet::from([bridge]),
+        &Allowed {
+            transport: true,
+            programs: &[OBFS4],
+            ..keeping_its_state()
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_onion_service_with_defences_is_reached() {
+    proved("onion", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn the_clients_of_a_listened_address_are_replaced_while_it_runs() {
+    proved("clients", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_address_kept_from_being_published_keeps_running() {
+    proved("unpublished", &network::relays(), &keeping_its_state());
+}
+
+#[cfg(feature = "proof-of-work")]
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_onion_service_that_asks_for_proof_of_work_is_reached() {
+    proved("proof-of-work", &network::relays(), &keeping_its_state());
+}

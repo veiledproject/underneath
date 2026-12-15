@@ -1,0 +1,537 @@
+//! The configuration a session starts with: the application's name, what
+//! is kept between runs, how relays are reached and through which bridges
+//! and transports, onion service keys, what the exposure gate refuses, and
+//! who is told what happens.
+
+use std::sync::Arc;
+
+use crate::bridge::Relay;
+use crate::gate::{Exposure, Gate};
+use crate::names::Names;
+use crate::net::TcpSocket;
+use crate::onion::ClientKey;
+use crate::session::Event;
+
+/// Sets up each of Tor's own connections to its relays: application code,
+/// given with [`Config::on_relay_socket`].
+///
+/// Every call is made under `catch_unwind` by [`RelaySetup::call`], so a
+/// panic in it fails that one connection and leaves nothing half-updated
+/// that a caller could see. That is why the type is `UnwindSafe` and
+/// `RefUnwindSafe`.
+#[derive(Clone)]
+pub(crate) struct RelaySetup(Arc<SetUp>);
+
+/// The application's code that a [`RelaySetup`] calls.
+type SetUp = dyn Fn(&TcpSocket, &Relay) -> std::io::Result<()> + Send + Sync;
+
+impl std::panic::UnwindSafe for RelaySetup {}
+impl std::panic::RefUnwindSafe for RelaySetup {}
+
+impl RelaySetup {
+    /// Sets up `socket` for the connection to `relay`. If the setup
+    /// panics, the panic is contained and the connection fails.
+    pub(crate) fn call(&self, socket: &TcpSocket, relay: &Relay) -> std::io::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)(socket, relay)))
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "what sets up the connections to relays panicked",
+                ))
+            })
+    }
+}
+
+/// What is kept between runs of the application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Keep {
+    /// What the session learned of the Tor network, sealed in one file, so
+    /// the next run connects much faster than a first run does: the list of
+    /// the network's relays (its directory) and the relays the session
+    /// enters it through (its guards).
+    #[default]
+    State,
+    /// The sealed state, but this run chooses the relays it enters the Tor
+    /// network through afresh (new guard and vanguard sets), and keeps only
+    /// those.
+    ///
+    /// This is optional. An application gains by it when the relays it
+    /// entered through before could link this run to earlier ones, as
+    /// after moving to another network or another identity. The fresh
+    /// choice may pick some of the same relays, and a session given one
+    /// bridge enters through it either way. Choosing guards afresh also
+    /// gives up what keeping them protects against: an adversary's relay
+    /// being chosen as a guard sooner or later.
+    StateWithNewGuards,
+    /// Nothing: no state is read and none is written, and each run
+    /// connects as a first run does.
+    Nothing,
+}
+
+/// The configuration a [`Session`](crate::Session) starts with.
+#[derive(Clone)]
+pub struct Config {
+    pub(crate) application: String,
+    pub(crate) keep: Keep,
+    pub(crate) relay_setup: Option<RelaySetup>,
+    pub(crate) bridges: Vec<crate::bridge::Bridge>,
+    pub(crate) transports: Vec<crate::bridge::Transport>,
+    pub(crate) client_keys: Vec<ClientKey>,
+    pub(crate) gate: Gate,
+    pub(crate) observer: Option<crate::session::Observer>,
+    pub(crate) names: Names,
+    pub(crate) onion_keys: Vec<crate::onion::OnionKey>,
+    #[cfg(feature = "private-network")]
+    pub(crate) network: Option<Vec<crate::private_network::DirectoryAuthority>>,
+}
+
+impl std::fmt::Debug for Config {
+    /// Shows the application and what is kept, but not the keys.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("application", &self.application)
+            .field("keep", &self.keep)
+            .field("relay_setup", &self.relay_setup.is_some())
+            .field("bridges", &self.bridges.len())
+            .field("transports", &self.transports.len())
+            .field("client_keys", &self.client_keys.len())
+            .field("gate", &self.gate)
+            .field("private_network", &self.on_private_network())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    /// Creates a configuration for `application`.
+    ///
+    /// The session keeps its state, reads the system's hosts file, admits
+    /// every exposure without reporting it to anyone, and makes its
+    /// connections to the relays itself, untuned.
+    ///
+    /// The application's name keeps its state and working folders apart
+    /// from those of every other application, and is part of the key the
+    /// state is sealed with. It is also the name of the state's folder in
+    /// the user's cache folder, so it should be the application's own name,
+    /// in lower case. It must be a plain file name on every system: letters,
+    /// digits, `-`, `_` and `.`, at most 64 bytes, not starting or ending
+    /// with a dot, and not a name Windows reserves for a device, such as
+    /// `con`, `nul` or `com1`, with any extension. With any other name
+    /// [`Session::new`](crate::Session::new) fails, and says why.
+    pub fn new(application: &str) -> Self {
+        Self {
+            application: application.to_owned(),
+            keep: Keep::default(),
+            relay_setup: None,
+            bridges: Vec::new(),
+            transports: Vec::new(),
+            client_keys: Vec::new(),
+            gate: Gate::default(),
+            observer: None,
+            names: {
+                let mut names = Names::default();
+                names.read_hosts_file(crate::names::system_hosts_file());
+                names
+            },
+            onion_keys: Vec::new(),
+            #[cfg(feature = "private-network")]
+            network: None,
+        }
+    }
+
+    /// Fails if the configuration cannot be used, as far as can be seen
+    /// without touching the file system or the network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig)
+    /// for the first mistake found.
+    pub(crate) fn check(&self) -> Result<(), crate::Error> {
+        use crate::Error;
+        use crate::gate::Endpoint;
+        crate::state::check_application(&self.application)?;
+        if let Some(why) = self.names.mistake() {
+            return Err(Error::invalid_config(why));
+        }
+        #[cfg(feature = "private-network")]
+        if let Some(authorities) = &self.network {
+            if authorities.is_empty() {
+                return Err(Error::invalid_config(
+                    "a private network is given no directory authority",
+                ));
+            }
+            if let Some(authority) = authorities
+                .iter()
+                .find(|authority| !crate::net::zone::is_destination(authority.addr().ip()))
+            {
+                return Err(Error::invalid_config(
+                    "a directory authority is at an address no connection can be made to",
+                )
+                .concerning(Endpoint::Inet(authority.addr())));
+            }
+        }
+        for transport in &self.transports {
+            let program = || Endpoint::Program(transport.program().to_owned());
+            if self.gate.refuses(Exposure::Transport) {
+                return Err(Error::invalid_config(
+                    "a pluggable transport is given to a session that refuses them",
+                )
+                .concerning(program()));
+            }
+            // The Tor client reaches a transport's program at a loopback
+            // address the program gives it.
+            if self.gate.refuses(Exposure::Loopback) {
+                return Err(Error::invalid_config(
+                    "a pluggable transport is given to a session that refuses loopback, \
+                     where the Tor client reaches its program",
+                )
+                .concerning(program()));
+            }
+        }
+        for bridge in &self.bridges {
+            let at = || Endpoint::Inet(bridge.addr());
+            // An unspecified, broadcast or multicast address, or one that
+            // wraps a private address, would be reached on this machine or
+            // its network without the gate knowing. A bridge's address is a
+            // secret, so the error does not name it.
+            if !crate::net::zone::is_destination(bridge.addr().ip()) {
+                return Err(Error::invalid_config(
+                    "a bridge is at an address no connection can be made to",
+                ));
+            }
+            // A bridge at a private address is connected to directly, by
+            // the client or by a transport's program, which the session
+            // may refuse.
+            if let Some(exposure) = Exposure::of(crate::net::zone::zone_of(bridge.addr()))
+                && self.gate.refuses(exposure)
+            {
+                return Err(Error::invalid_config(format!(
+                    "a bridge is reached by {exposure}, which the session refuses"
+                ))
+                .concerning(at()));
+            }
+            if let Some(name) = bridge.transport()
+                && !self
+                    .transports
+                    .iter()
+                    .any(|transport| transport.serves(name))
+            {
+                // The bridge is named by its transport alone: its address
+                // is a secret, and an error's message ends up in logs.
+                return Err(Error::invalid_config(format!(
+                    "no transport is given for the bridges of {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether the session is on a private network of the
+    /// application's own.
+    #[cfg(feature = "private-network")]
+    pub(crate) fn on_private_network(&self) -> bool {
+        self.network.is_some()
+    }
+
+    /// Returns the name the Tor state is kept under, or `None` if it is
+    /// not kept: the application's own, and on a private network a name of
+    /// that network's, so its state never replaces the public network's
+    /// or another private network's.
+    #[cfg(feature = "private-network")]
+    pub(crate) fn state_name(&self) -> Option<String> {
+        if self.keep == Keep::Nothing {
+            return None;
+        }
+        let Some(authorities) = &self.network else {
+            return Some(self.application.clone());
+        };
+        let first = authorities.first()?.v3_identity().to_ascii_lowercase();
+        let name = format!("{}.private-{}", self.application, first.get(..8)?);
+        crate::state::is_plain_name(&name).then_some(name)
+    }
+
+    /// Returns the name the Tor state is kept under, or `None` if it is
+    /// not kept.
+    #[cfg(not(feature = "private-network"))]
+    pub(crate) fn state_name(&self) -> Option<String> {
+        (self.keep != Keep::Nothing).then(|| self.application.clone())
+    }
+
+    /// Returns whether the session is on a private network, which is never
+    /// the case in a build without them.
+    #[cfg(not(feature = "private-network"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the same call as in a build with private networks"
+    )]
+    pub(crate) fn on_private_network(&self) -> bool {
+        false
+    }
+
+    /// Gives the session `key`, so a listener can be bound to the onion
+    /// address it owns like any other address of the session.
+    #[must_use]
+    pub fn onion_key(mut self, key: crate::onion::OnionKey) -> Self {
+        self.onion_keys.push(key);
+        self
+    }
+
+    /// Gives the session each of `keys`, as [`Config::onion_key`] does.
+    #[must_use]
+    pub fn onion_keys(mut self, keys: impl IntoIterator<Item = crate::onion::OnionKey>) -> Self {
+        self.onion_keys.extend(keys);
+        self
+    }
+
+    /// Gives `addresses` for `name`, as a hosts file would, so a connection
+    /// to it on any port looks nothing up.
+    ///
+    /// They count as the application's own addresses: a private address is
+    /// reached directly, as the gate admits, and a public one through Tor,
+    /// by address, on the name's circuit.
+    /// [`Session::resolve`](crate::Session::resolve) changes them while the
+    /// session runs.
+    ///
+    /// The name is a host name, in any letter case, with or without a
+    /// final dot. A name that no connection or lookup would ever find in
+    /// the address book is treated as a mistake: anything that is not a
+    /// host name (such as a name with a port, a scheme, a space, or a
+    /// non-ASCII letter; a name in another script is given as `xn--…`), an
+    /// address, `localhost` or a name under it, which is always loopback,
+    /// and an onion address, which Tor reaches by name. With such a name
+    /// [`Session::new`](crate::Session::new) fails, and says why, so a slip
+    /// in the configuration never sends the intended name to an exit relay.
+    #[must_use]
+    pub fn resolve(
+        mut self,
+        name: &str,
+        addresses: impl IntoIterator<Item = std::net::IpAddr>,
+    ) -> Self {
+        if let Err(why) = self.names.add(name, addresses.into_iter().collect()) {
+            self.names.fail(why);
+        }
+        self
+    }
+
+    /// Reads `path` as the hosts file for the names it lists, in place of
+    /// the system's.
+    ///
+    /// The file is read as a file each time a name is looked for, never
+    /// through the system's resolver. Its addresses count as the
+    /// application's own, like those from [`Config::resolve`], and come
+    /// after them.
+    ///
+    /// Unless this names another file or [`Config::without_hosts_file`]
+    /// asks for none, the system's hosts file is read: `/etc/hosts` on Unix,
+    /// and on Windows the one under the system folder.
+    ///
+    /// A missing file lists nothing. A file that exists but cannot be read
+    /// fails, with the system's error, every connection to and lookup of a
+    /// name that [`Config::resolve`] gave no addresses for: the file may
+    /// list the name as the application's own, and the name is not sent to
+    /// an exit relay because the file could not be opened. Anything
+    /// other than a regular file, such as a folder, a FIFO or a device,
+    /// cannot be read, and neither can a file larger than 64 MiB. A name the
+    /// file lists only with an address that cannot be read, such as one
+    /// with a zone (`fe80::1%eth0`), also fails, with
+    /// `io::ErrorKind::InvalidData`, because being listed makes it the
+    /// user's own. The file is read again only when it has changed.
+    ///
+    /// The path must be absolute: a relative path would name a different
+    /// file depending on where the process runs, and is not resolved. On
+    /// Windows it must be written as a path on a drive, `X:\…` or
+    /// `\\?\X:\…`, because a path on another machine, `\\server\share\…`,
+    /// would be fetched over the network, outside Tor. With any other path
+    /// [`Session::new`](crate::Session::new) fails, and says why. The check
+    /// is of how the path is written: a drive letter that Windows maps to
+    /// a share, or a folder mounted from another machine on any system, is
+    /// reached over the network all the same. Name a file on a disk of this
+    /// machine, or read none with [`Config::without_hosts_file`].
+    #[must_use]
+    pub fn hosts_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.names
+            .read_hosts_file(Some(crate::names::HostsFile::at(path.into())));
+        self
+    }
+
+    /// Reads no hosts file. Names are answered by the address book, and
+    /// otherwise by a Tor exit relay, or by no one if they are local.
+    /// [`Net::without_hosts_file`](crate::Net::without_hosts_file)
+    /// does the same for one handle.
+    #[must_use]
+    pub fn without_hosts_file(mut self) -> Self {
+        self.names.read_hosts_file(None);
+        self
+    }
+
+    /// Sets up each of Tor's own connections to its relays with `setup`
+    /// before it is made.
+    ///
+    /// `setup` is given the socket and the [`Relay`]. It can bind the
+    /// socket to an interface, address or port of this machine, public ones
+    /// included, since these connections leave this machine for the Tor
+    /// network, and tune it with [`TcpSocket`]'s methods. It cannot connect
+    /// or listen on the socket. If `setup` fails, that connection fails and
+    /// Tor tries another relay.
+    #[must_use]
+    pub fn on_relay_socket(
+        mut self,
+        setup: impl Fn(&TcpSocket, &Relay) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.relay_setup = Some(RelaySetup(Arc::new(setup)));
+        self
+    }
+
+    /// Reaches the Tor network through `bridge`, along with any other
+    /// bridges given.
+    ///
+    /// With any bridge, Tor's own connections go to the bridges alone and
+    /// never to a relay listed in the directory, for networks that block
+    /// those. A bridge without a transport is reached like any of Tor's
+    /// connections, set up by [`Config::on_relay_socket`]; a bridge that names
+    /// a transport is reached by the program of the [`Config::transport`]
+    /// that serves it. A bridge is still a relay: its operator sees the
+    /// address the application connects from, as a first relay's operator
+    /// does.
+    #[must_use]
+    pub fn bridge(mut self, bridge: crate::bridge::Bridge) -> Self {
+        self.bridges.push(bridge);
+        self
+    }
+
+    /// Reaches the Tor network through each of `bridges`, as
+    /// [`Config::bridge`] does.
+    #[must_use]
+    pub fn bridges(mut self, bridges: impl IntoIterator<Item = crate::bridge::Bridge>) -> Self {
+        self.bridges.extend(bridges);
+        self
+    }
+
+    /// Puts the session on the private Tor network of `authorities` in
+    /// place of the public one, for testing.
+    ///
+    /// The client accepts only a consensus signed by those authorities,
+    /// fetches the directory first from their relays, and never contacts
+    /// the public network's. The network's relays may share an address
+    /// block, as on one machine, and are still used together in a circuit.
+    /// The Tor state of the network is kept apart from the public
+    /// network's, as [`Config::keep`] says, under the application's name
+    /// followed by `.private-` and the start of the first authority's
+    /// identity; if that is no plain file name, nothing is kept. Onion keys
+    /// are not kept on a private network, whose authorities learn every
+    /// address published on it.
+    ///
+    /// Whoever runs a network's authorities chooses every relay its clients
+    /// use, and so sees where they go: a private network protects only
+    /// against those outside it. With no authorities,
+    /// [`Session::new`](crate::Session::new) fails.
+    #[cfg(feature = "private-network")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "private-network")))]
+    #[must_use]
+    pub fn private_network(
+        mut self,
+        authorities: impl IntoIterator<Item = crate::private_network::DirectoryAuthority>,
+    ) -> Self {
+        self.network = Some(authorities.into_iter().collect());
+        self
+    }
+
+    /// Gives the session the pluggable transport `transport`, which carries
+    /// the connections to the bridges that name one of its transports.
+    ///
+    /// The Tor client starts the program when such a bridge is first
+    /// needed. The program reaches the network itself, so
+    /// [`Exposure::Transport`] is admitted and reported when the client
+    /// starts. A handle that refuses it starts no client and uses none.
+    ///
+    /// The Tor client reaches the program at a loopback address the program
+    /// gives, which is [`Exposure::Loopback`], reported the first time for
+    /// each address. [`Session::new`](crate::Session::new) fails for a
+    /// session given a transport that refuses either exposure, as in strict
+    /// mode, and for one given a bridge that names a transport no given
+    /// transport serves.
+    ///
+    /// When the session starts, the program must exist and be a file that
+    /// only the user or the system's administrator may change, as must
+    /// every folder above it. A missing program, or one in a folder its
+    /// group may write to, as `/usr/local/bin` is on some systems, keeps the
+    /// session from starting. On Windows the only check is that it is a
+    /// file. The program runs with the process's environment and standard
+    /// error, and is not ended with the session, as
+    /// [`Transport`](crate::bridge::Transport) explains.
+    #[must_use]
+    pub fn transport(mut self, transport: crate::bridge::Transport) -> Self {
+        self.transports.push(transport);
+        self
+    }
+
+    /// Gives the session each of `transports`, as [`Config::transport`]
+    /// does.
+    #[must_use]
+    pub fn transports(
+        mut self,
+        transports: impl IntoIterator<Item = crate::bridge::Transport>,
+    ) -> Self {
+        self.transports.extend(transports);
+        self
+    }
+
+    /// Refuses `exposure`: anything that would cause it fails with
+    /// `io::ErrorKind::PermissionDenied`.
+    #[must_use]
+    pub fn refuse(mut self, exposure: Exposure) -> Self {
+        self.gate.refuse(exposure);
+        self
+    }
+
+    /// Turns on strict mode, which refuses every exposure, so nothing leaves
+    /// this machine except through Tor and nothing reaches it except
+    /// through Tor.
+    #[must_use]
+    pub fn strict(mut self) -> Self {
+        self.gate.refuse_all();
+        self
+    }
+
+    /// Adds `observer` to the session's observers, which are told of every
+    /// [`Event`]: how the client starts, and each exposure admitted, so the
+    /// application can warn about it.
+    ///
+    /// Each call adds one more observer, and every event goes to all of
+    /// them, in the order they were added, as
+    /// [`Net::observed`](crate::Net::observed) adds observers to a
+    /// handle. An observer is called on the task that caused the event, and
+    /// must not block. If it panics, the panic is contained, and the other
+    /// observers are still told.
+    #[must_use]
+    pub fn on_event(mut self, observer: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        self.observer = Some(match &self.observer {
+            Some(earlier) => earlier.then(observer),
+            None => crate::session::Observer::new(observer),
+        });
+        self
+    }
+
+    /// Sets what is kept between runs.
+    #[must_use]
+    pub fn keep(mut self, keep: Keep) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    /// Adds the client key for an onion service that requires client
+    /// authorization. If two keys are added for one service, the last is
+    /// used. Keys are held in memory only.
+    #[must_use]
+    pub fn client_key(mut self, key: ClientKey) -> Self {
+        self.client_keys.push(key);
+        self
+    }
+
+    /// Adds each of `keys`, as [`Config::client_key`] does: for example,
+    /// those that [`ClientKey::read_dir`] read from a `ClientOnionAuthDir`.
+    #[must_use]
+    pub fn client_keys(mut self, keys: impl IntoIterator<Item = ClientKey>) -> Self {
+        self.client_keys.extend(keys);
+        self
+    }
+}

@@ -1,0 +1,1252 @@
+# Using Underneath
+
+This guide describes how to use Underneath: how a program runs on it,
+what it guarantees, how it is configured, Tor's own features, what it
+leaves on the machine and what it does not do. The
+[README](../README.md) introduces it.
+
+## Getting started
+
+Add Underneath to a project:
+
+```sh
+cargo add underneath
+```
+
+It builds with Rust 1.92 or later and links the system's SQLite, which
+holds the Tor client's directory cache, so install the SQLite library
+for development (such as `libsqlite3-dev`). On a system without it,
+compile SQLite in instead:
+
+```sh
+cargo add underneath --features static-sqlite
+```
+
+Create a session, then use the types in `net` as you would any network
+library. `#[underneath::main]` runs `main` on the crate's runtime:
+
+```rust,no_run
+use underneath::io::{self, AsyncReadExt, AsyncWriteExt};
+use underneath::net::TcpStream;
+use underneath::{Config, Session};
+
+#[underneath::main]
+async fn main() -> io::Result<()> {
+    let session = Session::new(Config::new("myapp"))?;
+    let net = session.net();
+
+    let mut stream = TcpStream::connect(&net, "example.com:80").await?;
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+        .await?;
+    // At most 1 MiB of the answer, whatever the server sends.
+    let mut page = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut page).await?;
+    println!("{}", String::from_utf8_lossy(&page));
+    Ok(())
+}
+```
+
+The first connection through Tor starts the session's Tor client, which
+takes from a few seconds to a minute on a first run and less once a state
+is kept. The request is plain HTTP, which the exit relay can read, as
+anyone on the path to the server could without Tor: use TLS for anything
+that should stay private. A connection to `127.0.0.1` goes directly,
+through the gate, and needs no network.
+
+A server serves each connection on a task of its own, spawned with
+`runtime::spawn`:
+
+```rust,no_run
+use underneath::io::{self, AsyncWriteExt};
+use underneath::net::TcpListener;
+use underneath::{Config, Session, runtime};
+
+#[underneath::main]
+async fn main() -> io::Result<()> {
+    let session = Session::new(Config::new("myapp"))?;
+    let listener = TcpListener::bind(&session.net(), "127.0.0.1:8080").await?;
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        runtime::spawn(async move {
+            let _ = stream.write_all(b"hello\n").await;
+        });
+    }
+}
+```
+
+The blocking types work without async code:
+
+```rust,no_run
+use underneath::io::{self, Read, Write};
+use underneath::net::blocking::TcpStream;
+use underneath::{Config, Session};
+
+fn fetch() -> io::Result<Vec<u8>> {
+    let session = Session::new(Config::new("myapp"))?;
+    let net = session.net();
+
+    let mut stream = TcpStream::connect(&net, "example.com:80")?;
+    stream.write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")?;
+    // At most 1 MiB of the answer, whatever the server sends.
+    let mut page = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut page)?;
+    Ok(page)
+}
+```
+
+This is ordinary networking code, and the connection is anonymous: the
+name is never looked up on this machine, and the server does not learn
+where the program runs. The session joins the Tor network the first time
+a connection needs it. What it keeps to start faster on the next run is
+sealed while it runs, once the client has written it, and again when the
+last handle to the session is dropped, so there is nothing else to call,
+whether the program runs for a second or a service runs for months. A
+seal that fails is tried again later; until one has worked, the next run
+starts from what was sealed before, or cold.
+
+`Config::new` takes the application's name, which keeps its state and
+working folders separate from other applications'. The name is used as
+the state's folder in the user's cache folder (`~/.cache/myapp` on Linux,
+`~/Library/Caches/myapp` on macOS, `%LOCALAPPDATA%\myapp` on Windows), so
+it must be a plain file name on every system: letters, digits, `-`, `_`
+and `.`, at most 64 bytes, not starting or ending with a dot, and not a
+name Windows reserves for a device, such as `con` or `nul`. With any other
+name `Session::new` fails with `io::ErrorKind::InvalidInput`, holding the
+crate's `ErrorKind::InvalidConfig`, as it does for every other mistake it
+can see in a configuration before anything is created or opened.
+
+## Async code and other libraries
+
+`underneath::runtime` builds the runtime async code runs on and spawns
+tasks: `Runtime`, `Builder`, `Handle`, `spawn`, `JoinHandle` and
+`JoinError`, named as tokio names them, and nothing else. It is tokio's
+runtime inside, with its I/O and time drivers on, so a library that calls
+`tokio::spawn` or `tokio::time` runs in it unchanged, and a program that
+wants timers or channels takes them from tokio itself. `#[underneath::main]`
+and `#[underneath::test]`, from the default `macros` feature, run an
+`async fn` on it. A program that already runs a tokio runtime keeps it:
+the crate's types work in any tokio runtime, multi-threaded or
+current-thread, with or without its I/O and time drivers. The crate does
+its own background work on a runtime of its own, never on the
+application's: its sockets are registered with that runtime, and the Tor
+client's tasks and timers run there. It starts the first time it is
+needed and runs until the process ends.
+
+`underneath::io` re-exports the async I/O traits the ecosystem shares,
+tokio's `AsyncRead`, `AsyncWrite` and their helpers, so the crate's
+streams go straight into libraries built on them, such as TLS with
+tokio-rustls. Hyper 1 has I/O traits of its own: pass it a stream wrapped
+in `hyper_util::rt::TokioIo`.
+
+## Guarantees
+
+`underneath::net` has the items of `tokio::net`, at the same path, with
+the same name, generic parameters, arguments, return types and meaning:
+`TcpStream` and its halves, `TcpListener`, `TcpSocket`, `UdpSocket`,
+`lookup_host`, the Unix socket types, Unix pipes and Windows' named
+pipes. `underneath::net::blocking` has those of `std::net`: blocking
+`TcpStream`, `TcpListener`, `UdpSocket` and `ToSocketAddrs`. Every
+constructor that reaches the network or the machine takes the session's
+handle first, so nothing starts Tor or reaches the network without the
+application asking for it. Where Tor cannot do what a call asks, it fails
+with `io::ErrorKind::Unsupported`, documented where it occurs. A few
+methods that only Tor needs are added, each listed under "Additions" in
+its type's documentation.
+
+### Compatibility
+
+Besides the handle, the gate's refusals and `Unsupported`, code that moves
+over meets these differences:
+
+- `ToSocketAddrs`, in `net` and in `net::blocking`, is the crate's own,
+  sealed trait. It takes the same forms as tokio's and std's, but no type
+  of the application's can implement it, and the blocking one returns a
+  `vec::IntoIter<SocketAddr>` for every input.
+- A stream or listener that may run through Tor has no descriptor:
+  `TcpStream` and `TcpListener` implement no `AsFd` or `AsRawFd` (nor
+  `AsSocket` on Windows), and no type converts from the standard
+  library's with `TryFrom`; use `from_std`. `TcpSocket` and `UnixSocket`
+  are not made from a raw descriptor.
+- `take_error` on a stream through Tor, and on a blocking listener on an
+  onion address, returns `Ok(None)`: there is no socket to ask.
+- A datagram to a multicast or broadcast destination fails with
+  `io::ErrorKind::InvalidInput`, as any address that is not a destination
+  does. Enabling broadcast or joining a multicast group fails with
+  `Unsupported`.
+- A Windows named pipe server is created as the pipe's first instance
+  unless told otherwise, and the calls that take a raw handle or raw
+  security attributes are absent; both ends still lend their handle
+  through `AsHandle` and `AsRawHandle`. "Windows named pipes are limited
+  to this machine" below explains why.
+
+The checks compare `net` with tokio's documentation item by item on Unix.
+They do not compare `UnixDatagram`, which tokio's documentation hides, nor
+Windows' named pipes.
+
+What the crate adds is in modules of its own: `runtime` for running async
+code, `names` for lookups, `gate` for the exposures and the zones of
+addresses, `local` for what only connections outside Tor have, `onion`
+for onion services and their keys, `bridge` for bridges and pluggable
+transports, and, behind a feature, `private_network`. Behind these types:
+
+- **Every connection to the Internet goes through Tor.** Only connections
+  to this machine or its local network go directly: to an address the
+  application gives, or to a name that `localhost`, the address book or the
+  hosts file gives such an address. Each is an exposure the gate admits
+  and reports, or refuses. By default the system's hosts file is read and
+  every exposure is admitted; `Config::strict` and
+  `Config::without_hosts_file` change that.
+
+- **No name is looked up on this machine.** The crate's own
+  `ToSocketAddrs` accepts the standard forms and calls no resolver: a name
+  goes to a Tor exit relay, which looks it up for the stream, unless the
+  application's own names answer it, and `localhost` is loopback.
+  `lookup_host` asks an exit relay and drops any private address from
+  the answer, so no lookup leads to a direct connection.
+
+- **Only a valid host name is sent to an exit relay.** A host name is
+  made of ASCII letters, digits, `-` and `_`, in labels of 1 to 63 bytes,
+  253 bytes in total; the trailing dot of a fully qualified name is
+  dropped. Nothing is decoded, and no non-ASCII character is accepted:
+  write a name in another script as `xn--…`. A name whose last label is a
+  number, in decimal or after `0x`, is either an IPv4 address in a form
+  the standard library does not parse or a typo, such as `127.1`,
+  `0x7f.0.0.1`, `2130706433` or `192.168.1.300`. It fails with
+  `io::ErrorKind::InvalidInput` and is not sent anywhere.
+
+- **Lookups report where their answers came from.** `names::lookup(&net,
+  name)` answers a name from, in order: the name itself if it is an
+  address, `localhost`, the application's address book, the hosts file
+  (read as a file), or a Tor exit relay. Its `Lookup` says which
+  (`Source`). Only answers that are not `Source::Tor` belong to the
+  application and may be reached directly. `names::lookup_known` answers
+  from every source except Tor, without asking anyone or starting
+  anything. `net.without_hosts_file()` returns a handle that skips the
+  hosts file, for applications that look names up their own way. An onion
+  address is never looked up: a lookup of one fails with
+  `io::ErrorKind::InvalidInput` before the client is started for it. No
+  function in the crate takes the standard library's `ToSocketAddrs`, so
+  no address can reach it from a resolver.
+  `net::lookup_host(&net, host)` matches tokio's, and
+  `net::blocking::ToSocketAddrs::to_socket_addrs(&net)` matches std's,
+  accepting the same forms and returning the same errors; a name whose
+  every answer was dropped fails as a name with no addresses does. Every
+  lookup, and every connection, listener and datagram socket created by
+  name, goes through the same single step before Tor.
+
+- **No local name is sent to an exit relay.** A single-label name, a name
+  under `.local`, `.home.arpa`, `.lan`, `.home`, `.internal`, `.corp`,
+  `.mail`, `.localdomain`, `.intranet`, `.private`, `.test`, `.invalid`,
+  `.example`, `.alt`, `.i2p`, `.exit`, `.resolver.arpa`, `.service.arpa`
+  or `.ipv4only.arpa`, or a reverse name under `.in-addr.arpa` or
+  `.ip6.arpa`, fails at once with `ErrorKind::LocalName`
+  (`io::ErrorKind::NotFound`) unless the address book or the hosts file
+  gives it. This applies to lookups and connections by name alike. Sending
+  such a name would tell an exit relay a name from this machine or its
+  network, or one it cannot look up anyway. `onion` on its own is a
+  single-label name and is treated as local like any other.
+
+- **The gate's rules apply to names too.** An address from the address
+  book, the hosts file or `localhost` that falls in a zone the handle
+  refuses is dropped. A name whose addresses are all refused fails with
+  the gate's refusal and is never sent to Tor instead.
+
+- **Nothing reaches a public address outside Tor, and nothing is sent to
+  a whole network.** A datagram to a public address, a listener or
+  datagram socket bound to a public address or to every interface,
+  enabling broadcast and joining a multicast group all fail with
+  `io::ErrorKind::Unsupported` and say why. A multicast or broadcast
+  destination is no destination at all, and fails with
+  `io::ErrorKind::InvalidInput`. `local::udp_socket_for`
+  binds to the local address that reaches a given private destination
+  instead of to every interface. A network's broadcast address looks like
+  any other private address on it, and the crate does not tell them
+  apart; instead, broadcast is never enabled, on sockets the crate creates
+  or on sockets it adopts with `UdpSocket::from_std`, so the system
+  refuses datagrams to it. An adopted socket stays in the multicast groups
+  it has joined until the application leaves them. A socket bound to an
+  IPv6 address is IPv6-only, whatever the system default, and receives no
+  IPv4; so is a socket created by `TcpSocket::new_v6`, which neither binds
+  to nor reaches an IPv4 address written as an IPv6 one, the same as a
+  socket for IPv4.
+
+- **The gate is consulted for every datagram sent to an address.** A
+  refusal applies to each one. A connected socket's peer is admitted when
+  it connects, and its sends go to that peer alone. Admitted datagrams are
+  reported once per host, whatever the port, for the 256 hosts a socket
+  and its clones most recently sent to, and for at most 256 new hosts at
+  once plus one more per second after that. A socket that answers whoever
+  sends to it can neither grow without bound nor flood its observer. The
+  gate decides before the system sends, so an event says a datagram was
+  admitted, not that it was sent. A socket adopted with `from_std` is the
+  crate's from then on: a clone or descriptor of it that the application
+  keeps elsewhere is outside the crate, and what is done through it is
+  the application's.
+
+- **An address that embeds another is judged by the embedded address.** An
+  IPv4-mapped IPv6 address is treated as the IPv4 address it holds: a
+  private one is reached directly, a public one through Tor as IPv4. An
+  IPv6 address that embeds a private IPv4 address, or one that is not a
+  valid destination, in a translation or tunnelling form (IPv4-compatible,
+  IPv4-translated, NAT64's well-known prefix, 6to4, Teredo, ISATAP) is not
+  a valid destination: connecting to it fails with
+  `io::ErrorKind::InvalidInput`, directly or through Tor, and an exit
+  relay's answer containing one is dropped. No address under NAT64's
+  prefix for local use, `64:ff9b:1::/48`, is a destination: a network may
+  place the IPv4 address at several points in it, so what it embeds
+  cannot be read. These rules judge an address that would go through Tor;
+  one that is itself on this machine or its local network, such as the
+  unique-local `fd00::5efe:10.0.0.1`, is reached directly through the
+  gate, whatever it embeds. A link-local address belongs to the local
+  network whatever interface it is scoped to.
+
+- **Nothing from a public address reaches the application outside Tor.**
+  Anything that arrives from a public source address at a listener or
+  socket on a private address, for example through a router's forwarded
+  port, is dropped unread and reported with `Event::Dropped`; none of it
+  is left in the caller's buffer. Each source is reported once while it
+  is among the last 256 dropped from, and at most 256 new ones at once
+  and one more per second, so a flood does not flood the observer. A
+  non-blocking call fails with `io::ErrorKind::WouldBlock` once it has
+  dropped 64 of them, as more may be waiting, and a blocking datagram
+  socket's read timeout covers the whole receive however many it drops.
+  A router that rewrites the source to an address of its own cannot be
+  told apart from a machine on the local network.
+
+- **Operations Tor cannot perform fail with `io::ErrorKind::Unsupported`.**
+  A stream through Tor has no local address and no local socket options.
+  It still supports readiness, non-blocking reads, peeking, and
+  readiness-driven I/O with `try_io` and `async_io` through its own
+  `try_read` and `try_write`, like any stream. Its `peer_addr` is the
+  address it was opened to, if it was opened to an address. Where an
+  address is required and none exists, such as the far end of a stream
+  accepted by an onion listener, the unspecified address is returned
+  rather than a made-up one. Readiness reports a stream that has ended as
+  read-closed, one whose writing was shut down as write-closed, and a
+  failure held for the next write as an error.
+
+- **Windows named pipes are limited to this machine.**
+  `net::windows::named_pipe` opens and creates pipes with tokio's
+  interface, each through the gate as `Exposure::NamedPipe`. Only names of
+  the form `\\.\pipe\` followed by a name are accepted. A pipe on another
+  machine (`\\server\pipe\…`, `\\localhost\pipe\…`) would be reached over
+  SMB, outside Tor, and is refused with `io::ErrorKind::Unsupported`; any
+  other spelling, which Windows could rewrite into one of those, is
+  refused with `io::ErrorKind::InvalidInput`. A server never accepts a
+  client from another machine. A server is created as the pipe's first
+  instance unless `first_pipe_instance(false)` is set, as it is for each
+  further instance of a pipe the application created; if the name is
+  already taken it fails with `io::ErrorKind::PermissionDenied` rather
+  than serving alongside another process's pipe. A client lets the server
+  learn its identity and nothing more, unless configured otherwise. The
+  calls that take a raw handle or raw security attributes are not
+  provided, because they need unsafe code; both ends lend their own handle
+  through `AsHandle` and `AsRawHandle`.
+
+- **A stream through Tor cannot close one direction only.** `shutdown`
+  sends what was written and refuses later writes with
+  `io::ErrorKind::BrokenPipe`, while the far end's answer can still be
+  read. The far end sees the stream end only when it is dropped, so a
+  server that waits for the end of the request before it answers never
+  gets one through Tor. Dropping an owned write half shuts writing down in
+  the same way, unless it is forgotten. The blocking `TcpStream` supports
+  peeking and shutting down reading through Tor, like the async one, and
+  shutting down both directions ends the stream at once, for every handle
+  on it. It can be made non-blocking, as can a listener on an onion
+  address: reads, writes, peeks, flushes and accepts then return
+  `io::ErrorKind::WouldBlock` at once.
+
+- **A stream through Tor sends data as it is written**, without a flush,
+  and data written before the stream is dropped is still sent, for up to
+  thirty seconds. After that the stream is ended, leaving unsent whatever
+  the far end has not taken, at most one cell. Several tasks may wait on
+  the same side of a stream, and each is woken. On the blocking
+  `TcpStream`, the write timeout also limits a flush and a write shutdown,
+  which then fail as a socket's timeout does, with
+  `io::ErrorKind::WouldBlock`, or `io::ErrorKind::TimedOut` on Windows,
+  and leave writing open; the read and write timeouts include time spent
+  waiting for another thread using the same stream.
+
+## Configuration
+
+```rust,no_run
+use underneath::gate::Exposure;
+use underneath::{Config, Event, Keep};
+
+let config = Config::new("myapp")
+    // Keep nothing between runs: every run starts cold.
+    .keep(Keep::Nothing)
+    // Refuse direct connections to the local network, or all of them.
+    .refuse(Exposure::LocalNetwork)
+    // Be told of each exposure, to warn of it.
+    .on_event(|event| {
+        if let Event::Exposed { exposure, to, .. } = event {
+            eprintln!("warning: {exposure}, to {to}");
+        }
+    });
+```
+
+`Config::strict` refuses every exposure, and `underneath::purge("myapp")`
+wipes the kept state.
+
+### The hosts file
+
+The system's hosts file (`/etc/hosts` on Unix, and on Windows the one
+under the system folder) is read as a file, the way the system resolver
+reads it, with no setup. It is read again only when it has changed.
+`Config::hosts_file(path)` reads a different file instead, and
+`Config::without_hosts_file()` reads none.
+
+- If the hosts file exists but cannot be read, connections and lookups by
+  name fail, so no name it might list is sent to an exit relay. A file
+  that does not exist lists nothing.
+- Anything that is not a regular file, such as a FIFO or a device, cannot
+  be read, and neither can a file larger than 64 MiB.
+- A name the file lists only with an address that cannot be parsed, such
+  as one with a zone (`fe80::1%eth0`), fails with
+  `io::ErrorKind::InvalidData`. It is not sent to Tor: it is listed, so it
+  belongs to the user.
+- The path given must be absolute, and on Windows written as a path on a
+  drive (`X:\…` or `\\?\X:\…`). A relative path names a different file
+  depending on where the process runs, and a path on another machine
+  would be fetched over the network, outside Tor. With any other path
+  `Session::new` fails. The check is of how the path is written: a drive
+  letter that Windows maps to a share, or a folder mounted from another
+  machine, is reached over the network all the same, so name a file on a
+  disk of this machine, or read none.
+- On Windows the system's file is looked for under the folder that
+  `SystemRoot` names only if that is written as a path on a drive, and
+  under `C:\Windows` otherwise. The same check, with the same limit,
+  applies to the folders the state and the working files are kept in.
+
+`names::lookup_known(&net, name)` answers a name from every source but
+Tor: an address written as a name, `localhost`, the address book and the
+hosts file, read the same way, for applications that decide for
+themselves how to reach a host.
+
+### Errors
+
+A call that the gate refuses, or that fails in Tor or in the session,
+fails with an `io::Error` that holds the crate's `Error`, which
+`Error::of` extracts. One whose input is wrong, such as an address that
+is no destination, or that fails in the system, carries the system's or
+the standard library's error, and `Error::of` returns `None`; the example
+below falls back on the `io::Error` for those. For example, a connection
+through Tor can fail with `ErrorKind::TimedOut`, or
+`ErrorKind::ExitRefused` when the exit relay's policy refuses the
+address or port. The errors tell a fault of this client's own path from
+one of the destination: `ErrorKind::NoPath` means this client could not
+build a path through the Tor network, and the destination was never
+asked; `ErrorKind::OnionNotFound` and `ErrorKind::OnionNoAnswer` mean an
+onion service was not published, or was published and did not answer.
+Reading or writing a stream through Tor can fail with `Reset`, `Closed`,
+`TimedOut` or `Failed`.
+
+```rust,no_run
+use underneath::net::TcpStream;
+use underneath::{Error, ErrorKind, Net};
+
+async fn connect(net: &Net) -> std::io::Result<()> {
+    match TcpStream::connect(net, "printer:631").await {
+        Ok(_stream) => Ok(()),
+        Err(error) => match Error::of(&error).map(Error::kind) {
+            // A single label is local, and is never sent to an exit relay.
+            Some(ErrorKind::LocalName) => Ok(eprintln!("printer is not in the hosts file")),
+            Some(ErrorKind::Refused(exposure)) => Ok(eprintln!("refused {exposure}")),
+            _ => Err(error),
+        },
+    }
+}
+```
+
+## Features
+
+- **The exposure gate.** A direct connection, listener or datagram socket
+  on loopback, one on the local network, a Unix socket, a named pipe (a
+  Windows named pipe or a Unix FIFO), a pluggable transport's program and
+  a Multipath TCP socket are each an
+  `Exposure`, the six in `Exposure::ALL`. By default each is admitted and
+  reported with an `Event` so the application can warn about it. Each can
+  be refused on its own, and strict mode refuses them all.
+
+- **Names of the application's own**: an address book (`Config::resolve`,
+  and `Session::resolve` while the session runs) and the hosts file, read
+  as a file: the system's unless the application names another or none.
+  Their addresses are never looked up, and the gate's rules still apply to
+  them. The address book holds host names only, never an address,
+  `localhost` or an onion address, since no lookup would ever consult it
+  for those. `Session::resolve` fails for such a name with
+  `io::ErrorKind::InvalidInput`. If `Config::resolve` is given one,
+  `Session::new` fails, so a configuration mistake never sends the
+  intended name to an exit relay.
+
+- **Multipath TCP on Linux, as a separate exposure.**
+  `local::multipath_v4` and `local::multipath_v6` ask the gate for
+  `Exposure::Multipath` when the socket is created. A Multipath TCP socket
+  the application created itself is checked when it is adopted with
+  `from_std`, or, for a `TcpSocket`, when it connects or listens. What is
+  left to the system is described under [Limitations](#limitations).
+
+- **File checks that ask nothing outside the process.** The checks that
+  files are private to the user trust no group, because finding the
+  user's groups means asking a user database that may live on a network
+  server, and they ignore the environment.
+
+- **The interface is Underneath's own.** No type, error, configuration
+  or log line of the Tor client appears in it. The Tor client logs only
+  to a `tracing` subscriber the application installs; Underneath installs
+  none, so its log reaches only an application that asks for it. The one
+  exception is the message the client writes to the standard error
+  stream when the network requires what the build lacks, described under
+  [Limitations](#limitations). Nothing is recorded for the `metrics`
+  crate in this build, so a `metrics` recorder the application installs
+  receives nothing of Tor's. When the Tor client starts, the crate
+  installs rustls's aws-lc-rs provider as the process's cryptography
+  provider, which the client's TLS needs, if the application has not
+  installed one; a provider the application installed is kept, so an
+  application that wants another provider installs it before the session
+  starts. The kept state is sealed with the same library as the TLS.
+  Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
+  Rust crates of its own beside it.
+
+## Advanced use
+
+- **Zones**: `gate::Zone::of(addr)` says where a connection to an address
+  goes, nearest first: this machine, the local network, or through Tor.
+  An application that follows one address to the next, as with a
+  redirect, can use it to make sure it never moves nearer.
+
+- **Per-task handles**: `net.observed(|event| …)` returns a handle on the
+  same session whose calls, and those of everything created from it, are
+  also reported to that observer: the exposures its connections made, and
+  where a failed direct connection was made from (`Event::ConnectFailed`).
+  This lets a task among many report what the network did for it alone.
+  Each call of `observed`, and of `Config::on_event`, adds an observer, and
+  every event goes to all of them in order. Events of the whole session,
+  `Offline`, `Online`, `Outdated` and `Obsolete`, go to the session's
+  observers alone. A refusal's error holds the crate's `Error`, with
+  `ErrorKind::Refused` and the exposure, which `Error::of` extracts.
+
+- **Tor's own connections to relays**: `Config::on_relay_socket` is called
+  with each connection's `TcpSocket` and the `Relay`, whose `addr()` is
+  the relay's address, before it connects, so the application can bind
+  it to an interface, address or port, and tune it with the usual socket
+  methods and those of `local`, such as `local::set_keepalive_probes`.
+
+  `local::bind_to_interface` binds the socket to an interface by its
+  index, on Linux, Android and Apple's systems, and `local::set_mark`
+  marks its packets for the system's routing rules, on Linux and Android.
+  An application that installs routes through networks of its own uses
+  them to keep Tor's connections on the machine's uplink. The function is
+  called as each connection is made, so it can read the current uplink
+  from a value the application updates as the network changes:
+
+  ```rust,no_run
+  use std::num::NonZeroU32;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  use underneath::{Config, Session, local};
+
+  fn main() -> std::io::Result<()> {
+      let uplink = Arc::new(AtomicU32::new(0));
+      let current = Arc::clone(&uplink);
+      let config = Config::new("myapp").on_relay_socket(move |socket, _relay| {
+          match NonZeroU32::new(current.load(Ordering::Relaxed)) {
+              Some(index) => local::bind_to_interface(socket, Some(index)),
+              // No uplink is known: make no connection rather than one
+              // that follows the routes.
+              None => Err(std::io::Error::other("no uplink")),
+          }
+      });
+      let _session = Session::new(config)?;
+      // Elsewhere, whenever the uplink changes:
+      uplink.store(4, Ordering::Relaxed);
+      Ok(())
+  }
+  ```
+
+  A connection takes the interface named when it is made; those made
+  before keep theirs, and fail if that interface goes away, after which
+  Tor makes new ones. Where the system refuses, or has no such option, as
+  on Windows, the call fails, so that connection is not made and Tor
+  tries another relay; no connection leaves unbound. A pluggable
+  transport's program makes its own connections, which these calls do not
+  reach.
+
+  `gate::bootstrap_relays()` lists the relays the client may connect to
+  before it has a directory: the public network's fallback directories,
+  for a firewall rule or a check of what the process connects to. After
+  that it connects to the relays the directory lists, which no fixed list
+  holds.
+
+- **Handles that reach only Tor**: `net.strict()` refuses every exposure
+  on that handle and everything created from it, whatever the session
+  allows. A handle gives no way back to its session, so code given only
+  this handle cannot get around it. It does not affect the session:
+  `Config::strict` applies to the whole session. A handle that refuses
+  what the Tor client itself exposes neither starts the client nor uses
+  it, even if another handle has started it: on a session with a pluggable
+  transport, the program and the loopback address it is reached on; on a
+  session with a bridge at a private address, that address. Every call
+  that needs Tor then fails with the refusal, because Tor itself would go
+  that way.
+
+- **Circuit control per handle**, all optional: `net.isolated(isolation)`
+  keeps a task's streams and lookups on circuits for its own key instead
+  of the per-host ones, and never on the circuits the crate keeps for a
+  host, whatever the key. `net.with_ip_version(IpVersion::V6)` makes its lookups
+  return only IPv6 addresses: Tor's request names no version and the exit
+  relay is not chosen for one, so any other answer is dropped, and a name
+  left with none fails as a name with no addresses does. An address
+  written as such is returned as it is. `net.exit_allowing(&ports)`, with
+  `net.sharing_exit()` for the later connections, keeps a server's later
+  connections on the same exit, for protocols that open connections on
+  ports the server announces later. Only connections to an address use
+  it: connections to a name take their own path, and without such an
+  exit a connection takes the path it otherwise would.
+  `net.keeping_exit()` keeps each host's connections, by name or by
+  address, on the exit its first connection used, so a site sees one
+  address for a client's requests. A path usually takes new connections
+  for ten minutes; a kept one takes a host's connections for as long as
+  they come at least once every thirty minutes. If it has closed, the
+  next connection keeps a new one; if its exit refuses the port, the
+  connection takes its usual path. A name that the address book or the
+  hosts file gives a public address is connected to by that address,
+  through Tor. It takes the name's own path on a handle without an
+  isolation key, and the key's path on one with a key, as a connection to
+  that address would. `exit_allowing` and `keeping_exit` treat it as a
+  connection to an address, and the stream's `peer_addr` is that
+  address. A session keeps paths for at most 256 hosts at once, and lets
+  go of the one used longest ago to keep another. Each is a handle like
+  any other, used with `TcpStream::connect` and
+  `lookup_host`.
+
+- **Connecting to Tor in advance**: `Session::start()` connects the
+  session to the Tor network and waits until connections through it can
+  be made, as the first connection through Tor would, so the application
+  can report the result before it connects. `Session::blocking_start()`
+  does the same for an application without async code.
+  `net.observed(..).start()` reports the progress to that handle's
+  observer. If the network considers the build out of date as the client
+  starts, an `Event::Outdated` reports it; a recommendation made later,
+  while it runs, is not reported. A start that is cut short, for example by
+  a timeout around it, ends the Tor client's tasks and connections that
+  it began, and leaves its working folder for the next start.
+
+- **A private Tor network for testing**: with the `private-network`
+  feature, `Config::private_network(authorities)` puts a session on a
+  private Tor network instead of the public one, each directory authority
+  a `private_network::DirectoryAuthority` created from what C Tor writes
+  about it. The client trusts only a consensus signed by those
+  authorities, fetches the directory from their relays first, and knows
+  none of the public network's; its relays may share an address block,
+  as on a single machine. Nothing from the network is kept, and
+  `keep_onion_key` fails there, so the key of a public address is never
+  published on a test network. A key the application gives the session
+  itself is used as given: give a test network keys made for it, never
+  the key of an address the public network knows. Whoever runs the
+  authorities chooses every relay and so sees where its clients go: this
+  is for testing, as in the lab, and protects only against those outside
+  the network.
+
+- **Choosing when a session ends**: `Session::stop` ends the client's
+  tasks immediately, along with every stream through Tor, and
+  `Session::close` seals the state one last time and reports whether that
+  worked, for applications that choose the moment themselves.
+  - A connection or lookup through Tor in progress when the client ends,
+    and every later call that needs the client, fails with
+    `ErrorKind::Stopped` (`io::ErrorKind::NotConnected`), or with
+    `ErrorKind::Obsolete` if the network was the reason. So do an
+    `accept` on an onion address and a wait in `reachable`; for a
+    listener these errors are final.
+  - `stop` also ends a start in progress, whose call fails with
+    `ErrorKind::Stopped`. A `close` made before that call has returned
+    fails with `io::ErrorKind::ResourceBusy`, and the start removes the
+    working folder as it fails.
+  - `close` takes `&self` and blocks while it seals the state. From async
+    code, call it on a thread of its own, as with `std::thread::spawn`.
+
+## Tor's own features
+
+Nothing in this section is needed to use the network. Each feature is
+optional, for a program that wants more of Tor than private connections.
+
+- **Listening on onion addresses like any other address**: keys
+  generated in memory, kept between runs or read from C Tor's files,
+  clients admitted by their keys, and a listener that reports when it is
+  reachable.
+
+- **Client authorization keys from Tor's files or from memory**: a
+  `ClientOnionAuthDir` read the way C Tor reads it, a single file, the
+  key's text, or its raw bytes, given when the session starts or added
+  and removed while it runs. Keys are held in memory only and overwritten
+  when dropped. A key is read only from a regular file of at most 4096
+  bytes, and a folder with more than 16384 entries is not read.
+
+- **Onion addresses defended against floods**:
+  `key.with_defences(Defences::new().with_introduction_rate(25, 200).with_introduction_points(5))`
+  asks the introduction points to pass on at most that many clients per
+  second, and uses more of them, as Tor's onion services do. With the
+  `proof-of-work` feature, `.with_proof_of_work()` asks clients for a
+  proof of work under load and serves first those that did more of it; a
+  client that brings none is still served when nothing else is waiting.
+  Anything not set uses the Tor client's default. Defences describe how
+  an address is run, not its key, and are not kept with it.
+
+- **Bridges**: `Config::bridge(line.parse()?)` takes a `Bridge` parsed
+  from a Tor bridge line, and the session then reaches the Tor network
+  only through the given bridges, for networks that block the listed
+  relays. Tor's connections to a bridge without a transport are set up by
+  `Config::on_relay_socket` like any other relay connection; a bridge that
+  names a transport is reached by that transport's program. Pluggable
+  transports are supported too:
+  `Config::transport(Transport::new("/usr/bin/obfs4proxy", ["obfs4"])?)`
+  serves the bridges whose lines name `obfs4`, and the Tor client starts
+  the program, by that absolute path, when such a bridge is needed.
+  - When the session starts, the program must exist and be a file that
+    only the user or the system administrator can change, and the same
+    must hold for every folder above it. A program in a folder its group
+    can write to, as `/usr/local/bin` is on some systems, is refused, and
+    the session does not start.
+  - A bridge at a loopback or local network address, and the loopback
+    address a transport's program reports for itself, are reached
+    directly, so they are `Exposure::Loopback` or `Exposure::LocalNetwork`.
+    The client reports a bridge it connects to the first time for each
+    address. A bridge that a transport's program connects to is admitted
+    and reported as the client starts, since the gate cannot see the
+    program's connections. A transport needs loopback and
+    `Exposure::Transport` admitted, and a bridge needs its zone admitted
+    and, if it names a transport, a `Transport` that serves it:
+    otherwise `Session::new` fails.
+  - A `Bridge`'s debug output shows only its transport's name, and it has
+    no `Display`: `Bridge::line` reveals the secret line, for an
+    application that writes it back to where it keeps it.
+
+  ```rust,no_run
+  use underneath::bridge::{Bridge, Transport};
+  use underneath::{Config, Session};
+
+  fn bridged() -> Result<Session, Box<dyn std::error::Error>> {
+      let bridge: Bridge = "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                            cert=abc iat-mode=0"
+          .parse()?;
+      let obfs4 = Transport::new("/usr/bin/obfs4proxy", ["obfs4"])?;
+      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(obfs4))?)
+  }
+  ```
+
+- **Paths separated by host**: on a handle without an isolation key, the
+  connections to each host go through the Tor network on paths of their
+  own (circuits), so an exit relay cannot tell from the circuit that
+  traffic to two hosts comes from one client. On a handle with a key, the
+  hosts it reaches share that key's circuits. Two circuits may still pass
+  through the same relays. `Session::renew_circuits` discards every
+  circuit, the kept ones included: later connections go on new circuits,
+  which may use the same relays as before, and streams already open keep
+  theirs.
+
+### Onion addresses
+
+An onion address works like any other address: you connect to one, and
+a listener listens on one, through Tor.
+
+```rust,no_run
+use underneath::io::{self, AsyncWriteExt};
+use underneath::net::TcpListener;
+use underneath::onion::OnionKey;
+use underneath::{Config, Session};
+
+async fn serve() -> io::Result<()> {
+    let session = Session::new(Config::new("myapp"))?;
+    let net = session.net();
+
+    // An onion address of this session's own, its key held in memory.
+    let key = OnionKey::generate()?;
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key);
+
+    let listener = TcpListener::bind(&net, &addr).await?;
+    listener.reachable().await?;
+    println!("reachable at {}", listener.onion_addr()?);
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        stream.write_all(b"hello\n").await?;
+    }
+}
+```
+
+No port is opened on this machine, and only Tor reaches the address.
+Several ports on one address are several listeners. An incoming stream
+has no address: `accept` returns the unspecified address, and the
+stream's `peer_addr` fails. A listener holds up to 64 streams waiting to
+be accepted (its backlog). A stream beyond those, or to a port with no
+listener, is refused by closing the client's circuit. Both cases get the
+same answer, which tells a client the least and costs a client probing
+ports a circuit per attempt. Several tasks may wait in `accept` on one
+listener. The listener accepts streams immediately, but clients can find
+the address only once its descriptor has reached the Tor network, which
+takes from seconds to several minutes after the first listener is bound.
+`reachable()` waits until the first client reaches the address or a
+whole round of uploads of the descriptor has finished, whichever comes
+first, and `Event::Reachable` reports it. It returns
+`ErrorKind::NotPublished` at the first failure to publish the address,
+while Tor keeps trying and `Event::Unreachable` reports it.
+
+An address made with `OnionKey::generate` lasts as long as its key. To
+keep an address from run to run, keep its key under a label the
+application chooses:
+
+```rust,no_run
+use underneath::onion::OnionKey;
+use underneath::{Config, Session};
+
+fn web(session: &Session) -> std::io::Result<OnionKey> {
+    // Made the first time, the same key every run after; given to the
+    // session, so that a listener can be bound to its address.
+    let key = session.keep_onion_key("web")?;
+    session.add_onion_key(key.clone());
+    Ok(key)
+}
+```
+
+A kept key is sealed next to the Tor state, as described in
+[STATE.md](STATE.md), and never expires; `wipe_onion_key` and
+`purge` wipe it. If a file of kept keys exists but cannot be read or
+opened, that is an error: no new key is made in its place, and nothing is
+written over it. The file lives in the user's cache folder and is sealed
+under a key derived from the user and the machine. A cleaner that empties
+that folder, a backup that leaves it out, a reinstalled system or a
+changed user name loses the key, and the address with it, for good. For
+an address that must last, write the key out with
+`OnionKey::write_service_dir` in C Tor's `HiddenServiceDir` layout, store
+it somewhere safe, and read it back with `OnionKey::read_service_dir`.
+Only the secret is kept: the clients an address admits and its defences
+are the application's to keep and to give the key on each run, for
+example with `ClientPublicKey::write_file` and `ClientPublicKey::read_dir`.
+
+An address can admit only the clients it names: only they can read its
+descriptor, which says how to reach it, so nobody else can find it. That
+decides who can discover the address, not who may use it, as the next
+paragraphs explain. Give the key its clients' public keys, read from C
+Tor's `authorized_clients` folder or issued by the application:
+
+```rust,no_run
+use underneath::Session;
+use underneath::onion::{ClientKey, OnionKey};
+
+fn admit(session: &Session, key: OnionKey) -> std::io::Result<()> {
+    // A key for a client, which the application hands to it. Its public
+    // half is what the address admits.
+    let client = ClientKey::generate(key.address())?;
+    client.write_file("/home/me/for-alice.auth_private")?;
+    session.add_onion_key(key.with_client(client.public_key()));
+    Ok(())
+}
+```
+
+`Session::set_onion_clients` replaces the clients an address admits
+while it is listened on, and `Session::onion_clients` reads them. The
+address does not go away: a new descriptor is published for the new
+clients, at most once a minute, its introduction points stay, and the
+connections already made to it continue. An address admits at most
+`onion::MAX_CLIENTS` clients, 160, because a descriptor holds a copy of
+what it tells its clients for each of them and the Tor network limits its
+size.
+
+`Session::set_onion_published(address, false)` keeps an address running
+without publishing its descriptor: its introduction points stay up, its
+listeners keep accepting, and the connections already made continue, but
+the Tor client uploads no descriptor until `true` is given again. A
+descriptor already uploaded cannot be withdrawn and stays valid until it
+expires, within three hours. Meanwhile `TcpListener::reachable` waits, and
+the address is reported with `Event::Unreachable`, then `Event::Reachable`
+once it is published again.
+
+The clients an address admits decide who can discover it, not who may use
+it. A client whose key is removed can no longer read a new descriptor, but
+it may still reach the address for as long as it holds what it learned
+before: a descriptor stays valid for up to three hours, and its
+introduction points serve the address until they are replaced. An
+application that must turn such a client away does so in its own
+protocol.
+
+`TcpStream::connect(&net, "xyz….onion:80")` reaches an onion address like
+any host. For a service that requires client authorization, supply its
+key:
+
+```rust,no_run
+use underneath::onion::ClientKey;
+use underneath::{Config, Session};
+
+fn session() -> Result<Session, Box<dyn std::error::Error>> {
+    // Every key in a folder, as C Tor's ClientOnionAuthDir holds them.
+    let keys = ClientKey::read_dir("/home/me/.tor/onion-auth")?;
+    let session = Session::new(Config::new("myapp").client_keys(keys))?;
+
+    // Or one key, from memory, for part of the session only.
+    let mut secret = [0u8; 32]; // from the application's own store
+    let key = ClientKey::from_bytes("xyz….onion", &mut secret)?;
+    session.add_client_key(key)?;
+    Ok(session)
+}
+```
+
+An application that computes a service's ed25519 public key itself,
+without its secret key, gets the address from `onion::address_of_public_key`,
+or an `OnionAddr` to connect to from `OnionAddr::from_public_key`. Both
+refuse 32 bytes that are not a public key.
+
+## Long-running processes
+
+A session suits a service that runs for months as well as a tool that
+runs for a second, with nothing extra to call:
+
+- **The state is sealed while the client runs**: shortly after it can
+  build circuits, after each consensus it receives, and within ten
+  minutes of a change to its guards, but never when nothing has changed.
+  A process that is killed or crashes starts warm next time from the last
+  seal that worked, losing at most the minutes since then. One killed
+  before its first seal has nothing new to start from, and a seal whose
+  directory could not be pruned keeps the guards alone. The directory is
+  read from a copy that SQLite makes of the client's database, which is
+  itself never modified.
+  [STATE.md](STATE.md) has the details.
+
+- **When the network leaves the build behind, Tor stops, not the
+  process.** The Tor network can start requiring features an old release
+  lacks, and a Tor client would then exit the process. Underneath runs
+  the client's tasks and timers on a runtime of its own, never on the
+  application's. It reads the network's requirements from the client's
+  directory itself, keeps the client from exiting, shuts it down, seals
+  the state and reports `Event::Obsolete` with what is missing. From then
+  on every connection through Tor fails with `ErrorKind::Obsolete`, and
+  the application keeps running so it can report this in its own words;
+  direct connections keep working. A session whose kept directory
+  already has the requirement fails to start with the same error kind,
+  and no event is sent: the failure itself reports it. Earlier, while
+  the network only recommends what the build lacks, `Event::Outdated`
+  reports it if the recommendation stands as the client starts. One
+  thing of the client's remains: the message, of a few lines, that it
+  writes to standard error before it would have exited.
+
+- **The working folder is locked** for the life of the session on Unix,
+  so temporary-folder cleaners that honour a lock, including systemd's,
+  skip it. Windows keeps a lock file beside it open, which no cleaner can
+  remove while the session runs.
+
+- **Loss and recovery of Tor connectivity are reported.** Once the client
+  has started, `Event::Offline` reports that it has been unable to carry
+  traffic for thirty seconds, with a `Blockage`: no network, a network
+  that filters Tor, a clock that is wrong, no list of the network's
+  relays available, or another reason the Tor network cannot be reached.
+  `Event::Online` reports that it can carry traffic again. The client
+  keeps retrying on its own; streams and lookups through Tor wait or fail
+  in the meantime.
+
+- **Loss of an onion address is reported.** `Event::Unreachable` reports
+  that an address being listened on cannot be published, at once, or that
+  trouble with its introduction points or uploads has lasted six minutes
+  with no client reaching it. A new round of uploads does not count,
+  since the last descriptor still stands. `Event::Reachable` reports
+  when it is reachable again. Both go to the observer of the handle that
+  first listened on it and to the session's.
+
+## Forensic footprint
+
+What a Tor client leaves on a machine can later show that an application
+ran, when and how often, to anyone who examines the disk, a backup or a
+seized machine. Underneath uses every means the system offers to keep
+that trace small, for every application built on it. It reduces the
+footprint; it cannot remove it.
+
+Out of the box, the Tor client keeps its files in the user's folders
+indefinitely: its guards, its history of circuit build times, and a
+directory cache that holds about a week of consensuses and the descriptors
+they list, whose dates show, to the hour, when the client was in use. With
+Underneath:
+
+- **The Tor client works in memory where the system provides a place for
+  it.** Its files are created in a folder belonging to the session,
+  private to the user and locked while in use so temporary-folder cleaners
+  skip it. The folder is removed when the session ends, or by the next
+  session after a crash. On Linux the folder is in memory when the user's
+  runtime folder, `/dev/shm` or `/tmp` is memory-backed and has room.
+  Otherwise, and on other systems such as macOS and Windows, it is in the
+  system's temporary folder on disk, and the files in it when the session
+  ends are overwritten before they are removed. A file the client removes
+  itself while the session runs is not overwritten: an expired directory
+  document, an obsolete state file, or a replay log of an onion service
+  that is no longer needed. No RAM disk is created for it, since on macOS
+  the system log would record that.
+
+- **One file is kept, holding only what Tor needs for a warm start**: the
+  guards, and a directory reduced to one consensus and the descriptors it
+  lists, with those that a newer consensus the client was still fetching also
+  lists. The history of build times is not kept, nor any other consensus.
+  A directory with a table or column that a later release of the Tor
+  client adds is not kept at all until it has been reviewed, nor is one
+  with a trigger or a view, which the client's has none of. An
+  application that keeps onion keys has them in a second file beside it,
+  sealed the same way.
+
+- **That file reveals as little as possible.** Its contents are sealed,
+  its size is padded to a multiple of 64 KiB, and the dates a program can
+  set (last access and modification, of the file and of its folder) are
+  set to the start of 2001. Only one hour is left in the directory inside:
+  that of the consensus last used. It is sealed under a key derived from
+  the user, the machine and the week, so a copy of the file alone opens
+  on no other machine with another identifier, nor for another user, and
+  it expires on its own after about a month. A system with no machine
+  identifier at all gives none to the key, so a copy opens on another such
+  system for the same application, user name and user id. A file
+  that is discarded, purged or replaced by a newer one is overwritten
+  first. A replaced file of kept onion keys is overwritten only once its
+  folder has been flushed to disk, which Windows provides no call for.
+
+- **Nothing is kept at all if the application asks** (`Keep::Nothing`),
+  and `purge` wipes what was kept.
+
+The sealing is ChaCha20-Poly1305 under a key derived from the
+application, the user, the machine and the week. It is obfuscation with
+expiry, not secrecy from someone who can read the user's files: every
+input to the key can be read or guessed by any account on the machine.
+
+A state that cannot be used means a fresh start. It is discarded once
+that start has succeeded, which `Event::StateDiscarded` reports. Until
+then it is left exactly as it is, and nothing is sealed over it. If a
+start from nothing fails too, for example with no route to the Tor
+network or a clock that is far off, nothing shows that the state was the
+problem, so blocking one start does not cost the guards.
+
+A session asked to keep its state that cannot do so on this run (with no
+folder for it, a folder that is not private to the user or cannot be
+locked, or a machine identifier that cannot be read) reports
+`Event::StateNotKept` and reads, writes and wipes nothing.
+[STATE.md](STATE.md) describes what is kept, where, in what
+format, and why.
+
+What remains:
+
+- The file's existence, and therefore that the application was used on
+  the machine, and its size in multiples of 64 KiB.
+- The dates the system sets itself, which no program can change. The time
+  of the last metadata change of the file and of its folder shows, to the
+  second, when a session last started from the state or sealed it, to
+  anyone who can list the folder. So does the file's creation time, on
+  file systems that record one. The modification time of the user's cache
+  folder shows when the state's folder was last created or removed.
+- To someone who can read the user's files and derive the key: the week
+  the file was written, that one hour, and the guards with the dates the
+  Tor client keeps for them.
+- Overwriting a file does not reach every copy the system may have made of
+  it, on a solid-state drive, a copy-on-write file system or in swap.
+
+Where no in-memory folder is available, as on macOS and Windows, the
+working files are on disk while the session runs, exactly as the Tor
+client writes them, including the whole directory cache with its dates.
+They are overwritten when the session ends normally. A process that is
+killed leaves them there, readable by the user, until the same user runs
+the same application again, whose next session overwrites and removes them
+as its client starts. If it is killed between reading the kept file and
+resetting its dates, the dates stay as the system last set them.
+
+On macOS and Windows the machine identifier is read by running a system
+program, `/usr/sbin/ioreg` or `reg.exe`, once per process, with an empty
+environment (on Windows, `SystemRoot` alone); this shows up in any record
+of the machine's processes. On Windows `reg.exe` is run only if the
+system folder is `C:\Windows`. Otherwise, and whenever the identifier
+cannot be read, no state is kept on that run. Full-disk encryption
+covers what this cannot.
+
+## Testing
+
+The tests check the boundary and the gate offline, through the public
+interface, on loopback.
+
+A separate proof runs each scenario through the live Tor network under
+`strace` and fails on:
+
+- any connection that is not to a Tor relay or to a private address the
+  scenario named, any datagram sent anywhere else, any resolver file or
+  socket, and any `io_uring`;
+- a socket bound to a public address, to a private address the scenario
+  did not name, or to every interface, except for the route probe for
+  datagrams and the local ports a scenario assigns to relay connections;
+- a listener on anything but the private address it was bound to;
+- a second opening of a file of the user database (the first opening of
+  each is the Tor client's single lookup of the user at startup);
+- a raw, packet or ICMP socket, and any call it cannot parse, such as a
+  socket of an unknown family: anything not understood fails the run
+  rather than being skipped;
+- any program started other than the scenario's own and a transport it
+  names, and any connection to where the proxy settings each scenario runs
+  with would lead;
+- anything a run leaves behind under the scenario's home, cache and
+  temporary folders, or new in `/dev/shm`, other than the kept state and
+  onion keys of an application the scenario keeps state for, and the
+  files the scenario writes itself.
+
+Source checks cover what a trace of one build cannot show. Every call
+outside the one permitted module that opens, binds, connects, listens or
+receives, under any `cfg`, must be on a reviewed list. So must every
+program the crate runs and every environment variable it reads, none of
+which may name a proxy, resolver options or a TLS key log file. The same
+applies to every such call and every program run in the source of each
+dependency, with all features enabled, and to every value a dependency
+records for the `metrics` crate, which an application's recorder would
+receive.
+
+A lab repeats this on a private Tor network, for what the live network
+cannot show the same way to everyone. In a container with no other
+network, the distribution's C Tor runs three directory authorities, five
+exit relays and a bridge with an obfs4 port, alongside a destination for
+the exits and a resolver that gives the exits its name, each on its own
+address on the loopback interface. Each scenario is traced as in the
+proof, with the lab's relays as the Tor network: a stream through an
+exit, a name looked up only by the exit, a bridge as the only relay
+connected to, an obfs4 bridge reached only through obfs4proxy, onion
+services with their defences and with proof of work, an onion address
+whose clients are replaced while a client holds a stream open, and one
+kept from being published and published again while a client holds a
+stream open. It needs only Docker, and no network once its image is
+built and its dependencies are fetched. It cannot test a network that
+requires what the build lacks, since C Tor's authorities require
+only what C Tor is built to provide.
+
+## Limitations
+
+- It does not decide what an application may send. What goes through Tor
+  is the application's business; Underneath keeps the client's own
+  traffic and files from giving the application away.
+
+- On Windows it reads and sets no permissions, which safe code cannot do.
+  It does not read the permissions of the state's folder: it trusts
+  `%LOCALAPPDATA%`, which Windows reserves for the user, and refuses only
+  a folder that is a link or a junction. The state's key is derived
+  without the folder's owner there. Key files and folders are not checked
+  for being private to the user when read, and a key file it writes takes
+  its folder's permissions. A transport's program is only checked to be a
+  file. A replaced file of kept onion keys is not overwritten. A named
+  pipe is created with Windows' default security, which lets every user
+  on the machine read from and connect to it, and which the crate cannot
+  narrow.
+
+- It does not control who may connect to a Unix socket it binds. The
+  system creates the socket's file with every permission the process's
+  umask allows, and the crate sets none: with a umask of `022` only the
+  user may connect, with `000` every user on the machine can. Some systems
+  do not check a socket's own permissions at all. A socket in a folder
+  only the user can enter is private to the user on every system, so put
+  it in one. An abstract name on Linux has no permissions at all.
+
+- It does not control Multipath TCP subflows. The gate admits the one
+  private address a Multipath TCP socket connects to or listens on. After
+  that the system may open further connections for the stream, to
+  addresses the peer announces, including public ones, if the machine's
+  settings accept them, and accept subflows from sources that were never
+  checked, without any event. The stream's data can then leave for a
+  public address outside Tor at the peer's request. Strict mode refuses
+  such sockets; open one only to a known peer on a machine whose
+  Multipath TCP settings are known. Relay connections never use
+  Multipath TCP, unless the machine is configured to make every TCP
+  connection Multipath, which is outside the crate's control.
+
+- A pluggable transport's program is not bound by the crate's rules: it
+  makes its own connections, outside the gate. The lab traces obfs4proxy
+  alongside the client and finds that it connects only to its bridge; any
+  other program is the application's to trust. It is admitted as
+  `Exposure::Transport`, refused in strict mode, and runs as the user,
+  with the process's environment, including proxy settings, which an
+  application that uses one must not set, and with the process's standard
+  error, where its output appears.
+
+- A transport's program is not stopped when the session ends. The Tor
+  client stops it the next time the program writes to its standard output
+  after the client has gone, which an idle transport does not do, or when
+  the process exits. A process that creates many sessions with transports
+  leaves one program running for each until then.
+
+- It does not stop Arti from writing to standard error in one case: the
+  message, of a few lines, that Arti writes when the network starts
+  requiring what the build lacks, before the crate stops the client.
+
+- On Windows, a datagram too long for the buffer it is received into is
+  not judged by its sender: Windows reports it as an error with no sender,
+  and the receive fails with that error, its bytes wiped, rather than
+  drop it if it came from a public address. A buffer as large as the
+  largest datagram the application accepts avoids it.
+
+- Two receives at once on one blocking `UdpSocket`, through clones, share
+  the socket's read timeout: while one has shortened it after dropping a
+  datagram from a public address, the other may wait the shorter time.
+
+- It cannot be built alongside Arti's `geoip` feature. Something else in
+  the build that turns it on, such as an application's own Arti, adds a
+  parameter to a call the crate makes, and the crate no longer compiles.
+  Arti marks that parameter as one to be replaced.
+
+## Building
+
+Underneath runs on tokio. An application uses it from the runtime
+`underneath::runtime` builds, or from any tokio runtime of its own,
+whichever drivers that has; the crate's background work runs on its own
+runtime. An async socket that is opened, bound or connected outside any
+runtime returns an error rather than panicking, and so does a blocking
+call that goes through Tor made inside one. A `TcpSocket` that is only
+created, not yet bound or connected, needs no runtime, as tokio's does
+not. It builds with Rust 1.92 or later, the oldest Rust Arti builds
+with.
+
+It requires exactly the Arti release it was built and checked against,
+Arti 0.49.0: each Arti crate it names is pinned by `=`, and the others
+follow Arti's own requirements. What the crate copies of arti-client's
+private parts, and relies on to keep Arti from exiting the process, is
+correct for that release only, so no later arti-client is pulled in
+unreviewed. An application that also depends on one of the pinned
+crates must ask for a version the pin satisfies, such as `0.49` for
+Arti's `tor-` crates; a requirement only a later release of the same
+series satisfies will not resolve alongside this crate. A requirement of
+another series, such as `0.50`, resolves to a second copy of that crate.
+An application's own Arti of a different release would be a second Tor
+client in the build, and none of these guarantees apply to it.
+
+Underneath answers for every crate it brings into an application's build.
+Its own checks hold all of them to the network audit above, to the
+security advisories, each one fixed or judged in Underneath's
+`deny.toml` with its reason, and to the licences and sources it allows.
+Its manifest pins the Arti release and requires the release of SQLite's
+crate that Arti accepts, so an application's lock file follows by
+`cargo update` alone. An application can therefore check
+only what it adds: with `cargo deny`, the setting
+`[graph] exclude = ["underneath"]` leaves out Underneath and every crate
+that only Underneath brings in, and a crate the application also uses
+itself is still checked.
+
+Underneath's checks run on the versions in its own lock file. An
+application's lock file resolves its own, within the ranges Underneath's
+manifest allows, and may hold a later release of one of those crates, or
+turn on one of its features, that Underneath's checks have not seen. An
+application that leaves Underneath's crates out of its own checks trusts
+Underneath's for them, and follows its releases; one that wants its own
+view checks the whole graph, and can take the reasons Underneath gives in
+its `deny.toml` for each advisory it judged.
+
+In an application, the crate and its dependencies start two programs and
+no others: a pluggable transport the application names, and, on macOS and
+Windows, the system tool that reports the machine identifier, once per
+process. tokio's process support is compiled in, because the Tor client's
+runtime enables it, but nothing in the build calls it.
+
+Cargo features:
+
+- `macros`, on by default, adds `#[underneath::main]` and
+  `#[underneath::test]`, from the companion crate `underneath-macros`,
+  which is released with this one at the same version.
+- `static-sqlite` compiles SQLite into the build instead of linking the
+  system's.
+- `proof-of-work` builds in Tor's proof of work for onion services, both
+  requested from clients and computed for services that request it, and
+  generates machine code at run time.
+- `private-network` adds `Config::private_network`, for testing.
