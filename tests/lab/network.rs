@@ -433,11 +433,17 @@ fn add_address(address: Ipv4Addr) {
 }
 
 /// Makes `folder` private to the user, as Tor requires of its data
-/// directory.
+/// directory. The lab runs only in its Linux container; on Windows it is
+/// built and never run, so there this does nothing.
 fn private(folder: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
-        .expect("a private folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+            .expect("a private folder");
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
 }
 
 /// Returns the RSA identity in the `fingerprint` file of the node in
