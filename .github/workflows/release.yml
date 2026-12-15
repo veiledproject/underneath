@@ -1,13 +1,16 @@
 # Releases Underneath when a version tag such as v0.1.0 is pushed: checks
 # the tag against the manifests and the changelog, runs every check on
 # the tagged commit, rehearses the packages as crates.io receives them,
-# publishes both crates and makes a GitHub release.
+# publishes both crates, makes a GitHub release and starts the rebuild of
+# the site, underneath.dev.
 #
 # Publishing runs in the `release` environment, which only `v*` tags may
-# deploy to, and which holds the only secret, CARGO_REGISTRY_TOKEN. Once
+# deploy to, and which holds CARGO_REGISTRY_TOKEN. Once
 # both crates are on crates.io with trusted publishing configured for
 # this workflow and that environment, the secret is deleted and each run
-# gets a token from crates.io that lasts thirty minutes.
+# gets a token from crates.io that lasts thirty minutes. The `site`
+# environment, also for `v*` tags alone, holds SITE_DISPATCH_TOKEN, which
+# can only start the workflows of veiledproject/underneath-site.
 name: release
 
 on:
@@ -109,3 +112,26 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
+
+  site:
+    name: Rebuild the site
+    needs: github-release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    # The environment holds a token that can only start the site's
+    # workflows, and only release tags may use it.
+    environment: site
+    permissions: {}
+    env:
+      HAS_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN != '' }}
+    steps:
+      # The site reads the latest release from crates.io as it builds, so
+      # starting its workflow is all a release needs to do.
+      - name: Start the site's deployment
+        if: env.HAS_TOKEN == 'true'
+        run: gh workflow run pages.yml --repo veiledproject/underneath-site --ref main
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+      - name: No token for the site
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::The site environment has no SITE_DISPATCH_TOKEN, so the site was not rebuilt."

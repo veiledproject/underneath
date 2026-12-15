@@ -157,7 +157,11 @@ create, move or delete a tag.
 The workflow then checks the tag again, and that it is on `main`; runs
 `ci.yml` on every system, the lab and the live proof on the tagged commit,
 and `cargo xtask package`; publishes both crates to crates.io, the companion
-first; and makes a GitHub release with the changelog's entry as its notes.
+first; makes a GitHub release with the changelog's entry as its notes;
+and starts the deployment of the site, underneath.dev, which reads the
+new release from crates.io. The `site` environment, also for `v*` tags
+alone, holds the token for that, which can only start the site's
+workflows; without it, the release skips the site and says so.
 It publishes from the repository's `release` environment, which only `v*`
 tags may use, and only once a maintainer has approved the run there.
 The first release uses a token kept as a secret of that environment
