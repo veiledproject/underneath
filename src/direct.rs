@@ -2474,12 +2474,13 @@ mod tests {
             read_timeout: Some(limit),
             setting: None,
         };
-        // Dropped datagrams arrive well within each wait, for far longer
-        // than the timeout.
+        // Dropped datagrams arrive many times within each wait, for far
+        // longer than the timeout, so that several arrive in every wait even
+        // where the system oversleeps.
         let flooding = std::thread::spawn(move || {
-            for _ in 0..15 {
+            for _ in 0..75 {
                 std_udp_send_to(&refused, b"x", to).unwrap();
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(20));
             }
         });
         for peek in [false, true] {
