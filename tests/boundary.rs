@@ -904,7 +904,14 @@ async fn a_handle_of_a_tasks_own_hears_only_its_own_calls() {
     match &mine[2] {
         Event::ConnectFailed { to, from, .. } => {
             assert_eq!(*to, closed);
-            assert!(from.is_some_and(|from| from.ip().is_loopback()), "{from:?}");
+            // Windows keeps no local address for a socket whose connection
+            // failed, which the event allows: `from` is given only where
+            // the system assigned one.
+            if cfg!(windows) {
+                assert!(from.is_none_or(|from| from.ip().is_loopback()), "{from:?}");
+            } else {
+                assert!(from.is_some_and(|from| from.ip().is_loopback()), "{from:?}");
+            }
         }
         other => panic!("{other:?}"),
     }
