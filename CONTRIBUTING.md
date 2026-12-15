@@ -124,7 +124,8 @@ relay, because a direct connection there would look like one of Tor's.
 (x86_64 and arm64), macOS (arm64) and Windows, each on the newest image
 GitHub offers, named rather than taken as `-latest`, and
 `cargo xtask mingw` on Linux. `lab.yml` runs the lab on every push to a
-branch and every pull request. `proof.yml` runs the live proof nightly
+branch and every pull request. Both can also be run by hand from the
+Actions tab. `proof.yml` runs the live proof nightly
 and on demand, since the live Tor network sometimes fails on its own.
 Each action is pinned by commit rather than by tag, and the token is not
 left in the checkout, where a dependency's build script could read it.

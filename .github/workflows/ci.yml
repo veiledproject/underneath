@@ -7,6 +7,8 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  # Run by hand from the Actions tab, on any branch.
+  workflow_dispatch:
   # The release runs it on the tagged commit.
   workflow_call:
 
