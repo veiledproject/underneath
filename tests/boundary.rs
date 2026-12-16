@@ -1950,6 +1950,23 @@ async fn a_stream_carries_both_ways_through_a_system_socket() {
     assert_eq!(written.await.unwrap(), "and back");
 }
 
+/// Circuit addresses are an onion listener's alone: a listener on a private
+/// address ignores the setting, and says so, in both forms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_on_a_private_address_reports_no_circuits() {
+    let (session, _) = session(Config::new("test"));
+    let net = session.net();
+    let listener = TcpListener::bind(&net, "127.0.0.1:0").await.unwrap();
+    listener.set_circuit_addresses(true);
+    assert!(!listener.circuit_addresses());
+    let blocking = tokio::task::spawn_blocking(move || {
+        let listener = underneath::net::blocking::TcpListener::bind(&net, "127.0.0.1:0").unwrap();
+        listener.set_circuit_addresses(true);
+        listener.circuit_addresses()
+    });
+    assert!(!blocking.await.unwrap());
+}
+
 /// When the application closes its system socket and the far end stays
 /// silent, the stream is closed within a bounded time.
 #[tokio::test(flavor = "multi_thread")]

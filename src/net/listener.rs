@@ -158,7 +158,9 @@ impl TcpListener {
     /// address.
     ///
     /// On an onion address the peer address is the unspecified address,
-    /// because a stream through Tor has none. On a private address, a
+    /// because a stream through Tor has none, unless the listener reports
+    /// its clients' circuits
+    /// ([`TcpListener::set_circuit_addresses`]). On a private address, a
     /// connection from a public source address came from outside Tor (for
     /// example through a port forwarded by a router); it is dropped unread
     /// and the observer is told. A connection that a router forwards under
@@ -345,7 +347,8 @@ impl TcpListener {
     /// on a circuit, which the operator of an onion address may not want.
     /// The value identifies a circuit, not a client: one client can open
     /// many circuits. It has no effect on a listener on a private address,
-    /// whose streams have real peer addresses.
+    /// whose streams have real peer addresses, and
+    /// [`TcpListener::circuit_addresses`] stays `false` there.
     ///
     /// # Examples
     ///
@@ -363,14 +366,17 @@ impl TcpListener {
     /// # }
     /// ```
     pub fn set_circuit_addresses(&self, on: bool) {
-        self.circuit_addresses.store(on, Ordering::Relaxed);
+        if let Inner::Onion(..) = self.inner {
+            self.circuit_addresses.store(on, Ordering::Relaxed);
+        }
     }
 
     /// Returns whether the listener reports its clients' circuits as their
-    /// peer addresses, as [`TcpListener::set_circuit_addresses`] sets.
+    /// peer addresses, as [`TcpListener::set_circuit_addresses`] sets;
+    /// always `false` on a private address.
     #[must_use]
     pub fn circuit_addresses(&self) -> bool {
-        self.circuit_addresses.load(Ordering::Relaxed)
+        matches!(self.inner, Inner::Onion(..)) && self.circuit_addresses.load(Ordering::Relaxed)
     }
 
     /// Returns the stream accepted on an onion address, and its peer

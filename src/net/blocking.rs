@@ -314,7 +314,9 @@ impl TcpStream {
     ///
     /// Returns `io::ErrorKind::Unsupported` for a stream through Tor opened
     /// to a name an exit relay looked up or an onion address, or accepted
-    /// on an onion address.
+    /// on an onion address by a listener that does not report its clients'
+    /// circuits
+    /// ([`TcpListener::set_circuit_addresses`](crate::net::blocking::TcpListener::set_circuit_addresses)).
     pub fn peer_addr(&self) -> std::io::Result<SocketAddr> {
         match &self.inner {
             Inner::Tor(halves, _) => halves
@@ -871,8 +873,10 @@ impl TcpListener {
     /// [`TcpListener::accept`](crate::net::TcpListener::accept) does.
     ///
     /// On an onion address the peer address is the unspecified address,
-    /// `0.0.0.0:0`, because a stream through Tor has none. On a private
-    /// address, connections from public addresses are dropped.
+    /// `0.0.0.0:0`, because a stream through Tor has none, unless the
+    /// listener reports its clients' circuits
+    /// ([`TcpListener::set_circuit_addresses`]). On a private address,
+    /// connections from public addresses are dropped.
     ///
     /// # Errors
     ///

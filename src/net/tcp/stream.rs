@@ -222,9 +222,9 @@ impl TcpStream {
     ///
     /// Returns `io::ErrorKind::Unsupported` for a stream through Tor opened
     /// to a name or an onion address, or accepted by a listener on an onion
-    /// address: only the exit relay knows the address, or no one does. A
-    /// listener on an onion address can report its client's circuit in
-    /// its place, with
+    /// address that does not report its clients' circuits: only the exit
+    /// relay knows the address, or no one does. A listener on an onion
+    /// address can report its client's circuit in its place, with
     /// [`TcpListener::set_circuit_addresses`](crate::net::TcpListener::set_circuit_addresses).
     pub fn peer_addr(&self) -> std::io::Result<SocketAddr> {
         match &self.inner {
