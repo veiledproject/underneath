@@ -66,6 +66,9 @@ impl Keys {
         check_name(name)?;
         let folder = self.path.parent().unwrap_or(Path::new("."));
         make_parent(folder)?;
+        // Learning the machine's identity can wait on the system, which no
+        // other run should wait for behind the folder's lock.
+        self.basis.learn();
         let held = hold(folder).map_err(|error| unusable_folder(&error))?;
         let identity = self.identity(&held)?;
         let mut keys = Cleared(self.read(&identity, &held)?);
@@ -115,6 +118,7 @@ impl Keys {
                 &std::io::ErrorKind::PermissionDenied.into(),
             ));
         }
+        self.basis.learn();
         let held = match hold_existing(folder) {
             Ok(held) => held,
             // Removed a moment ago by a run that left it empty.
@@ -164,7 +168,16 @@ impl Keys {
             Err(error) => return Err(unreadable(&error)),
             Ok(_) => {}
         }
-        let file = open_kept(&self.path, true).ok_or_else(unusable)?;
+        // Something other than a file under its name cannot be opened as
+        // the keys; a file the system will not open keeps the system's
+        // reason, such as a permission it lacks.
+        let file = open_kept(&self.path, true).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                unusable()
+            } else {
+                unreadable(&error)
+            }
+        })?;
         let length = file.metadata().map_err(|error| unreadable(&error))?.len();
         if length > LARGEST {
             return Err(unusable());
@@ -191,12 +204,13 @@ impl Keys {
     }
 }
 
-/// Returns the error for kept keys that exist but that this user on this
-/// machine cannot open.
+/// Returns the error for kept keys that exist but do not open with this
+/// session's identity, or hold what no file of keys holds.
 fn unusable() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "the onion keys kept cannot be opened, as by this user on this machine: they are left as they are",
+        "the onion keys kept cannot be opened, as when they were kept for another identity, \
+         user or machine: they are left as they are",
     )
 }
 
@@ -395,7 +409,8 @@ mod tests {
         assert_eq!(std::fs::read(&kept.path).unwrap(), sealed);
 
         // A key of the wrong length is an error under its own name. Keeping
-        // another key keeps it too, unchanged, and forgetting it removes it.
+        // another key keeps it too, unchanged. Forgetting it is an error as
+        // well, which leaves it in the file: only a purge removes it.
         let short = Kept {
             kind: Kind::OnionKey,
             name: "short".to_owned(),
@@ -410,6 +425,11 @@ mod tests {
         let web = kept.get_or_make("web").unwrap();
         assert_eq!(
             kept.get_or_make("short").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(kept.get_or_make("web").unwrap().address(), web.address());
+        assert_eq!(
+            kept.forget("short").unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
         assert_eq!(kept.get_or_make("web").unwrap().address(), web.address());
@@ -447,12 +467,17 @@ mod tests {
         std::fs::rename(&away, &kept.path).unwrap();
 
         // A file that exists and cannot be read is an error the application
-        // sees, and is left as it is. A user who may read any file, such as
-        // root in a container, is not refused this one.
+        // sees, with the system's reason, and is left as it is. A user who
+        // may read any file, such as root in a container, is not refused
+        // this one.
         std::fs::set_permissions(&kept.path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&kept.path).is_err() {
             let error = kept.get_or_make("new").unwrap_err();
-            assert_eq!(error.kind(), invalid, "{error}");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{error}"
+            );
             assert!(kept.forget("web").is_err());
         }
         std::fs::set_permissions(&kept.path, std::fs::Permissions::from_mode(0o600)).unwrap();

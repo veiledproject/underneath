@@ -189,6 +189,9 @@ impl Store {
     ) -> Result<Self, NotKept> {
         make_parent(folder).map_err(|_| NotKept::NoFolder)?;
         state_folder(folder).map_err(|_| NotKept::NotPrivate)?;
+        // Learning the machine's identity can wait on the system, which no
+        // other run should wait for behind the folder's lock.
+        basis.learn();
         let opened = hold(folder).map_err(|_| NotKept::NotHeld).and_then(|held| {
             let _ = clean_up(&held, folder, false);
             // Read from the held folder: reading by name could reach a
@@ -248,25 +251,44 @@ impl Store {
             self.unread = true;
             return Restored::Nothing;
         }
-        let Some(file) = open_kept(&self.path, true) else {
-            self.failed = !matches!(
-                fs::symlink_metadata(&self.path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
-            self.unread = self.failed;
-            return Restored::Nothing;
+        let file = match open_kept(&self.path, true) {
+            Ok(file) => file,
+            Err(error) => {
+                self.failed = error.kind() != std::io::ErrorKind::NotFound;
+                self.unread = self.failed;
+                return Restored::Nothing;
+            }
         };
         let mut sealed = Vec::new();
-        let read = file
-            .metadata()
-            .ok()
-            .filter(|about| about.len() <= LARGEST)
-            .and_then(|_| (&file).take(LARGEST).read_to_end(&mut sealed).ok());
+        // Whether the file is no larger than any state this crate writes,
+        // and was read whole.
+        let read = file.metadata().and_then(|about| {
+            if about.len() > LARGEST {
+                return Ok(false);
+            }
+            (&file).take(LARGEST).read_to_end(&mut sealed).map(|_| true)
+        });
         // Reading it may have changed its access time.
         let _ = undate(&file);
         drop(held);
-        let restored = read
-            .and_then(|_| seal::open(&sealed, &self.identity, slots_to_try()))
+        self.unseal(file, read.ok(), &sealed, work)
+    }
+
+    /// Unseals `sealed`, read from `file`, into `work`, given how reading
+    /// it went: whether the file was small enough to be a state and read
+    /// whole, or `None` if reading it failed.
+    fn unseal(&mut self, file: File, read: Option<bool>, sealed: &[u8], work: &Path) -> Restored {
+        // A file that could not be read shows nothing of what it holds, as
+        // one that could not be opened: it is neither discarded nor sealed
+        // over. One too large to be a state is not one this crate wrote.
+        let Some(fits) = read else {
+            self.failed = true;
+            self.unread = true;
+            return Restored::Nothing;
+        };
+        let restored = fits
+            .then(|| seal::open(sealed, &self.identity, slots_to_try()))
+            .flatten()
             .and_then(|files| place(&files, work, self.drop_guards));
         self.read = Some(file);
         if restored.is_some() {
@@ -490,7 +512,7 @@ fn replace_synced(
 ) -> std::io::Result<()> {
     // The folder is held, so the file opened here is the one the rename
     // replaces.
-    let replaced = open_kept(path, false);
+    let replaced = open_kept(path, false).ok();
     fs::rename(writing, path)?;
     let synced = sync().is_ok();
     if let Some(mut replaced) = replaced
@@ -643,7 +665,7 @@ fn holds_alike(file: &File, path: &Path) -> bool {
         file.take(COMPARED as u64).read_to_end(&mut start).ok()?;
         (start.len() == COMPARED).then_some((length, start))
     };
-    let Some(named) = open_kept(path, true) else {
+    let Ok(named) = open_kept(path, true) else {
         return false;
     };
     let (ours, theirs) = (start_of(file), start_of(&named));
@@ -668,9 +690,16 @@ impl Drop for Store {
 /// read back where the system writes in place, but does not reach copies
 /// that a solid-state drive, a copy-on-write file system, a snapshot or
 /// swap may hold. Success means every file was overwritten, flushed to the
-/// disk and removed; a file that could not be overwritten is still
-/// removed, and the error returned. The keys' addresses are lost for good.
-/// A folder that does not belong to the user alone is left as it is.
+/// disk and removed; a file that could not be opened or overwritten, such
+/// as a read-only file, is still removed where the system allows it, and
+/// the error returned. The keys' addresses are lost for good. A folder that
+/// does not belong to the user alone is left as it is.
+///
+/// Only the folder named after `application` is purged. A session on a
+/// private network keeps its Tor state in a folder of its own beside it,
+/// named after the application followed by `.private-` and eight
+/// hexadecimal digits, which this leaves as it is: purge it by that
+/// name.
 ///
 /// # Examples
 ///
@@ -775,9 +804,10 @@ fn wipe_folder(folder: &Path) -> std::io::Result<()> {
 /// so the file opened is the one removed, and not one a run has just put
 /// in its place.
 ///
-/// A file that cannot be looked at, or overwritten, is an error. One that
-/// cannot be overwritten is removed all the same, so its name leads to
-/// nothing, and the overwrite's error is returned.
+/// A file that cannot be looked at, opened or overwritten is an error. One
+/// that cannot be opened or overwritten, such as a read-only file, is
+/// removed all the same, so its name leads to nothing, and the error is
+/// returned, along with any error of the removal.
 pub(super) fn wipe_file(path: &Path, held: &Held) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -788,7 +818,15 @@ pub(super) fn wipe_file(path: &Path, held: &Held) -> std::io::Result<()> {
     let mut how = OpenOptions::new();
     how.write(true);
     crate::private::no_follow(&mut how);
-    let mut file = how.open(path)?;
+    let mut file = match how.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(path);
+            held.undate();
+            return Err(error);
+        }
+    };
     let overwritten = try_overwrite(&mut file);
     drop(file);
     let removed = fs::remove_file(path);
@@ -799,6 +837,7 @@ pub(super) fn wipe_file(path: &Path, held: &Held) -> std::io::Result<()> {
 
 /// Returns whether `path` is a file itself: not a link to one, a folder or
 /// anything else.
+#[cfg(any(windows, test))]
 fn is_plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|about| about.file_type().is_file())
 }
@@ -808,17 +847,33 @@ fn is_plain_file(path: &Path) -> bool {
 ///
 /// It is checked before it is opened, opened without following links where
 /// the system supports that, and checked again as opened.
-fn open_kept(path: &Path, read: bool) -> Option<File> {
-    if !is_plain_file(path) {
-        return None;
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::NotFound` if nothing has the name,
+/// `io::ErrorKind::InvalidData` if something other than a file has it,
+/// such as a link or a folder, and any error from the system as it is
+/// looked at or opened, with its kind, such as
+/// `io::ErrorKind::PermissionDenied`.
+fn open_kept(path: &Path, read: bool) -> std::io::Result<File> {
+    let not_a_file = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "something other than a file has the name of a kept file",
+        )
+    };
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(not_a_file());
     }
     let mut how = OpenOptions::new();
     how.read(read).write(true);
     crate::private::no_follow(&mut how);
-    let file = how.open(path).ok()?;
-    file.metadata()
-        .is_ok_and(|about| about.is_file())
-        .then_some(file)
+    let file = how.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(not_a_file())
+    }
 }
 
 /// Returns whether the existing state's folder belongs to the user alone,
@@ -867,14 +922,23 @@ fn make_parent(folder: &Path) -> std::io::Result<()> {
 ///
 /// Files being written are recognized by their exact names. Only those
 /// old enough to have been left by a crash are removed, unless `every`,
-/// for a purge, which removes them all and returns the first failure to
-/// wipe one.
+/// for a purge, which removes them all, along with the files moved aside
+/// on Windows, and returns the first failure to wipe one.
 fn clean_up(held: &Held, folder: &Path, every: bool) -> std::io::Result<()> {
+    let mut wiped = Ok(());
     #[cfg(any(windows, test))]
     for name in [FILE_NAME, keys::FILE_NAME] {
-        let _ = recover(&folder.join(name), held);
+        let path = folder.join(name);
+        let recovered = recover(&path, held);
+        if every {
+            // Whatever became of it, a purge leaves no copy aside, where
+            // a later run would move it back.
+            let aside = wipe_file(&aside_of(&path), held);
+            if wiped.is_ok() {
+                wiped = recovered.and(aside);
+            }
+        }
     }
-    let mut wiped = Ok(());
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if every => return Err(error),
@@ -1623,7 +1687,10 @@ mod tests {
         assert!(!reading.started());
         untouched("a start");
         assert!(link.is_symlink());
-        assert!(open_kept(&link, true).is_none());
+        assert_eq!(
+            open_kept(&link, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
         {
             let held = hold_existing(&dir).unwrap();
             wipe_file(&link, &held).unwrap();
@@ -2058,6 +2125,73 @@ mod tests {
         assert!(!dir.join(FILE_NAME).exists());
         drop(held);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A state that opened but could not be read, as on a failing device,
+    /// shows nothing of what it holds: a start from nothing that works
+    /// neither discards it nor seals over it.
+    #[test]
+    fn a_state_that_could_not_be_read_is_not_discarded() {
+        let dir = folder_for("unreadable");
+        files_arti_leaves(&dir.join("work"));
+        store(&dir).save(&dir.join("work")).unwrap();
+        let sealed = fs::read(dir.join(FILE_NAME)).unwrap();
+        let fresh = dir.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let mut reading = store(&dir);
+        let file = open_kept(&dir.join(FILE_NAME), true).unwrap();
+        assert_eq!(reading.unseal(file, None, &[], &fresh), Restored::Nothing);
+        assert!(!reading.started());
+        assert!(reading.keeps_nothing());
+        files_arti_leaves(&fresh);
+        reading.save(&fresh).unwrap();
+        assert_eq!(fs::read(dir.join(FILE_NAME)).unwrap(), sealed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A purge leaves no copy that a run moved aside, whether the file it
+    /// was moved aside for took its name or not, and a file it cannot
+    /// overwrite, such as a read-only one, is removed all the same and
+    /// reported.
+    #[test]
+    fn a_purge_leaves_no_copy_aside_and_removes_what_it_cannot_overwrite() {
+        let dir = folder_for("purge-aside");
+        let keys = dir.join(keys::FILE_NAME);
+        let state = dir.join(FILE_NAME);
+        // Replaced, and not yet wiped.
+        fs::write(&keys, b"the keys").unwrap();
+        fs::write(aside_of(&keys), b"the keys before").unwrap();
+        // Moved aside, with nothing in its place.
+        fs::write(aside_of(&state), b"the only state").unwrap();
+        wipe_folder(&dir).unwrap();
+        for path in [&keys, &aside_of(&keys), &state, &aside_of(&state)] {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = folder_for("purge-read-only");
+            let keys = dir.join(keys::FILE_NAME);
+            let aside = aside_of(&keys);
+            fs::write(&keys, b"the keys").unwrap();
+            fs::write(&aside, b"the keys before").unwrap();
+            for path in [&keys, &aside] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            // Root writes to it all the same, so there is no error to show.
+            let as_root = File::options().write(true).open(&keys).is_ok();
+            let purged = wipe_folder(&dir);
+            if !as_root {
+                assert_eq!(
+                    purged.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+            assert!(!keys.exists() && !aside.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
