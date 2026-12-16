@@ -166,10 +166,9 @@ app's private key. Without the key, the release skips the site and says
 so.
 It publishes from the repository's `release` environment, which only `v*`
 tags may use, and only once a maintainer has approved the run there.
-The first release uses a token kept as a secret of that environment
-alone. Once both crates are on crates.io, trusted publishing is
-configured for the workflow and the environment, the secret is deleted,
-and crates.io issues the workflow a short-lived token for each release.
+No token is stored anywhere: crates.io trusts the workflow in that
+environment through trusted publishing, and issues it a token for each
+release that lasts thirty minutes.
 
 A version on crates.io can never be replaced. If a check fails before
 publishing, fix it on `main`, delete the tag, and tag again. If publishing

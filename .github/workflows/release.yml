@@ -5,10 +5,9 @@
 # the site, underneath.dev.
 #
 # Publishing runs in the `release` environment, which only `v*` tags may
-# deploy to, and which holds CARGO_REGISTRY_TOKEN. Once
-# both crates are on crates.io with trusted publishing configured for
-# this workflow and that environment, the secret is deleted and each run
-# gets a token from crates.io that lasts thirty minutes. The `site`
+# deploy to. It holds no token: crates.io trusts this workflow in that
+# environment, and each run gets a token from crates.io that lasts thirty
+# minutes. The `site`
 # environment, also for `v*` tags alone, holds the private key of the
 # organization's app that may start the workflows of
 # veiledproject/underneath-site, and nothing else.
@@ -80,23 +79,20 @@ jobs:
     permissions:
       contents: read # to check out the tagged commit
       id-token: write # for trusted publishing: crates.io checks the workflow's identity
-    env:
-      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The first release, before trusted publishing can be configured,
-      # uses the environment's token; every later one, crates.io's own.
+      # Trusted publishing: crates.io checks the workflow's identity and
+      # gives it a token for this run alone.
       - name: A token from crates.io
         id: auth
-        if: env.HAS_TOKEN != 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       # Cargo publishes the companion first and waits until crates.io has
       # it, since the crate requires it at exactly its version.
       - run: cargo publish --locked --package underneath-macros --package underneath
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   github-release:
     name: GitHub release
