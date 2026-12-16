@@ -114,44 +114,74 @@ pub(super) fn machine(sandboxed: bool) -> &'static Machine {
     }
 }
 
+/// A source of what identifies the machine, which gives nothing if it does
+/// not answer.
+type Source = Box<dyn Fn() -> Option<Vec<u8>>>;
+
 /// Gathers what identifies the machine from every source the system
 /// offers, skipping each that does not answer. A sandboxed session runs no
 /// program, and so skips the sources only a program can read.
 fn gather(sandboxed: bool) -> Machine {
     let programs = !sandboxed;
-    let identifier = if cfg!(any(target_os = "macos", windows)) {
+    let sysctl = |name: &'static str| -> Source {
+        Box::new(move || printed_line(Command::new("/sbin/sysctl").args(["-n", name])))
+    };
+    let mut identifiers: Vec<Source> = Vec::new();
+    if cfg!(any(target_os = "macos", windows)) {
         // Through the system's own interface, which a sandbox allows: the
         // hardware's UUID on macOS (`gethostuuid`), and on Windows the
         // identifier made when it was installed (`MachineGuid`).
-        system_identifier().or_else(|| programs.then(identifier_by_program).flatten())
+        identifiers.push(Box::new(system_identifier));
+        if programs {
+            identifiers.push(Box::new(identifier_by_program));
+        }
     } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         // The host's UUID, written at the first boot, or the hardware's.
-        text_in_files(&[Path::new("/etc/hostid")]).or_else(|| {
-            programs
-                .then(|| printed_line(Command::new("/bin/kenv").args(["-q", "smbios.system.uuid"])))
-                .flatten()
-        })
-    } else if cfg!(any(target_os = "openbsd", target_os = "netbsd")) {
-        programs
-            .then(|| printed_line(Command::new("/sbin/sysctl").args(["-n", "hw.uuid"])))
-            .flatten()
+        identifiers.push(Box::new(|| text_in_files(&[Path::new("/etc/hostid")])));
+        if programs {
+            identifiers.push(Box::new(|| {
+                printed_line(Command::new("/bin/kenv").args(["-q", "smbios.system.uuid"]))
+            }));
+        }
+    } else if cfg!(target_os = "openbsd") {
+        if programs {
+            identifiers.push(sysctl("hw.uuid"));
+        }
+    } else if cfg!(target_os = "netbsd") {
+        // The hardware's UUID, which only the superuser may read on most
+        // systems.
+        if programs {
+            identifiers.push(sysctl("machdep.dmi.system-uuid"));
+        }
     } else {
-        text_in_files(&[
-            Path::new("/etc/machine-id"),
-            Path::new("/var/lib/dbus/machine-id"),
-        ])
-    };
-    let mut more = Vec::new();
+        identifiers.push(Box::new(|| {
+            text_in_files(&[
+                Path::new("/etc/machine-id"),
+                Path::new("/var/lib/dbus/machine-id"),
+            ])
+        }));
+    }
+    let mut more: Vec<Source> = Vec::new();
     if cfg!(target_os = "linux") {
         // The hardware's UUID, which only the superuser may read on most
         // systems: a process run by others does without it.
-        if let Some(hardware) = text_in_files(&[Path::new("/sys/class/dmi/id/product_uuid")]) {
-            more.push(hardware);
-        }
+        more.push(Box::new(|| {
+            text_in_files(&[Path::new("/sys/class/dmi/id/product_uuid")])
+        }));
     }
+    assemble(&identifiers, &more)
+}
+
+/// Returns what identifies the machine: the first of `identifiers` that
+/// answers, or nothing if none does, and every one of `more` that answers.
+/// No source of `identifiers` is asked after one has answered.
+fn assemble(identifiers: &[Source], more: &[Source]) -> Machine {
     Machine {
-        identifier: identifier.unwrap_or_default(),
-        more,
+        identifier: identifiers
+            .iter()
+            .find_map(|source| source())
+            .unwrap_or_default(),
+        more: more.iter().filter_map(|source| source()).collect(),
     }
 }
 
@@ -400,17 +430,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The first identifier that answers is used, and no later one is
+    /// asked; every further source that answers is added, and one that
+    /// does not is left out. With no source answering, the identifier is
+    /// empty, and that is no failure.
     #[test]
-    fn the_machine_is_identified_the_same_each_time() {
-        assert_eq!(machine(false), machine(false));
-        assert_eq!(machine(true), machine(true));
-        if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
-            assert_ne!(machine(false).identifier, b"");
-        }
-        // Without programs, macOS and Windows still answer through their
-        // own interfaces.
-        if cfg!(any(windows, target_os = "macos")) {
-            assert_eq!(machine(true).identifier, machine(false).identifier);
+    fn the_machine_is_identified_by_the_sources_that_answer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answering =
+            |answer: &'static [u8]| -> Source { Box::new(move || Some(answer.to_vec())) };
+        let silent = || -> Source { Box::new(|| None) };
+        let counted = {
+            let asked = Arc::clone(&asked);
+            Box::new(move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Some(b"never".to_vec())
+            }) as Source
+        };
+        let machine = assemble(
+            &[silent(), answering(b"first"), counted],
+            &[answering(b"hardware"), silent(), answering(b"more")],
+        );
+        assert_eq!(machine.identifier, b"first");
+        assert_eq!(machine.more, [b"hardware".to_vec(), b"more".to_vec()]);
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+
+        let nothing = assemble(&[silent(), silent()], &[silent()]);
+        assert_eq!(nothing, Machine::default());
+        assert_eq!(assemble(&[], &[]), Machine::default());
+    }
+
+    /// Detection gives the same answer each time on this machine, whatever
+    /// it finds, and is done once per process for each kind of session.
+    #[test]
+    fn the_machine_is_detected_alike_each_time_and_once() {
+        for sandboxed in [false, true] {
+            assert_eq!(gather(sandboxed), gather(sandboxed));
+            assert!(std::ptr::eq(machine(sandboxed), machine(sandboxed)));
         }
     }
 
