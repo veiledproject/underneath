@@ -233,25 +233,46 @@ fn forbids_publishing(manifest: &str) -> bool {
             in_package = line == "[package]";
             false
         } else {
-            in_package && line.replace(' ', "") == "publish=false"
+            // A comment after the value does not change it.
+            let value = line.split('#').next().unwrap_or_default();
+            in_package && value.replace([' ', '\t'], "") == "publish=false"
         }
     })
 }
 
 /// Returns whether `changelog` has the heading `## [version] - date`, with
-/// a date written as `YYYY-MM-DD`.
+/// a date of the calendar written as `YYYY-MM-DD`.
 fn has_dated_entry(changelog: &str, version: &str) -> bool {
     let start = format!("## [{version}] - ");
     changelog.lines().any(|line| {
-        line.strip_prefix(&start).is_some_and(|date| {
-            let bytes = date.trim_end().as_bytes();
-            bytes.len() == 10
-                && bytes.iter().enumerate().all(|(at, byte)| match at {
-                    4 | 7 => *byte == b'-',
-                    _ => byte.is_ascii_digit(),
-                })
-        })
+        line.strip_prefix(&start)
+            .is_some_and(|date| is_date(date.trim_end()))
     })
+}
+
+/// Returns whether `text` is a date of the calendar written as
+/// `YYYY-MM-DD`.
+fn is_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 /// Returns the body of the changelog's entry for `version`: what follows
@@ -325,12 +346,19 @@ mod tests {
         assert_eq!(all("v0.1.0", &held, MACROS_MANIFEST, CHANGELOG), 1);
         let held = format!("{MACROS_MANIFEST}publish = false\n");
         assert_eq!(all("v0.1.0", MANIFEST, &held, CHANGELOG), 1);
+        let held = format!("{MACROS_MANIFEST}publish = false # until it is ready\n");
+        assert_eq!(all("v0.1.0", MANIFEST, &held, CHANGELOG), 1);
         // No dated entry: none at all, one not yet dated, a date in another
-        // form.
+        // form, a day the calendar does not have.
         for changelog in [
             "# Changelog\n",
             "## [0.1.0] - Unreleased\n",
             "## [0.1.0] - 20.12.2026\n",
+            "## [0.1.0] - 2026-99-99\n",
+            "## [0.1.0] - 2026-13-01\n",
+            "## [0.1.0] - 2026-02-29\n",
+            "## [0.1.0] - 2026-04-31\n",
+            "## [0.1.0] - 2026-01-00\n",
             "## [0.1.0]\n",
         ] {
             assert_eq!(
@@ -339,6 +367,14 @@ mod tests {
                 "{changelog}"
             );
         }
+    }
+
+    #[test]
+    fn a_leap_day_is_a_date() {
+        assert!(is_date("2028-02-29"));
+        assert!(is_date("2000-02-29"));
+        assert!(!is_date("2100-02-29"));
+        assert!(is_date("2026-12-31"));
     }
 
     #[test]
