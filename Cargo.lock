@@ -5146,7 +5146,7 @@ dependencies = [
 
 [[package]]
 name = "underneath"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arti-client",
  "aws-lc-rs",
@@ -5185,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "underneath-macros"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "unicode-ident"

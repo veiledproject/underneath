@@ -13,7 +13,7 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-17
 
 ### Added
 
