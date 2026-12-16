@@ -28,9 +28,11 @@ follows Underneath's pin, as the guide's Building section says.
   circuit as a value of its own. The blocking types have them too.
 - `names::lookup_addr`, `names::lookup_addr_known` and
   `names::blocking::lookup_addr`, which look up an address's names: from
-  the application's own names first, then through a Tor exit relay for a
-  public address. An address that is not public is never sent to an exit
-  relay. `NameLookup` gives the names and where they came from.
+  the application's own names first, then through a Tor exit relay. An
+  address the Tor client would refuse, such as one of this machine's
+  network, is never sent to an exit relay, and an IPv4-mapped address is
+  looked up as its IPv4 address. `NameLookup` gives the names, the hosts
+  file's in its order, and where they came from.
 - `Config::identity`, which gives the identity the kept state and onion
   keys are sealed for in place of the detected one, on every system; with
   it, the same identity and application open them on any machine.
@@ -48,6 +50,7 @@ follows Underneath's pin, as the guide's Building section says.
   for an application that the system suspends or whose network changes.
 - `io::system_socket`, which turns a stream through Tor into a socket of
   the system's own, `io::SystemSocket`, for code that needs a descriptor.
+  Closing the socket ends the stream.
 - `OnionKey::to_expanded` and `ClientKey::to_bytes`, which give a key's
   secret back, as `OnionKey::from_expanded` and `ClientKey::from_bytes`
   take it, for an application that keeps keys in a store of its own.
@@ -61,6 +64,18 @@ follows Underneath's pin, as the guide's Building section says.
   `purge` and `purge_in`, so names that differ only in case are one
   application on every system, as a file system that ignores case would
   make them.
+
+### Fixed
+
+- A kept state that could not be read after it was opened was discarded
+  later as if it were broken; it is now left as it is, and the run keeps
+  no state.
+- The wait for the state's folder could last well past its ten seconds,
+  as each retry waited anew.
+- A purge could report success while leaving a copy of the state aside on
+  Windows, or a file it could not overwrite.
+- A permission error on the kept onion keys was reported as invalid data;
+  it keeps its kind.
 
 ## [0.1.0] - 2026-12-16
 
