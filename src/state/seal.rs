@@ -88,14 +88,21 @@ impl Kind {
 /// The inputs to the key, apart from the time: who and where, which stay
 /// the same from run to run. HKDF hashes them, whatever their length, into
 /// the key.
+///
+/// They may hold a secret the application gives, so they are cleared from
+/// memory when dropped.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Identity(Vec<u8>);
 
 impl Identity {
     /// Returns the identity made of `parts`, such as the user's name and
     /// the machine's identifier.
+    ///
+    /// The buffer is allocated at its full size first, so it never grows
+    /// and leaves a copy of a part behind in memory it no longer owns.
     pub(crate) fn new(parts: &[&[u8]]) -> Self {
-        let mut bytes = Vec::new();
+        let length = parts.iter().map(|part| 8 + part.len()).sum();
+        let mut bytes = Vec::with_capacity(length);
         for part in parts {
             bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
             bytes.extend_from_slice(part);
@@ -110,6 +117,12 @@ impl Identity {
         let secret = Salt::new(HKDF_SHA256, SALT).extract(&self.0);
         let okm = secret.expand(&info, &CHACHA20_POLY1305).ok()?;
         Some(LessSafeKey::new(UnboundKey::from(okm)))
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
