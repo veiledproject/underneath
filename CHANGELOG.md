@@ -9,7 +9,7 @@ patch release (0.1.0 to 0.1.1) breaks nothing. Underneath and
 `underneath-macros` are released together, at one version. Raising the
 oldest supported Rust is not counted as breaking.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-16
 
 The first release.
 
