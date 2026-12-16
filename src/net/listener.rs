@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::target::Target;
@@ -54,9 +55,16 @@ enum Inner {
 /// - [`TcpListener::reachable`] waits until clients can reach the
 ///   listener, which on an onion address happens only once its descriptor
 ///   is published.
+/// - [`TcpListener::set_circuit_addresses`] and
+///   [`TcpListener::circuit_addresses`] make a listener on an onion
+///   address report each client's circuit as the peer address, for code
+///   that needs one, and say whether it does.
 pub struct TcpListener {
     inner: Inner,
     net: Net,
+    /// Whether streams accepted on an onion address report their client's
+    /// circuit as their peer address.
+    circuit_addresses: AtomicBool,
 }
 
 impl std::fmt::Debug for TcpListener {
@@ -97,6 +105,7 @@ impl TcpListener {
         Self {
             inner: Inner::Direct(listener),
             net: net.clone(),
+            circuit_addresses: AtomicBool::new(false),
         }
     }
 
@@ -134,6 +143,7 @@ impl TcpListener {
                     Ok(Self {
                         inner: Inner::Onion(Mutex::new(incoming), crate::Turn::default()),
                         net: net.clone(),
+                        circuit_addresses: AtomicBool::new(false),
                     })
                 }
                 Target::Name(name, _) => Err(unsupported(&format!(
@@ -199,7 +209,7 @@ impl TcpListener {
                 // lock is released, so a waker may call the listener.
                 let (polled, _woken) = crate::locked(incoming).poll_accept(cx);
                 polled.map(|stream| match stream {
-                    Some(stream) => Ok((TcpStream::tor(stream), no_address())),
+                    Some(stream) => Ok(self.accepted(stream)),
                     // The streams end with the client.
                     None => Err(self.net.ended()),
                 })
@@ -313,6 +323,74 @@ impl TcpListener {
     /// Returns `io::ErrorKind::Unsupported` for a listener on a private
     /// address; use [`TcpListener::local_addr`] for those.
     pub fn onion_addr(&self) -> std::io::Result<OnionAddr> {
+        self.onion_addr_of()
+    }
+
+    /// Makes a listener on an onion address report, as the peer address of
+    /// each stream it accepts from now on, the client circuit the stream
+    /// came on, or stops it, with `false`.
+    ///
+    /// A client of an onion address is anonymous, so a stream accepted on
+    /// one has no peer address: by default
+    /// [`TcpListener::accept`] returns the unspecified address for it, and
+    /// [`TcpStream::peer_addr`] fails with `io::ErrorKind::Unsupported`.
+    /// Code that keys on the peer address, such as a rate limiter, an
+    /// access log or a session store, then has nothing to key on. With
+    /// this set, both return the stream's
+    /// [`Circuit::addr`](crate::onion::Circuit::addr), an address in
+    /// `100::/64` that is the same for every stream on one circuit.
+    ///
+    /// It is off by default, and stays off unless asked for, because an
+    /// access log then records a value that links one client's requests
+    /// on a circuit, which the operator of an onion address may not want.
+    /// The value identifies a circuit, not a client: one client can open
+    /// many circuits. It has no effect on a listener on a private address,
+    /// whose streams have real peer addresses.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(net: &underneath::Net, addr: underneath::onion::OnionAddr) -> std::io::Result<()> {
+    /// use underneath::net::TcpListener;
+    ///
+    /// // An onion address of the session's own, as `Session::add_onion_key` gives it.
+    /// let listener = TcpListener::bind(net, &addr).await?;
+    /// listener.set_circuit_addresses(true);
+    /// let (_stream, from) = listener.accept().await?;
+    /// // The same for every stream on the client's circuit.
+    /// println!("a client on circuit {from}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_circuit_addresses(&self, on: bool) {
+        self.circuit_addresses.store(on, Ordering::Relaxed);
+    }
+
+    /// Returns whether the listener reports its clients' circuits as their
+    /// peer addresses, as [`TcpListener::set_circuit_addresses`] sets.
+    #[must_use]
+    pub fn circuit_addresses(&self) -> bool {
+        self.circuit_addresses.load(Ordering::Relaxed)
+    }
+
+    /// Returns the stream accepted on an onion address, and its peer
+    /// address: its circuit's, if the listener reports circuits and the
+    /// stream has one, and the unspecified address otherwise.
+    fn accepted(&self, stream: crate::stream::Stream) -> (TcpStream, SocketAddr) {
+        let circuit = stream
+            .circuit()
+            .filter(|_| self.circuit_addresses())
+            .map(|circuit| crate::onion::Circuit::new(circuit).addr());
+        match circuit {
+            Some(addr) => {
+                stream.opened_to(addr);
+                (TcpStream::tor(stream), addr)
+            }
+            None => (TcpStream::tor(stream), no_address()),
+        }
+    }
+
+    fn onion_addr_of(&self) -> std::io::Result<OnionAddr> {
         match &self.inner {
             Inner::Onion(incoming, _) => Ok(crate::locked(incoming).addr.clone()),
             Inner::Direct(_) => Err(std::io::Error::new(

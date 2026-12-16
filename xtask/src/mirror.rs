@@ -78,6 +78,10 @@ const HANDLE: &str = "it reaches the network or the machine, so it takes the ses
 const FROM_STD: &str = "a conversion cannot take the session's handle, which the gate needs to \
                         check the socket; from_std(net, ...) takes its place";
 
+/// Why a listener on an onion address can report its clients' circuits.
+const CIRCUITS: &str = "a client of an onion address is anonymous and has no address; code that \
+                        keys on the peer address may ask for its circuit's in its place";
+
 /// Why a stream or listener gives out no descriptor.
 const NO_FD: &str = "a stream or listener through Tor has no descriptor of its own, so neither \
                      type can give one out";
@@ -165,6 +169,22 @@ const REVIEWED: &[Reviewed] = &[
         difference: "TcpListener::reachable: only in underneath, async fn(&self) -> Result<()>",
         systems: Systems::All,
         reason: "a listener on an onion address waits until clients can reach it",
+    },
+    Reviewed {
+        difference: "TcpListener::set_circuit_addresses: only in underneath, fn(&self, bool) -> ()",
+        systems: Systems::All,
+        reason: CIRCUITS,
+    },
+    Reviewed {
+        difference: "TcpListener::circuit_addresses: only in underneath, fn(&self) -> bool",
+        systems: Systems::All,
+        reason: CIRCUITS,
+    },
+    Reviewed {
+        difference: "TcpStream::onion_circuit: only in underneath, fn(&self) -> Option<Circuit>",
+        systems: Systems::All,
+        reason: "a stream accepted on an onion address has its client's circuit in place of \
+                 a peer address, which no system socket has",
     },
     // A type tokio documents as hidden.
     Reviewed {

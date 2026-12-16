@@ -21,6 +21,11 @@ follows Underneath's pin, as the guide's Building section says.
   the application names, where the system has no cache folder the crate
   knows or none it may write to, and `purge_in`, to wipe what is kept
   there.
+- `TcpListener::set_circuit_addresses`, which makes a listener on an
+  onion address report each client's circuit as the peer address, an
+  address in `100::/64`, for rate limiters and logs that need one; off by
+  default. `TcpStream::onion_circuit` and `onion::Circuit` give the
+  circuit as a value of its own. The blocking types have them too.
 
 ## [0.1.0] - 2026-12-16
 

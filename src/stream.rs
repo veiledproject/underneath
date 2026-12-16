@@ -59,6 +59,9 @@ struct Core {
     runtime: Option<tokio::runtime::Handle>,
     /// The address the stream was opened to, if it was opened to one.
     peer: std::sync::OnceLock<std::net::SocketAddr>,
+    /// The identifier of the client circuit a stream accepted on an onion
+    /// address came on.
+    circuit: std::sync::OnceLock<[u8; 8]>,
     /// The number of handles on the stream. The task that continues a flush
     /// also holds the stream, but is not counted.
     handles: AtomicUsize,
@@ -466,6 +469,7 @@ impl Stream {
                 waiting,
                 runtime,
                 peer: std::sync::OnceLock::new(),
+                circuit: std::sync::OnceLock::new(),
                 handles: AtomicUsize::new(1),
             }),
             new_id(),
@@ -481,6 +485,18 @@ impl Stream {
     /// one.
     pub(crate) fn peer(&self) -> Option<std::net::SocketAddr> {
         self.0.peer.get().copied()
+    }
+
+    /// Records that the stream was accepted on an onion address, from the
+    /// client circuit identified by `circuit`.
+    pub(crate) fn came_on(&self, circuit: [u8; 8]) {
+        let _ = self.0.circuit.set(circuit);
+    }
+
+    /// Returns the identifier of the client circuit the stream came on, if
+    /// it was accepted on an onion address.
+    pub(crate) fn circuit(&self) -> Option<[u8; 8]> {
+        self.0.circuit.get().copied()
     }
 
     fn state(&self, side: Side, waiter: Option<(u64, &Waker)>) -> Held<'_> {

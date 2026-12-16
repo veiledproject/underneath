@@ -52,6 +52,12 @@ enum Inner {
 /// does not implement `AsFd` or `AsRawFd`. It does not implement `TryFrom`
 /// the standard library's stream either, since taking one in needs the
 /// session's handle: [`TcpStream::from_std`] takes it.
+///
+/// # Additions
+///
+/// - [`TcpStream::onion_circuit`] returns the client circuit a stream
+///   accepted on an onion address came on, which such a stream has in
+///   place of a peer address.
 pub struct TcpStream {
     inner: Inner,
 }
@@ -216,11 +222,28 @@ impl TcpStream {
     ///
     /// Returns `io::ErrorKind::Unsupported` for a stream through Tor opened
     /// to a name or an onion address, or accepted by a listener on an onion
-    /// address: only the exit relay knows the address, or no one does.
+    /// address: only the exit relay knows the address, or no one does. A
+    /// listener on an onion address can report its client's circuit in
+    /// its place, with
+    /// [`TcpListener::set_circuit_addresses`](crate::net::TcpListener::set_circuit_addresses).
     pub fn peer_addr(&self) -> std::io::Result<SocketAddr> {
         match &self.inner {
             Inner::Tor(tor) => tor.peer().ok_or_else(|| through_tor("the remote address")),
             Inner::Direct(stream) => stream.peer_addr(),
+        }
+    }
+
+    /// Returns the client circuit the stream came on, for a stream accepted
+    /// on an onion address, and `None` for any other.
+    ///
+    /// Every stream a client opens on one circuit has the same
+    /// [`Circuit`](crate::onion::Circuit), which says nothing about the
+    /// client: see there what it is and is not.
+    #[must_use]
+    pub fn onion_circuit(&self) -> Option<crate::onion::Circuit> {
+        match &self.inner {
+            Inner::Tor(tor) => tor.circuit().map(crate::onion::Circuit::new),
+            Inner::Direct(_) => None,
         }
     }
 

@@ -31,6 +31,7 @@ fn every_public_type_can_cross_threads() {
     unwind_safe::<underneath::ErrorKind>();
     unwind_safe::<underneath::gate::Endpoint>();
     unwind_safe::<underneath::gate::Exposure>();
+    unwind_safe::<underneath::onion::Circuit>();
     unwind_safe::<underneath::onion::ClientKey>();
     unwind_safe::<underneath::onion::ClientPublicKey>();
     unwind_safe::<underneath::onion::Defences>();

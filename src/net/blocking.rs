@@ -157,6 +157,11 @@ enum Inner {
 /// dropped; see [`TcpStream::shutdown`]. A write timeout also limits a
 /// flush and a write shutdown, and any timeout includes the time spent
 /// waiting for another thread reading or writing the same stream.
+///
+/// # Additions
+///
+/// [`TcpStream::onion_circuit`], as the async
+/// [`TcpStream`](crate::net::TcpStream) has it.
 pub struct TcpStream {
     inner: Inner,
 }
@@ -317,6 +322,18 @@ impl TcpStream {
                 .peer()
                 .ok_or_else(|| unsupported("the remote address")),
             Inner::Direct(stream) => stream.peer_addr(),
+        }
+    }
+
+    /// Returns the client circuit the stream came on, for a stream accepted
+    /// on an onion address, as the async
+    /// [`TcpStream::onion_circuit`](crate::net::TcpStream::onion_circuit)
+    /// does, and `None` for any other.
+    #[must_use]
+    pub fn onion_circuit(&self) -> Option<crate::onion::Circuit> {
+        match &self.inner {
+            Inner::Tor(halves, _) => halves.stream.circuit().map(crate::onion::Circuit::new),
+            Inner::Direct(_) => None,
         }
     }
 
@@ -679,9 +696,11 @@ enum ListenerInner {
 ///
 /// # Additions
 ///
-/// [`TcpListener::onion_addr`] and [`TcpListener::reachable`], which only a
-/// listener on an onion address answers, as the async
-/// [`TcpListener`](crate::net::TcpListener) has them.
+/// [`TcpListener::onion_addr`], [`TcpListener::reachable`],
+/// [`TcpListener::set_circuit_addresses`] and
+/// [`TcpListener::circuit_addresses`], which only a listener on an onion
+/// address answers, as the async [`TcpListener`](crate::net::TcpListener)
+/// has them.
 pub struct TcpListener {
     inner: ListenerInner,
     net: Net,
@@ -769,6 +788,30 @@ impl TcpListener {
         match &self.inner {
             ListenerInner::Onion(_) => Err(on_an_onion("a local address")),
             ListenerInner::Direct(listener) => listener.local_addr(),
+        }
+    }
+
+    /// Makes a listener on an onion address report each client's circuit
+    /// as the peer address of the streams it accepts from now on, or stops
+    /// it, as the async
+    /// [`TcpListener::set_circuit_addresses`](crate::net::TcpListener::set_circuit_addresses)
+    /// does, where it says why it is off by default. It has no effect on a
+    /// listener on a private address.
+    pub fn set_circuit_addresses(&self, on: bool) {
+        if let ListenerInner::Onion(listener) = &self.inner {
+            listener.set_circuit_addresses(on);
+        }
+    }
+
+    /// Returns whether the listener reports its clients' circuits as their
+    /// peer addresses, as the async
+    /// [`TcpListener::circuit_addresses`](crate::net::TcpListener::circuit_addresses)
+    /// does; always `false` on a private address.
+    #[must_use]
+    pub fn circuit_addresses(&self) -> bool {
+        match &self.inner {
+            ListenerInner::Onion(listener) => listener.circuit_addresses(),
+            ListenerInner::Direct(_) => false,
         }
     }
 

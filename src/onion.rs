@@ -665,6 +665,65 @@ fn base32_decode(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The client circuit a stream accepted on an onion address came on.
+///
+/// A client reaches an onion address over a circuit of its own, and every
+/// stream it opens on that circuit has the same `Circuit`; streams on
+/// other circuits have others. The value is random, made by this session
+/// when the client arrives: it says nothing about who or where the client
+/// is, nothing links two circuits, and no later run makes the same one
+/// again. One client can open as many circuits as it likes, so it
+/// identifies a circuit, not a person, and limiting by it slows a client
+/// down but cannot bound one.
+///
+/// [`TcpStream::onion_circuit`](crate::net::TcpStream::onion_circuit)
+/// returns it, and
+/// [`TcpListener::set_circuit_addresses`](crate::net::TcpListener::set_circuit_addresses)
+/// makes a listener report it as the peer address, for code that keys on
+/// one, such as a rate limiter or an access log.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Circuit([u8; 8]);
+
+impl Circuit {
+    pub(crate) fn new(id: [u8; 8]) -> Self {
+        Self(id)
+    }
+
+    /// Returns the circuit as an address, for code that needs one.
+    ///
+    /// The address is IPv6, in `100::/64`, the block RFC 6666 reserves for
+    /// traffic to be discarded, with the circuit in its last 64 bits, and
+    /// port 0. Nothing routes that block, and no common check takes it for
+    /// a loopback, private or local address, so code that trusts such
+    /// addresses never trusts a client by it. That is also why it is not
+    /// C Tor's `fc00:dead:beef:4dad::/64`, which lies in the range of unique
+    /// local addresses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn shown(circuit: underneath::onion::Circuit) {
+    /// let addr = circuit.addr();
+    /// assert!(addr.is_ipv6());
+    /// assert_eq!(addr.port(), 0);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn addr(&self) -> std::net::SocketAddr {
+        let mut octets = [0; 16];
+        octets[0] = 0x01;
+        octets[8..].copy_from_slice(&self.0);
+        std::net::SocketAddr::from((std::net::Ipv6Addr::from(octets), 0))
+    }
+}
+
+impl std::fmt::Debug for Circuit {
+    /// Shows the circuit as its address.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Circuit({})", self.addr().ip())
+    }
+}
+
 /// An onion address and a port, written `xyz….onion:80`: where a listener
 /// listens and where a connection goes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1249,6 +1308,33 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_circuit_is_an_address_that_nothing_trusts_as_local() {
+        let circuit = Circuit::new([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
+        let addr = circuit.addr();
+        assert_eq!(addr.to_string(), "[100::1234:5678:9abc:def0]:0");
+        let std::net::IpAddr::V6(ip) = addr.ip() else {
+            panic!("an IPv6 address");
+        };
+        // In the discard-only block, and nothing code commonly trusts.
+        assert_eq!(ip.segments()[..4], [0x100, 0, 0, 0]);
+        assert!(!ip.is_loopback());
+        assert!(!ip.is_unspecified());
+        assert!(!ip.is_unique_local());
+        assert!(!ip.is_unicast_link_local());
+        assert!(!ip.is_multicast());
+        assert!(ip.to_ipv4_mapped().is_none());
+        // To the gate it is neither this machine nor its network.
+        assert_eq!(
+            crate::net::zone::zone(addr.ip()),
+            crate::net::zone::Zone::Tor
+        );
+        assert_eq!(format!("{circuit:?}"), "Circuit(100::1234:5678:9abc:def0)");
+        // Another circuit is another address; the same one is the same.
+        assert_ne!(Circuit::new([0; 8]).addr(), addr);
+        assert_eq!(Circuit::new(circuit.0), circuit);
+    }
 
     const SERVICE: &str = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad";
     const KEY: &str = "ZPRRMIV6DV6SJFL7SFBSVLJ5VUNPGCDFEVZ7M23LTLVTCCXJQBKA";

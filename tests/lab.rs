@@ -206,6 +206,7 @@ async fn run(name: &str, description: &Path) {
         #[cfg(feature = "proof-of-work")]
         "proof-of-work" => onion(description, Defences::new().with_proof_of_work()).await,
         "clients" => clients(description).await,
+        "circuits" => circuits(description).await,
         "kept" => kept(description).await,
         "exits" => tokio::time::timeout(Duration::from_secs(480), exits(description))
             .await
@@ -268,6 +269,70 @@ async fn onion(description: &Path, defences: Defences) {
     })
     .await;
     assert_eq!(answer, "again\n");
+    served.abort();
+}
+
+/// Listens on an onion address that reports its clients' circuits, and
+/// reaches it over two circuits: streams on one circuit share an address in
+/// `100::/64`, another circuit has another, and with the option off the
+/// address is unspecified again, while the stream still knows its circuit.
+async fn circuits(description: &Path) {
+    let session = Session::new(on_network(description)).expect("a session");
+    let key = OnionKey::generate().expect("a key");
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key);
+    let net = session.net();
+    let listener = std::sync::Arc::new(TcpListener::bind(&net, &addr).await.expect("listening"));
+    listener.set_circuit_addresses(true);
+    assert!(listener.circuit_addresses());
+    let serving = std::sync::Arc::clone(&listener);
+    let served = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, from)) = serving.accept().await else {
+                return;
+            };
+            // What the listener said, what the stream says, and its circuit
+            // must agree.
+            let circuit = stream.onion_circuit().expect("a stream with its circuit");
+            let peer = stream.peer_addr();
+            let line = if serving.circuit_addresses() {
+                assert_eq!(peer.expect("a peer address"), from);
+                assert_eq!(circuit.addr(), from);
+                format!("{from}\n")
+            } else {
+                assert_eq!(peer.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+                assert!(from.ip().is_unspecified());
+                format!("none {}\n", circuit.addr())
+            };
+            tokio::spawn(async move {
+                let _ = stream.write_all(line.as_bytes()).await;
+            });
+        }
+    });
+    let answer = |net: Net| {
+        let addr = addr.clone();
+        async move {
+            let mut stream = TcpStream::connect(&net, &addr).await?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await?;
+            Ok(answer)
+        }
+    };
+    let first = net.isolated("first");
+    let one = patiently(&session, "the first circuit", || answer(first.clone())).await;
+    let again = patiently(&session, "the first circuit again", || {
+        answer(first.clone())
+    })
+    .await;
+    assert!(one.starts_with("[100::"), "{one}");
+    assert_eq!(one, again, "two streams on one circuit");
+    let second = net.isolated("second");
+    let other = patiently(&session, "a second circuit", || answer(second.clone())).await;
+    assert!(other.starts_with("[100::"), "{other}");
+    assert_ne!(one, other, "two circuits");
+    listener.set_circuit_addresses(false);
+    let none = patiently(&session, "no circuit address", || answer(first.clone())).await;
+    assert!(none.starts_with("none [100::"), "{none}");
     served.abort();
 }
 
@@ -824,6 +889,12 @@ fn an_onion_service_with_defences_is_reached() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn the_clients_of_a_listened_address_are_replaced_while_it_runs() {
     proved("clients", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_listener_reports_its_clients_circuits_only_when_asked() {
+    proved("circuits", &network::relays(), &keeping_its_state());
 }
 
 #[test]
