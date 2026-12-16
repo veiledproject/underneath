@@ -1918,7 +1918,7 @@ impl From<crate::net::blocking::UdpSocket> for std::os::windows::io::OwnedSocket
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -2474,13 +2474,18 @@ mod tests {
             read_timeout: Some(limit),
             setting: None,
         };
-        // Dropped datagrams arrive many times within each wait, for far
-        // longer than the timeout, so that several arrive in every wait even
-        // where the system oversleeps.
-        let flooding = std::thread::spawn(move || {
-            for _ in 0..75 {
-                std_udp_send_to(&refused, b"x", to).unwrap();
-                std::thread::sleep(Duration::from_millis(20));
+        // Dropped datagrams arrive until both waits are over, so that
+        // several arrive in every wait however late a slow system wakes the
+        // sender; ten seconds bound it if the waits never end.
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let flooding = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !done.load(Ordering::SeqCst) && Instant::now() < until {
+                    std_udp_send_to(&refused, b"x", to).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         });
         for peek in [false, true] {
@@ -2501,6 +2506,7 @@ mod tests {
             // The socket waits as the application set it again.
             assert_eq!(receiver.read_timeout().unwrap(), Some(limit));
         }
+        done.store(true, Ordering::SeqCst);
         flooding.join().unwrap();
 
         // A socket that does not wait yields.
