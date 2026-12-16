@@ -133,6 +133,7 @@ fn every_public_future_can_cross_threads(
     sent(net.start());
     sent(underneath::runtime::spawn(async {}));
     sent(underneath::names::lookup(net, "example.com"));
+    sent(underneath::names::lookup_addr(net, address.ip()));
     sent(net::lookup_host(net, "example.com:80"));
     sent(net::TcpStream::connect(net, "example.com:80"));
     sent(stream.ready(underneath::io::Interest::READABLE));
