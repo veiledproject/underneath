@@ -527,6 +527,11 @@ impl Config {
     /// Turns on strict mode, which refuses every exposure, so nothing leaves
     /// this machine except through Tor and nothing reaches it except
     /// through Tor.
+    ///
+    /// A system socket's own pair
+    /// ([`io::system_socket`](crate::io::system_socket)), which joins two
+    /// ends of the process, on Windows by a connection on loopback, is no
+    /// exposure, and strict mode does not refuse it.
     #[must_use]
     pub fn strict(mut self) -> Self {
         self.gate.refuse_all();

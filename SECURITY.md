@@ -16,7 +16,8 @@ Above all, anything that breaks the crate's guarantee:
 - a socket bound to, or listening on, an address the application did not
   give, or one that reaches every machine on a network;
 - an exposure that the configuration or strict mode refuses being made
-  anyway;
+  anyway (a system socket's own pair, which joins two ends of the
+  process, on Windows by a connection on loopback, is no exposure);
 - any way to make the crate do one of these.
 
 Also:

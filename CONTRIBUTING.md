@@ -259,7 +259,9 @@ version. After a release, start the next entry in `CHANGELOG.md` under
    variables it reads: no proxy, resolver or key-log variable is ever
    read.
 2. **Every exposure goes through the gate**, in `src/gate.rs`, before it
-   happens.
+   happens. The one socket on loopback that is not an exposure is a
+   system socket's own pair, which joins two ends of the process: on
+   Windows, a listener for one connection, checked to be its own.
 3. **Keep Arti private.** Let no Arti type, error, configuration or log
    line appear in the public interface.
 4. **Use Arti as published.** Don't change a line of Arti's code, and

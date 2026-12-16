@@ -532,7 +532,10 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   a Multipath TCP socket are each an
   `Exposure`, the six in `Exposure::ALL`. By default each is admitted and
   reported with an `Event` so the application can warn about it. Each can
-  be refused on its own, and strict mode refuses them all.
+  be refused on its own, and strict mode refuses them all. The one socket
+  on loopback that is not an exposure is the pair inside a system socket
+  (`io::system_socket`), which joins two ends of the process: on Windows
+  a listener for one connection, checked to be its own.
 
 - **Names of the application's own**: an address book (`Config::resolve`,
   and `Session::resolve` while the session runs) and the hosts file, read

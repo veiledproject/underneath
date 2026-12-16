@@ -45,6 +45,12 @@ pub fn bootstrap_relays() -> Vec<std::net::SocketAddr> {
 pub enum Exposure {
     /// A connection, listener or datagram socket on a loopback address,
     /// outside Tor. It stays on this machine.
+    ///
+    /// The one listener on loopback that is not an exposure is a system
+    /// socket's own pair on Windows
+    /// ([`io::system_socket`](crate::io::system_socket)): a listener for
+    /// one connection, checked to come from the same process, which joins
+    /// two ends of it.
     Loopback,
     /// A connection, listener or datagram socket on a local network
     /// address, outside Tor. The local network sees it, and a VPN or a
