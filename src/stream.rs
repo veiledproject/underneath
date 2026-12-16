@@ -1363,7 +1363,11 @@ mod tests {
     #[tokio::test]
     async fn no_one_is_woken_with_the_state_locked() {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let mut stream = Stream::new(Slow {
+        // The flush carries on on the test's own runtime, which runs it only
+        // when the test yields: on the crate's runtime, its thread could
+        // hold the state when the probe looks, which is not what this test
+        // is about.
+        let mut stream = Stream::on_test_runtime(Slow {
             held: Vec::new(),
             sent: Arc::clone(&sent),
             flushes: 0,
@@ -1573,7 +1577,10 @@ mod tests {
     #[tokio::test]
     async fn what_was_written_is_sent_after_the_stream_is_dropped() {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let mut stream = Stream::new(Slow {
+        // The flush carries on on the test's own runtime, which runs it only
+        // when the test yields, so nothing is sent before the stream is
+        // dropped, however fast the machine.
+        let mut stream = Stream::on_test_runtime(Slow {
             held: Vec::new(),
             sent: Arc::clone(&sent),
             flushes: 0,

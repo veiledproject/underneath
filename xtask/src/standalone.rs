@@ -302,7 +302,16 @@ fn tokio_named(text: &str) -> Vec<usize> {
 }
 
 /// The images the checks run in, each built on the official Rust image.
-const IMAGES: &[&str] = &["container/Dockerfile", "xtask/mingw/Dockerfile"];
+const IMAGES: &[&str] = &[
+    "container/Dockerfile",
+    "xtask/mingw/Dockerfile",
+    "xtask/musl/Dockerfile",
+    "xtask/emulated/Dockerfile",
+];
+
+/// The variants of the official Rust image an image may be built on, besides
+/// the plain one: each holds the same Rust release on another system.
+const IMAGE_VARIANTS: &[&str] = &["alpine"];
 
 /// Returns the dependencies a manifest lists, each with its name and the
 /// version it asks for, if its line or table gives one.
@@ -454,10 +463,10 @@ fn license_problems<'a>(packages: impl Iterator<Item = (&'a str, &'a str)>) -> V
 }
 
 /// Returns how an image's `Dockerfile` disagrees with the toolchain file.
-/// Its `FROM` line must name exactly that release of the Rust image, by
-/// digest. A tag for another release, or a moving tag such as `1.100`,
-/// makes rustup look for the pinned toolchain inside a container with no
-/// network.
+/// Its `FROM` line must name exactly that release of the Rust image, or of
+/// one of its [`IMAGE_VARIANTS`], by digest. A tag for another release, or
+/// a moving tag such as `1.100`, makes rustup look for the pinned toolchain
+/// inside a container with no network.
 fn image_problems(dockerfile: &str, toolchain: &str) -> Vec<String> {
     let channel = toolchain
         .lines()
@@ -471,7 +480,13 @@ fn image_problems(dockerfile: &str, toolchain: &str) -> Vec<String> {
         .trim();
     let (tag, digest) = from.split_once('@').unwrap_or((from, ""));
     let mut problems = Vec::new();
-    if channel.is_empty() || tag != format!("rust:{channel}") {
+    let release = format!("rust:{channel}");
+    let named = tag == release
+        || tag
+            .strip_prefix(&release)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|variant| IMAGE_VARIANTS.contains(&variant));
+    if channel.is_empty() || !named {
         problems.push(format!(
             "builds on `{tag}`, and rust-toolchain.toml asks for Rust {channel}: the image is \
              `rust:{channel}`"
@@ -641,6 +656,8 @@ mod tests {
         let digest = "a".repeat(64);
         let pinned = format!("# The image.\nFROM rust:1.100.0@sha256:{digest}\nRUN true\n");
         assert_eq!(image_problems(&pinned, toolchain), Vec::<String>::new());
+        let alpine = format!("FROM rust:1.100.0-alpine@sha256:{digest}\n");
+        assert_eq!(image_problems(&alpine, toolchain), Vec::<String>::new());
         for moving in [
             "FROM rust:1.100\n".to_owned(),
             "FROM rust:1.100.0\n".to_owned(),
@@ -649,6 +666,9 @@ mod tests {
             format!("FROM rust@sha256:{digest}\n"),
             "FROM rust:1.100.0@sha256:abc\n".to_owned(),
             format!("FROM debian:trixie@sha256:{digest}\n"),
+            format!("FROM rust:1.100.0-slim-alpine@sha256:{digest}\n"),
+            format!("FROM rust:1.100.1-alpine@sha256:{digest}\n"),
+            "FROM rust:1.100.0-alpine\n".to_owned(),
         ] {
             assert!(!image_problems(&moving, toolchain).is_empty(), "{moving}");
         }

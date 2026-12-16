@@ -59,6 +59,11 @@ jobs:
     needs: gate
     uses: $/.github/workflows/proof.yml
 
+  emulated:
+    name: Emulated
+    needs: gate
+    uses: $/.github/workflows/emulated.yml
+
   package:
     name: The packages as crates.io receives them
     needs: gate
@@ -72,7 +77,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: [ci, lab, proof, package]
+    needs: [ci, emulated, lab, proof, package]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: release

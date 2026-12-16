@@ -1,0 +1,44 @@
+# Builds the crate's tests for Linux on armv7, ppc64le and s390x, and runs
+# them under QEMU in a container. Emulation is several times slower than a
+# native runner, so this runs nightly, on demand and before every release,
+# not on every push. Nothing here reaches the network.
+name: emulated
+
+on:
+  schedule:
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+  # The release runs it on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read # to check out the repository
+
+concurrency:
+  # Runs on schedule, on demand and of a release are never cancelled.
+  group: emulated-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  emulated:
+    name: emulated (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - armv7-unknown-linux-gnueabihf
+          - powerpc64le-unknown-linux-gnu
+          # The only big-endian target.
+          - s390x-unknown-linux-gnu
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo xtask emulated "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}

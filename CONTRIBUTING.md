@@ -15,6 +15,11 @@ The crate is developed with the Rust toolchain named in
 build with the `rust-version` in `Cargo.toml`, the oldest Rust Arti builds
 with; `cargo xtask ci` checks that too.
 
+It is supported on the platforms the guide's Building section lists, each
+tested by CI: Linux (glibc and musl) on x86_64 and arm64, Linux on armv7,
+ppc64le and s390x under emulation, and macOS and Windows on arm64 and
+x86_64. A change must pass on all of them.
+
 It links the system's SQLite, so install its development files first,
 such as `libsqlite3-dev` on Debian or Ubuntu, or build with
 `--features static-sqlite` to compile it in.
@@ -68,6 +73,8 @@ installed, and it fetches the advisory database.
 | `cargo xtask network-audit` | Counts the network calls in every dependency's Rust source, for every platform and with every feature enabled, their reads of proxy settings and of the TLS key log file, and, listed separately, the programs they run and the values they record for the `metrics` crate, against the reviewed list in `xtask/network-surface.txt`, by file and count. It is an inventory of known spellings, in the versions of the lock file: it cannot see into C code or macro expansions, and a call in a spelling it does not know is not counted. A source file it cannot read fails it. | |
 | `cargo xtask mingw` | Lints and builds the workspace for Windows with MinGW-w64 in a container, and runs the tests under Wine where Docker runs on x86_64 itself. Where Docker emulates x86_64, as under Rosetta, the tests are built but not run, because Rosetta cannot run the threads Wine starts; elsewhere they are built only. Wine is not Windows: the Windows job on GitHub is the real check. | Docker |
 | `cargo xtask proof [name]` | Traces the crate's network activity through the live Tor network, in its container, and fails on anything that leaves outside Tor, on anything it cannot parse, and on anything a run leaves behind. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker, the network |
+| `cargo xtask musl` | Runs every offline test of the workspace, with every feature and SQLite compiled in, on Linux with musl in an Alpine container with no network, on the machine's own architecture. | Docker |
+| `cargo xtask emulated [target]` | Builds the crate's tests for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. s390x is big-endian. Emulation is several times slower; GitHub runs it nightly and before every release. | Docker |
 | `cargo xtask linux` | Runs every offline test of the workspace, with every feature, on Linux in the crate's container, which has no network access, so what is Linux's own (abstract Unix names, Multipath TCP, binding to a device) runs on any machine. | Docker |
 | `cargo xtask package` | Packages both crates as crates.io receives them, unpacks them in a temporary folder, and runs the unpacked crate's unit tests, documentation examples and documentation build against the unpacked `underneath-macros`, then a small program that depends on it. A file the package leaves out, or a dependency Cargo rewrites as it packages, fails here rather than on crates.io. | |
 | `cargo xtask release-check <tag>` | Fails unless the tag can be released: `v` and the crate's version, `underneath-macros` at the same version and required at exactly it, neither manifest keeping the crate from being published, and a changelog entry for the version with its date. | |

@@ -31,9 +31,16 @@ jobs:
       fail-fast: false
       # The newest image of each system, named rather than `-latest`, so a
       # move to another release of a system is a change of its own here.
-      # Linux runs on x86_64 and arm64; macOS on arm64.
+      # Each system on x86_64 and arm64: every platform a binding ships for
+      # is tested here first.
       matrix:
-        runner: [ubuntu-26.04, ubuntu-26.04-arm, macos-26, windows-2025]
+        runner:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - macos-26
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -57,6 +64,22 @@ jobs:
           tool: cargo-deny
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask ci
+
+  # Every offline test of the workspace on Linux with musl, in Alpine, on
+  # each architecture's own runner.
+  musl:
+    name: musl (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo xtask musl
 
   # Builds and lints the workspace for Windows with MinGW-w64 in a
   # container, and runs the crate's tests under Wine, which the x86_64

@@ -1,8 +1,9 @@
-//! `cargo xtask proof`, `lab` and `mingw`, which run Underneath in
-//! containers, each with the checkout mounted read-only and its own
-//! volumes. The crate's image has `strace` for the proof and what the lab
-//! needs to build a private Tor network; the Windows build's image has
-//! MinGW-w64, and Wine where it can run.
+//! `cargo xtask proof`, `lab`, `linux`, `mingw`, `musl` and `emulated`,
+//! which run Underneath in containers, each with the checkout mounted
+//! read-only and its own volumes. The crate's image has `strace` for the
+//! proof and what the lab needs to build a private Tor network; the Windows
+//! build's image has MinGW-w64, and Wine where it can run; the musl image is
+//! Alpine; the emulated image has the cross compilers and QEMU.
 
 use std::path::Path;
 use std::process::Command;
@@ -40,6 +41,64 @@ const MINGW_X86_64: Image = Image {
     folder: "xtask/mingw",
     platform: Some("linux/amd64"),
 };
+
+/// The musl image, from `xtask/musl/Dockerfile`: Alpine, for Docker's
+/// native architecture.
+const MUSL: Image = Image {
+    tag: "underneath-musl",
+    folder: "xtask/musl",
+    platform: None,
+};
+
+/// The image of the emulated targets, from `xtask/emulated/Dockerfile`,
+/// for Docker's native architecture: QEMU runs inside it.
+const EMULATED: Image = Image {
+    tag: "underneath-emulated",
+    folder: "xtask/emulated",
+    platform: None,
+};
+
+/// The targets `cargo xtask emulated` builds and runs under QEMU.
+pub(crate) const EMULATED_TARGETS: &[&str] = &[
+    "armv7-unknown-linux-gnueabihf",
+    "powerpc64le-unknown-linux-gnu",
+    "s390x-unknown-linux-gnu",
+];
+
+/// A test that QEMU's user mode cannot run, and why: a gap of the emulator,
+/// shown by a program outside the crate that behaves the same on every
+/// emulated target and correctly on a real machine. Such a test is skipped
+/// under emulation alone; it runs on every native runner.
+struct EmulationGap {
+    test: &'static str,
+    reason: &'static str,
+}
+
+/// The tests `cargo xtask emulated` skips. Found 2026-12-16 with QEMU 7.2
+/// (Debian 12) on armv7, ppc64le and s390x.
+const EMULATION_GAPS: &[EmulationGap] = &[
+    EmulationGap {
+        test: "direct::tests::a_blocking_receive_keeps_its_timeout_over_everything_it_drops",
+        reason: "QEMU's user mode reads back no SO_RCVTIMEO: read_timeout() is None right \
+                 after set_read_timeout()",
+    },
+    EmulationGap {
+        test: "direct::tests::a_relay_connection_leaves_by_the_interface_named_as_it_is_made",
+        reason: "QEMU's user mode does not implement SO_BINDTOIFINDEX, which fails with \
+                 ENOPROTOOPT",
+    },
+    EmulationGap {
+        test: "the_same_as_std::timeouts",
+        reason: "QEMU's user mode reads back no SO_RCVTIMEO, so the standard library's \
+                 sockets report no read timeout where the crate's, which keep their own, \
+                 report the one set; natively the two agree",
+    },
+    EmulationGap {
+        test: "a_socket_bound_to_an_interface_leaves_by_it_or_fails",
+        reason: "QEMU's user mode does not implement SO_BINDTOIFINDEX, which \
+                 local::bind_to_interface sets on Linux; it fails with ENOPROTOOPT",
+    },
+];
 
 /// Where a container builds: its own volume, because the source is mounted
 /// read-only.
@@ -296,6 +355,94 @@ pub(crate) fn linux_tests(workspace: &Path) -> Result<(), String> {
         .map(str::to_owned),
     );
     docker(&test)
+}
+
+/// `cargo xtask musl`: every offline test of the workspace, with every
+/// feature and SQLite built in, on Linux with musl in Alpine, in a
+/// container with no network.
+pub(crate) fn musl(workspace: &Path) -> Result<(), String> {
+    prepare_image(workspace, &MUSL, "musl")?;
+    let mut test = vec!["run".to_owned(), "--network".to_owned(), "none".to_owned()];
+    test.extend(inside_image(workspace, &MUSL, "musl"));
+    test.extend(
+        [
+            MUSL.tag,
+            "cargo",
+            "test",
+            "--workspace",
+            "--features",
+            "underneath/static-sqlite,underneath/private-network,underneath/proof-of-work",
+            "--locked",
+            "--offline",
+        ]
+        .map(str::to_owned),
+    );
+    docker(&test)
+}
+
+/// `cargo xtask emulated [target]`: the crate's offline tests, built for
+/// each target of [`EMULATED_TARGETS`] (or `only`, which must be one of
+/// them) and run under QEMU's user mode, in a container with no network.
+///
+/// Only the crate's own tests run, with SQLite built in: the other members
+/// are tools of the repository, built for the machine that runs them.
+/// Under emulation a test runs several times slower, so a test that waits
+/// by the clock may need a wider margin there, never a narrower check. The
+/// tests in [`EMULATION_GAPS`] are skipped, each for a gap of QEMU's. Every
+/// target runs, and the failures of all of them are reported together.
+pub(crate) fn emulated(workspace: &Path, only: Option<&str>) -> Result<(), String> {
+    let targets: Vec<&str> = match only {
+        Some(target) if EMULATED_TARGETS.contains(&target) => vec![target],
+        Some(other) => {
+            return Err(format!(
+                "no emulated target {other}: the targets are {}",
+                EMULATED_TARGETS.join(", ")
+            ));
+        }
+        None => EMULATED_TARGETS.to_vec(),
+    };
+    prepare_image(workspace, &EMULATED, "emulated")?;
+    for gap in EMULATION_GAPS {
+        eprintln!("==> skipped under emulation: {}: {}", gap.test, gap.reason);
+    }
+    let mut failed = Vec::new();
+    for target in targets {
+        eprintln!("==> {target}, under QEMU");
+        let mut test = vec!["run".to_owned(), "--network".to_owned(), "none".to_owned()];
+        test.extend(inside_image(workspace, &EMULATED, "emulated"));
+        test.extend(
+            [
+                EMULATED.tag,
+                "cargo",
+                "test",
+                "--package",
+                "underneath",
+                "--features",
+                "static-sqlite",
+                "--locked",
+                "--offline",
+                "--target",
+                target,
+                "--",
+            ]
+            .map(str::to_owned),
+        );
+        for gap in EMULATION_GAPS {
+            test.extend(["--skip".to_owned(), gap.test.to_owned()]);
+        }
+        if let Err(error) = docker(&test) {
+            eprintln!("==> {target}: {error}");
+            failed.push(target);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the tests failed under QEMU on {}",
+            failed.join(", ")
+        ))
+    }
 }
 
 /// Builds `image` and downloads the dependencies into the registry volume

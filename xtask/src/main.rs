@@ -86,6 +86,14 @@ Tasks:
   linux           Run every offline test of the workspace, with every feature, on
                   Linux in the crate's container, so what is Linux's own runs on
                   any machine (needs Docker; no network once its image is built)
+  musl            Run every offline test of the workspace, with every feature and
+                  SQLite built in, on Linux with musl in Alpine, on the machine's own
+                  architecture (needs Docker; no network once its image is built)
+  emulated [target]
+                  Build the crate's tests for Linux on armv7, ppc64le and s390x with
+                  Debian's cross compilers, and run them under QEMU in a container,
+                  so the machine needs no emulator; with a target, only that one
+                  (needs Docker; no network once its image is built)
   proof [name]    Trace the crate's network through the live Tor network, and fail on
                   any leak outside Tor (needs Docker and the network); with a name,
                   only the scenarios whose names hold it
@@ -203,6 +211,8 @@ fn main() -> ExitCode {
         Some("mingw") => linux::mingw(&workspace()),
         Some("lab") => linux::lab(&workspace(), std::env::args().nth(2).as_deref()),
         Some("linux") => linux::linux_tests(&workspace()),
+        Some("musl") => linux::musl(&workspace()),
+        Some("emulated") => linux::emulated(&workspace(), std::env::args().nth(2).as_deref()),
         Some("package") => release::package(&workspace()),
         Some("release-check") => match std::env::args().nth(2) {
             Some(tag) => release::check(&workspace(), &tag),

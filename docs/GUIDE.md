@@ -1228,6 +1228,20 @@ created, not yet bound or connected, needs no runtime, as tokio's does
 not. It builds with Rust 1.92 or later, the oldest Rust Arti builds
 with.
 
+It is tested on every platform below, and supported on those alone:
+
+| System | Architectures | How it is tested |
+|---|---|---|
+| Linux, glibc | x86_64, arm64 | every check, on a machine of each |
+| Linux, musl | x86_64, arm64 | every offline test, in Alpine, on a machine of each |
+| Linux, glibc | armv7, ppc64le, s390x | every offline test, under emulation, nightly and before each release |
+| macOS | arm64, x86_64 | every check, on a machine of each |
+| Windows | x86_64, arm64 | every check, on a machine of each |
+
+s390x is big-endian, the only one of them, so a mistake in byte order
+shows there. Other systems may build it, but nothing shows that it works
+there.
+
 It requires exactly the Arti release it was built and checked against,
 Arti 0.49.0: each Arti crate it names is pinned by `=`, and the others
 follow Arti's own requirements. What the crate copies of arti-client's
