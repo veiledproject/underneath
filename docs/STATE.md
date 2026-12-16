@@ -45,12 +45,22 @@ An environment variable is used only if it holds an absolute path: a
 relative one would point into whatever folder the application happens to
 run in. If none does, no state is kept.
 
+An application can name another folder with `Config::state_folder`, such
+as one its host gives it: the state is then kept in
+`<folder>/<application>/tor-state`, under the same rules as in the cache
+folder. The path must be absolute, and on Windows a path on a drive; with
+any other path `Session::new` fails. The folder is created if it is
+missing, as the cache folder is. `purge_in(folder, application)` purges
+it, as `purge` purges the default location.
+
 A session on a private Tor network, which the `private-network` feature
 provides for testing, keeps its state under `<application>.private-`
 followed by the first eight hexadecimal digits of its first authority's
 identity in place of `<application>`, so it never replaces the public
-network's state or another private network's. If that name is longer than
-a folder's name may be, nothing is kept.
+network's state or that of a private network with another first
+authority. If that name is longer than a folder's name may be, nothing is
+kept. `purge` and `purge_in` with the application's name leave that
+folder as it is; give them the name with its suffix to purge it.
 
 `<application>` is the name given to `Config::new`. It must be a plain
 file name on every system, so that a name valid on one is valid on all:
@@ -78,14 +88,19 @@ nothing and by `purge`, which also wipes the kept onion keys.
 A session that is asked to keep its state but cannot on this run reports
 `Event::StateNotKept`, and reads, writes and wipes nothing. This happens
 when no folder is known for the state or its parent cannot be created,
-when the folder is not private to the user, when it cannot be locked (on
-a file system without locks, for example), and when the machine
-identifier cannot be read ([The key](#the-key)).
+when the folder is not private to the user, and when it cannot be locked
+(on a file system without locks, for example). A machine that nothing
+identifies is no reason: the key is then derived without it
+([The key](#the-key)).
 
 On Windows the permissions are not read, since safe code cannot read
-them: the folder and the file inherit those of `%LOCALAPPDATA%`, which
-Windows reserves for the user, the system and its administrators. A
-folder that is a link or a junction is left alone, as on Unix.
+them: the folder and the file inherit those of the folder they are
+created in. In the default location that is `%LOCALAPPDATA%`, which
+Windows reserves for the user, the system and its administrators. In a
+folder named with `Config::state_folder` they are that folder's, which
+the crate does not check: the application must name a folder that others
+cannot enter. A folder that is a link or a junction is left alone, as on
+Unix.
 
 ### Dates
 
@@ -128,9 +143,9 @@ folder can read them without the key:
     The state may not be at fault: the clock, from which the week of the
     key is taken, or the user information in the environment may be.
   - A file the system will not let this run read at all, because its
-    folder cannot be held within ten seconds or the file cannot be opened
-    (its permissions changed, for example), shows nothing about what it
-    holds. It is never discarded or sealed over by this run, even once a
+    folder cannot be held within ten seconds, the file cannot be opened
+    (its permissions changed, for example), or reading it fails, shows
+    nothing about what it holds. It is never discarded or sealed over by this run, even once a
     start from nothing works: the run keeps nothing, and the session
     reports `Event::StateNotKept` once the client has started.
   - If the Tor client cannot start with a state that opened, the working
@@ -225,7 +240,11 @@ folder can read them without the key:
   state, 64 MiB, is removed without being overwritten, and a failed
   overwrite is not reported.
 - **`purge`** wipes the file and removes the folder, without creating
-  either.
+  either. It also wipes the files being written that a crash left and,
+  on Windows, the files moved aside, whatever their age, so no later run
+  can move one back. A file that cannot be opened or overwritten, such as
+  a read-only one, is removed all the same where the system allows it,
+  and the purge reports the error.
 
 ### Format
 
@@ -275,42 +294,78 @@ sets are not restored, and the run keeps the new ones.
 The key is derived with HKDF-SHA256:
 
 - **salt:** `underneath tor state, format 1`;
-- **input keying material:** four parts, each written as its length in 8
-  bytes followed by the part itself:
-  - the application's name;
-  - the user's name, from the first of `USER`, `USERNAME` and `LOGNAME`
-    that is set and not empty;
-  - the owner of the state's folder, as its 4-byte user id, read from the
-    folder while it is held, or 4 zero bytes on Windows, where safe code
-    cannot read it;
-  - the machine identifier: on Linux and other Unix systems the first of
-    systemd's `/etc/machine-id` and `/var/lib/dbus/machine-id` that holds
-    one; on macOS the hardware's `IOPlatformUUID`, read with
-    `/usr/sbin/ioreg`; on Windows the `MachineGuid` created at
-    installation, read with `C:\Windows\System32\reg.exe`; or nothing if
-    neither file exists;
+- **input keying material:** the parts of the identity below, each
+  written as its length in 8 bytes followed by the part itself;
 - **info:** the week the file was written in, as 8 bytes: the seconds
   since 1970 divided by 604,800.
 
-The machine identifier is read once per process, and every session in the
-process gets the same answer. A file that is empty or holds
-`uninitialized`, as on a system booting for the first time, gives no
-identifier, and the next source is read. A program is run with an empty
-environment (on Windows, `SystemRoot` alone, set to `C:\Windows`) and no
-input, given five seconds, and read for at most 64 KiB;
-no program is run a second time. `reg.exe` is run only if the
-environment's `SystemRoot` says the system folder is `C:\Windows`: safe
-code can neither ask Windows for its folder nor check who may write to a
-folder, and a folder named by the environment may belong to anyone.
+The identity is the one the crate detects, unless the application gives
+one with `Config::identity`.
 
-If the system has an identifier but it cannot be read (a file that exists
-but gives none, a program that fails, or Windows installed somewhere other
-than `C:\Windows`), no state is kept on that run: nothing is read, written
-or wiped, the session reports `Event::StateNotKept`, and asking for a kept
-onion key is an error. A key derived without the identifier would open
-nothing already kept, and nothing it sealed could be opened again. A
-container whose `/etc/machine-id` is empty, with no other source, keeps no
-state.
+The detected identity has these parts, in this order:
+
+1. the application's name;
+2. the user's name, from the first of `USER`, `USERNAME` and `LOGNAME`
+   that is set and not empty, or nothing;
+3. the owner of the state's folder, as its 4-byte user id, read from the
+   folder while it is held, or 4 zero bytes on Windows, where safe code
+   cannot read it;
+4. the machine's identifier: the first of the sources below that answers,
+   or nothing, a part of length zero, if none does;
+5. on Linux, the hardware's UUID, from `/sys/class/dmi/id/product_uuid`,
+   if this user may read it, which on most systems only the superuser
+   may; otherwise there is no fifth part.
+
+The sources of the machine's identifier, tried in order:
+
+| System | Sources |
+|--------|---------|
+| macOS | the hardware's UUID, through the system's interface (`gethostuuid`); then the `IOPlatformUUID` that `/usr/sbin/ioreg` prints |
+| Windows | the `MachineGuid` that Windows creates at installation, read from the registry through the system's interface; then the same value as `C:\Windows\System32\reg.exe` prints it |
+| FreeBSD and DragonFly | `/etc/hostid`; then the hardware's UUID, as `/bin/kenv -q smbios.system.uuid` prints it |
+| OpenBSD | the hardware's UUID, as `/sbin/sysctl -n hw.uuid` prints it |
+| NetBSD | the hardware's UUID, as `/sbin/sysctl -n machdep.dmi.system-uuid` prints it, which only the superuser may read on most systems |
+| Linux and every other system | the first of systemd's `/etc/machine-id` and `/var/lib/dbus/machine-id` that holds one |
+
+A sandboxed session (`Config::sandboxed`, and every session on iOS,
+tvOS, watchOS and visionOS) runs no program, and skips the sources that
+are programs. Each value is trimmed of white space at both ends. A file
+that is missing, unreadable, empty or holds `uninitialized`, as on a
+system booting for the first time, gives nothing, and so does a program
+that cannot be run or fails; the next source is tried. A program is run
+with an empty environment (on Windows, `SystemRoot` alone, set to
+`C:\Windows`) and no input, given five seconds, and read for at most
+64 KiB. `reg.exe` is run only if the environment's `SystemRoot` says the
+system folder is `C:\Windows`: safe code can neither ask Windows for its
+folder nor check who may write to a folder, and a folder named by the
+environment may belong to anyone.
+
+The machine is identified once per process for sandboxed sessions and
+once for the others, so no program runs a second time, and every session
+of either kind gets the same answer. Detection never fails: a source that
+does not answer is left out, and the identity is made of what remains.
+A run that cannot reach a source that answered before derives another
+key, which opens nothing kept: the Tor state then starts afresh and is
+discarded once a start from nothing works, and kept onion keys cannot be
+read until the source answers again. The system's interfaces on macOS
+and Windows answer in a sandbox too, but a sandboxed session on a system
+where only a program answers derives another key than a session that is
+not sandboxed.
+
+An identity the application gives replaces the detected one whole. It
+has three parts:
+
+1. the application's name;
+2. the constant `underneath: an identity the application gives`, so that
+   no detected identity is ever the same bytes;
+3. the bytes the application gave, 16 to 1024 of them.
+
+The user's name, the folder's owner, the machine and the folder's
+location are then no part of the key: the same identity and application
+open the kept state, until it expires, and the kept onion keys, on any
+run and any machine. The crate clears its copies of the given identity
+from memory when the last configuration and session that hold it are
+dropped.
 
 A file is opened with the key for the current week, then for each of the
 four weeks before it, and finally for the week after, whichever opens it
@@ -320,11 +375,14 @@ that has not been written for about a month opens with none of these keys,
 and so expires. Each run that keeps the state seals it again under the
 current week's key.
 
-A state stops opening when any part of the identity changes: the user's
-name in the environment, as under some schedulers and containers, the
-owner of the folder, or the machine identifier, as on a reinstalled or
-cloned system. The next run then starts cold with new guards, and the
-state is discarded once that start has succeeded.
+A state stops opening when any part of the identity changes: with the
+detected identity, the user's name in the environment, as under some
+schedulers and containers, the owner of the folder, or what identifies
+the machine, as on a reinstalled system or when a source starts or stops
+answering; with a given identity, that identity. A clone of a system
+keeps its identifiers, and opens what the original kept. The next run
+then starts cold with new guards, and the state is discarded once that
+start has succeeded.
 
 ### What the sealing protects, and what it does not
 
@@ -334,14 +392,16 @@ can read the user's files can derive the key and, by trying one week after
 another, learn the week the file was written in. What it does provide is a
 file that cannot be read by accident or at a glance, that says nothing
 about itself, that does not open as a bare copy for another user or on a
-machine with another identifier, and that expires on its own. On a
-system with no machine identifier, the key has no machine part, so a
-copy opens on another such system for the same application, user name
-and user id. Nothing more: the application's name, the user's name and
-id, and the machine identifier can each be read by any account on the
-machine, so anyone who has the file and knows where it came from can
-derive its key. The seal hides the state from no one who can read the
-user's files.
+machine with other identifiers, and that expires on its own. On a
+system where no source of the machine's identity answers, the key has no
+machine part, so a copy opens on another such system for the same
+application, user name and user id. Nothing more: the application's
+name, the user's name and id, and the machine's identifiers can each be
+read by any account on the machine, so anyone who has the file and knows
+where it came from can derive its key. The seal hides the state from no
+one who can read the user's files. An identity the application gives,
+kept as a secret where others cannot read it, such as the platform's key
+store, makes the key as secret as that identity.
 
 The file's existence still shows that the application was used on the
 machine, and its size, in multiples of 64 KiB, roughly how much it holds.
@@ -374,7 +434,14 @@ A run looks for working folders that earlier runs left in every place it
 could use, whether or not it uses that place now: each in-memory folder,
 room or not, and the temporary folder. A folder in a place it no longer
 knows of, such as a temporary folder that the environment named
-differently for an earlier run, is not found. A working folder left by a
+differently for an earlier run, is not found. A session whose
+application names the base with `Config::working_folder` makes its
+working folder there and looks for those of earlier runs there alone:
+the base must exist already, and a folder left in another base, as by a
+run before the application named this one, stays until a run looks there
+again. On Windows no permissions are read, so the working folder has
+those it inherits from its base, which the application must choose so
+that others cannot enter it. A working folder left by a
 previous run is removed only if it is shown to be the crate's: it must
 be in a folder with the name the crate gives such folders, private to
 the user, with everything in it in the shape the crate creates (a folder
@@ -412,21 +479,27 @@ moves the key elsewhere. `wipe_onion_key(label)` rewrites the file
 without that key, and wipes the file when it removes the last key. The
 replaced file is overwritten once the folder has been flushed to disk, and
 so not on Windows, as described [above](#when-it-is-read-and-written).
-With `Keep::Nothing` no key is kept, and asking for one is an error; the
-same applies on a private network and when the machine identifier cannot
-be read.
+A file the system will not let this run open, as one whose permissions
+deny the user, is an error of the system's own kind, such as
+`io::ErrorKind::PermissionDenied`; one that does not open with this
+session's identity, or anything other than a file under its name, is
+`io::ErrorKind::InvalidData`. With `Keep::Nothing` no key is kept, and
+asking for one is an error; the same applies on a private network.
 
 The file lasts only as long as its location and its key. The cache folder
 may be emptied by the system, a cleaner or the user, and backups commonly
 leave it out. Once the file is gone there are no kept keys: the next
 `keep_onion_key(label)` creates a new key, and the old address is lost for
 good. The file stops opening, which is an error and never leads to a new
-key, when part of the identity changes: the user's name in the
-environment, or the machine identifier, as on a reinstalled system or
-another machine. For an address that must last, or one moved to another
-machine, write the key out with `OnionKey::write_service_dir`, keep the
-folder it creates somewhere safe, and read it back with
-`OnionKey::read_service_dir`.
+key, when part of the identity changes: with the detected identity, the
+user's name in the environment, the folder's owner, or what identifies
+the machine, as on a reinstalled system or another machine; with a given
+identity, that identity. For an address that must last, or one moved to
+another machine, write the key out with `OnionKey::write_service_dir`,
+keep the folder it creates somewhere safe, and read it back with
+`OnionKey::read_service_dir`. A key kept under an identity the
+application gives opens with that identity wherever its folder is
+copied.
 
 The sealing protects the keys as described above, without the expiry:
 someone who can read the user's files can open the keys and listen on
@@ -578,11 +651,16 @@ guard, which it randomises.
     is left unchanged, a database with a trigger or a view of its own is
     not kept, and a query that would not end is stopped at its time limit
     (`src/state/prune.rs`).
+- Offline (`src/state/mod.rs`): a state that opened but could not be
+  read is neither discarded nor sealed over; a purge leaves no file moved
+  aside, and removes a file it cannot overwrite and reports it.
 - Offline (`src/state/identity.rs`, `src/state/keys.rs`,
-  `src/working_dir.rs`): an identifier that cannot be read is not treated
-  as absent, and a program is run without the environment and within its
-  limits; keys that cannot be opened or read are an error and are left
-  alone; the files of a working folder on disk are overwritten before
+  `src/working_dir.rs`): the machine is identified by the sources that
+  answer, the first identifier that answers is used, and none is a
+  failure; a given identity replaces the detected one, and keeps
+  applications apart; a program is run without the environment and
+  within its limits; keys that cannot be opened or read are an error and
+  are left alone; the files of a working folder on disk are overwritten before
   they are removed, and nothing is removed from a folder the crate did
   not create.
 - Against the live Tor network (`tests/proof.rs`): a session that keeps its

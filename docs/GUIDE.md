@@ -124,7 +124,10 @@ and its onion keys then go in a folder named after the application inside
 it, which must belong to the user alone, as in the cache folder, and
 `underneath::purge_in(folder, "myapp")` wipes them. The path must be
 absolute, and on Windows a path on a drive, for the same reasons as the
-hosts file's (below).
+hosts file's (below). On Windows the crate reads no permissions, so the
+application's folder there has those it inherits from the folder named:
+name one that only the user, the system and its administrators may
+enter.
 
 The state is sealed for an identity, which the crate detects from every
 source the system offers: the user's name, the owner of the state's
@@ -132,20 +135,27 @@ folder, and whatever identifies the machine, such as systemd's
 `machine-id` on Linux, `/etc/hostid` on FreeBSD, the hardware's UUID on
 macOS and the identifier Windows makes when it is installed. A source
 that does not answer is left out; nothing fails for it. On iOS and
-Android no source of the machine's identity can be read, so give one with
-`Config::identity(bytes)`, which replaces the detected identity whole,
-on every system. A secret is better than an identifier: 32 random bytes
-the application makes once and keeps in the Keychain or the Android
-Keystore, readable on this device only. The identity and the
-application's name alone then make the key, so the same two open the
-kept onion keys anywhere, and the Tor state until it expires. Either
-identity goes into the key through HKDF with the application's name and
-the week, and is never kept or shown.
+Android no source of the machine's identity can be read, so the detected
+identity is only the application, the user's name in the environment, if
+any, and the owner of the app's folder, which Android assigns for each
+installation. Give an identity there with `Config::identity(bytes)`,
+which replaces the detected identity whole, on every system. A secret is
+better than an identifier: 32 random bytes the application makes once
+and keeps on this device only, in the Keychain on iOS, or on Android in
+a file encrypted under a key of the Android Keystore, which never gives
+its own keys out. If the secret is lost, what was kept for it cannot be
+opened again. The identity and the application's name alone then make
+the key, so the same two open the kept onion keys anywhere, and the Tor
+state until it expires. Either identity goes into the key through HKDF
+with the application's name and the week, and is never kept or shown.
 
 A host that gives the application a folder for its working files, such
 as iOS's `tmp` or Android's `getCacheDir()`, names it with
 `Config::working_folder`; the session's working folder is then made
-there. A host that forbids starting programs, such as the App Sandbox on
+there, and the working folders of runs that ended without removing
+theirs are looked for there alone. The folder must exist already, and on
+Windows its permissions are the application's to choose, since the
+working folder inherits them. A host that forbids starting programs, such as the App Sandbox on
 macOS, wants `Config::sandboxed()`: the machine is then identified only
 through the system's own interfaces and files, and a pluggable
 transport, which is a program, is a mistake in the configuration. On iOS
@@ -702,9 +712,14 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   about it. The client trusts only a consensus signed by those
   authorities, fetches the directory from their relays first, and knows
   none of the public network's; its relays may share an address block,
-  as on a single machine. Nothing from the network is kept, and
-  `keep_onion_key` fails there, so the key of a public address is never
-  published on a test network. A key the application gives the session
+  as on a single machine. Its Tor state is kept apart from the public
+  network's, in a folder named after the application followed by
+  `.private-` and the first eight hexadecimal digits of the first
+  authority's identity, unless the session keeps nothing
+  (`Keep::Nothing`). `purge` and `purge_in` with the application's name
+  leave that folder; give them its name with the suffix. No onion key is
+  kept: `keep_onion_key` fails there, so the key of a public address is
+  never published on a test network. A key the application gives the session
   itself is used as given: give a test network keys made for it, never
   the key of an address the public network knows. Whoever runs the
   authorities chooses every relay and so sees where its clients go: this
@@ -893,11 +908,13 @@ A kept key is sealed next to the Tor state, as described in
 [STATE.md](STATE.md), and never expires; `wipe_onion_key` and
 `purge` wipe it. If a file of kept keys exists but cannot be read or
 opened, that is an error: no new key is made in its place, and nothing is
-written over it. The file lives in the user's cache folder and is sealed
-under a key derived from the user and the machine, or from the identity
-the application gives (`Config::identity`). A cleaner that empties
-that folder, a backup that leaves it out, a reinstalled system or a
-changed user name loses the key, and the address with it, for good. For
+written over it. The file lives in the user's cache folder, or the folder
+`Config::state_folder` names, and is sealed under a key derived from the
+user and the machine, or from the identity the application gives
+(`Config::identity`). A cleaner that empties that folder or a backup
+that leaves it out loses the key, and the address with it, for good; so
+does, with the detected identity, a reinstalled system or a changed user
+name. For
 an address that must last, write the key out with
 `OnionKey::write_service_dir` in C Tor's `HiddenServiceDir` layout, store
 it somewhere safe, and read it back with `OnionKey::read_service_dir`; or
@@ -1065,8 +1082,10 @@ Underneath:
   it.** Its files are created in a folder belonging to the session,
   private to the user and locked while in use so temporary-folder cleaners
   skip it. The folder is removed when the session ends, or by the next
-  session after a crash. On Linux the folder is in memory when the user's
-  runtime folder, `/dev/shm` or `/tmp` is memory-backed and has room.
+  session after a crash that looks in the same place. On Linux the folder
+  is in memory when the user's runtime folder, `/dev/shm` or `/tmp` is
+  memory-backed and has room, unless the application names the folder it
+  is made in with `Config::working_folder`.
   Otherwise, and on other systems such as macOS and Windows, it is in the
   system's temporary folder on disk, and the files in it when the session
   ends are overwritten before they are removed. A file the client removes
@@ -1119,9 +1138,10 @@ network or a clock that is far off, nothing shows that the state was the
 problem, so blocking one start does not cost the guards.
 
 A session asked to keep its state that cannot do so on this run (with no
-folder for it, a folder that is not private to the user or cannot be
-locked, or a machine identifier that cannot be read) reports
-`Event::StateNotKept` and reads, writes and wipes nothing.
+folder for it, or a folder that is not private to the user or cannot be
+locked) reports `Event::StateNotKept` and reads, writes and wipes
+nothing. A machine that nothing identifies is no such reason: the key is
+then derived without it.
 [STATE.md](STATE.md) describes what is kept, where, in what
 format, and why.
 
@@ -1146,16 +1166,20 @@ working files are on disk while the session runs, exactly as the Tor
 client writes them, including the whole directory cache with its dates.
 They are overwritten when the session ends normally. A process that is
 killed leaves them there, readable by the user, until the same user runs
-the same application again, whose next session overwrites and removes them
-as its client starts. If it is killed between reading the kept file and
+the same application again with its working folder in the same place,
+whose next session overwrites and removes them as its client starts. If it is killed between reading the kept file and
 resetting its dates, the dates stay as the system last set them.
 
-On macOS and Windows the machine identifier is read by running a system
-program, `/usr/sbin/ioreg` or `reg.exe`, once per process, with an empty
-environment (on Windows, `SystemRoot` alone); this shows up in any record
-of the machine's processes. On Windows `reg.exe` is run only if the
-system folder is `C:\Windows`. Otherwise, and whenever the identifier
-cannot be read, no state is kept on that run. Full-disk encryption
+On macOS and Windows the machine identifier is read through the system's
+own interface. Only if that gives nothing, and the session is not
+sandboxed, is a system program run for it, `/usr/sbin/ioreg` or
+`reg.exe`, once per process, with an empty environment (on Windows,
+`SystemRoot` alone); this shows up in any record of the machine's
+processes. On Windows `reg.exe` is run only if the system folder is
+`C:\Windows`. On the BSDs a program may be run in the same way:
+`kenv` on FreeBSD and DragonFly where `/etc/hostid` gives nothing, and
+`sysctl` on OpenBSD and NetBSD. A source that gives nothing is left out
+of the key, and the state is kept all the same. Full-disk encryption
 covers what this cannot.
 
 ## Testing
@@ -1365,9 +1389,11 @@ view checks the whole graph, and can take the reasons Underneath gives in
 its `deny.toml` for each advisory it judged.
 
 In an application, the crate and its dependencies start two programs and
-no others: a pluggable transport the application names, and, on macOS and
-Windows, the system tool that reports the machine identifier, once per
-process. tokio's process support is compiled in, because the Tor client's
+no others: a pluggable transport the application names, and the system
+tool that reports the machine identifier where the system's own
+interface or files give none (on macOS and Windows) or have none (on
+OpenBSD and NetBSD, and on FreeBSD and DragonFly without `/etc/hostid`),
+once per process, and never in a sandboxed session. tokio's process support is compiled in, because the Tor client's
 runtime enables it, but nothing in the build calls it.
 
 Cargo features:
