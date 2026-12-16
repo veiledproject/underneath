@@ -9,8 +9,10 @@
 //! nowhere else.
 //!
 //! Before calling here, a caller must have checked that the address is
-//! private and passed the use through the exposure gate. Nothing here looks
-//! up a name.
+//! private and passed the use through the exposure gate. The one exception
+//! is a system socket's own pair, which joins two ends of this process and
+//! is no exposure: on Windows, a listener on loopback for one connection,
+//! checked to be its own. Nothing here looks up a name.
 //!
 //! Incoming traffic is accepted here too: a connection from a listener, or
 //! a datagram from a socket, each only if [`Inbound`] accepts its source,
@@ -628,8 +630,14 @@ type System = std::net::TcpStream;
 pub struct SystemSocket(System);
 
 impl SystemSocket {
-    /// Shuts down the reading side, the writing side, or both; shutting
-    /// down the writing side passes the end on to the stream.
+    /// Shuts down the reading side, the writing side, or both.
+    ///
+    /// A stream through Tor cannot pass on the end of what the application
+    /// writes, so shutting down the writing side tells the far end nothing;
+    /// the stream ends once the socket is closed in full. On Unix, after
+    /// shutting down the writing side, the socket still reads what the far
+    /// end sends. On Windows the crate's end cannot tell a shutdown from a
+    /// close, so shutting down the writing side ends the stream.
     ///
     /// # Errors
     ///
@@ -758,14 +766,38 @@ impl From<SystemSocket> for std::os::windows::io::OwnedSocket {
     }
 }
 
+/// The crate's end of a system socket, on its runtime.
+#[cfg(unix)]
+pub(crate) type SystemEnd = tokio::net::UnixStream;
+
+/// The crate's end of a system socket, on its runtime.
+#[cfg(not(unix))]
+pub(crate) type SystemEnd = TcpStream;
+
+/// A second handle on the crate's end of a system socket, registered on
+/// its own, on which the carrying task waits for the application's end to
+/// close without disturbing the readiness the reads and writes rely on.
+#[cfg(unix)]
+pub(crate) type SystemWatch = tokio::net::UnixStream;
+
+/// Nothing: a connection on loopback cannot tell a half-close from a
+/// close, so there is nothing to watch for.
+#[cfg(not(unix))]
+pub(crate) type SystemWatch = ();
+
 /// Creates the two ends of a system socket for a stream: a Unix socket pair, which
 /// has no address and reaches nothing else. The first end is the
 /// application's, as the system's own socket; the second is the crate's,
-/// on its runtime.
+/// on its runtime, and the third a second handle on it, to watch.
 #[cfg(unix)]
-pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, tokio::net::UnixStream)> {
+pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, SystemEnd, SystemWatch)> {
     let (theirs, ours) = std::os::unix::net::UnixStream::pair()?;
-    Ok((SystemSocket(theirs), unix_stream_of(ours)?))
+    let watch = ours.try_clone()?;
+    Ok((
+        SystemSocket(theirs),
+        unix_stream_of(ours)?,
+        unix_stream_of(watch)?,
+    ))
 }
 
 /// Creates the two ends of a system socket for a stream where the system has no
@@ -774,9 +806,9 @@ pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, tokio::net:
 /// accepted connection is checked to be the one just made, so no other
 /// process that reached the port first takes its place. The first end is
 /// the application's, as the system's own socket; the second is the
-/// crate's, on its runtime.
+/// crate's, on its runtime; the third is nothing to watch.
 #[cfg(not(unix))]
-pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, TcpStream)> {
+pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, SystemEnd, SystemWatch)> {
     #[expect(
         clippy::disallowed_methods,
         reason = "a listener on loopback for one connection of its own, a system socket's"
@@ -799,7 +831,7 @@ pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, TcpStream)>
             "another connection reached the system socket's port first",
         ));
     }
-    Ok((SystemSocket(theirs), tcp_stream_of(ours)?))
+    Ok((SystemSocket(theirs), tcp_stream_of(ours)?, ()))
 }
 
 /// Creates an anonymous pipe, which reaches nothing but its own ends.

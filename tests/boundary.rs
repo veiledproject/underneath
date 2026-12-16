@@ -1890,7 +1890,8 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
 }
 
 /// A stream handed over as a socket of the system's own carries what the
-/// stream carries, both ways, and passes each side's end on.
+/// stream carries, both ways. A direct stream passes the application's
+/// half-close on, and the far end's end reaches the application.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_carries_both_ways_through_a_system_socket() {
     use std::io::{Read as _, Write as _};
@@ -1916,6 +1917,27 @@ async fn a_stream_carries_both_ways_through_a_system_socket() {
     accepted.write_all(b"and back").await.unwrap();
     accepted.shutdown().await.unwrap();
     assert_eq!(written.await.unwrap(), "and back");
+}
+
+/// When the application closes its system socket and the far end stays
+/// silent, the stream is closed within a bounded time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_system_socket_closes_its_stream() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (session, _) = session(Config::new("test"));
+    let net = session.net();
+    let listener = TcpListener::bind(&net, "127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stream = TcpStream::connect(&net, address).await.unwrap();
+    let (mut accepted, _) = listener.accept().await.unwrap();
+    drop(underneath::io::system_socket(stream).unwrap());
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), accepted.read(&mut byte))
+        .await
+        .expect("the stream stayed open")
+        .unwrap();
+    assert_eq!(read, 0);
 }
 
 /// What the options for a host can get wrong is a mistake in the

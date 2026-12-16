@@ -574,7 +574,15 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   stream through Tor into a socket the system made, for code that needs a
   descriptor or a handle: OpenSSL's `SSL_set_fd`, Python's `ssl`, Go's
   netpoller, SwiftNIO. A task on the crate's runtime carries the data
-  between them until both ends close. The `SystemSocket` it returns has
+  between them. A stream through Tor cannot pass a half-close on, so the
+  task ends, and closes the stream, once the application closes its
+  socket in full, even when the far end stays silent. On Unix the
+  application may shut down its writing side and still read the answer;
+  on Windows the crate cannot tell that shutdown from a close, so it ends
+  the stream. A failure of the stream reaches the application only as its
+  socket closing. On Unix a write to a socket whose other end is closed
+  raises `SIGPIPE`: Rust programs ignore it, and a host in C that takes
+  the socket should ignore it too. The `SystemSocket` it returns has
   the same methods everywhere, and gives its descriptor through the
   system's own traits. On Unix it is one end of a socket pair, with no
   address; on Windows a connection on loopback, to a listener that lives
