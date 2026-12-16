@@ -249,12 +249,24 @@ impl Held {
         let mut stopped = std::pin::pin!(self.stopped());
         let mut work = std::pin::pin!(work);
         let tokio = &self.tokio;
+        let hold = &self.hold;
         std::future::poll_fn(move |cx| {
             if let Poll::Ready(why) = stopped.as_mut().poll(cx) {
                 return Poll::Ready(Err(Error::new(why)));
             }
             let _entered = tokio.enter();
-            work.as_mut().poll(cx)
+            match work.as_mut().poll(cx) {
+                // The end aborts the client's tasks before it signals, so
+                // the work can fail of the end before the signal arrives:
+                // the end, not that failure, is why it stopped.
+                Poll::Ready(Err(_)) if hold.lacking.load(Ordering::SeqCst) => {
+                    Poll::Ready(Err(Error::new(ErrorKind::Obsolete)))
+                }
+                Poll::Ready(Err(_)) if hold.ended.load(Ordering::SeqCst) => {
+                    Poll::Ready(Err(Error::new(ErrorKind::Stopped)))
+                }
+                other => other,
+            }
         })
         .await
     }
@@ -521,6 +533,38 @@ mod tests {
             assert_eq!(Arc::strong_count(&alive), 1, "a task outlived the client");
             assert_eq!(held.running(), 0);
         }
+    }
+
+    /// Work that fails because the client was ended reports the end, even
+    /// when the failure arrives before the end's signal: the end aborts the
+    /// client's tasks first, and only then signals.
+    #[tokio::test(flavor = "current_thread")]
+    async fn work_failed_by_the_end_reports_the_end() {
+        let failing = || async { Err::<(), _>(Error::new(ErrorKind::TorUnreachable)) };
+        let held = Held::on(tokio::runtime::Handle::current()).unwrap();
+        // A failure of its own, while the client runs, is kept.
+        assert_eq!(
+            held.unless_stopped(failing()).await.unwrap_err().kind(),
+            ErrorKind::TorUnreachable
+        );
+        // Between the end's abort and its signal.
+        held.hold.ended.store(true, Ordering::SeqCst);
+        assert_eq!(
+            held.unless_stopped(failing()).await.unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
+        // A network that requires what the build lacks is the reason, too.
+        held.hold.lacking.store(true, Ordering::SeqCst);
+        assert_eq!(
+            held.unless_stopped(failing()).await.unwrap_err().kind(),
+            ErrorKind::Obsolete
+        );
+        // Work that succeeds keeps its value.
+        assert!(
+            held.unless_stopped(async { Ok::<_, Error>(7) })
+                .await
+                .is_ok()
+        );
     }
 
     /// Code waiting on Arti for the application is told when the client
