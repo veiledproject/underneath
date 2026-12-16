@@ -132,15 +132,18 @@ fn lock_within(file: &File) -> io::Result<()> {
 
 /// Holds the state's folder, creating it if it is missing: another run that
 /// found it empty may have removed it.
+///
+/// Only a failure that a run ending a moment ago can cause is tried again;
+/// any other, such as a wait for the lock that timed out, is returned at
+/// once, so no call waits longer than [`LONGEST_WAIT`] for the lock.
 pub(super) fn hold(folder: &Path) -> io::Result<Held> {
     let mut last = None;
     for attempt in 0_u64..8 {
         super::state_folder(folder)?;
         match hold_existing(folder) {
             Ok(held) => return Ok(held),
-            // Removed by a run that ended a moment ago. On Windows, that
-            // run may still have the lock open exclusively, briefly.
-            Err(error) => last = Some(error),
+            Err(error) if passing(&error) => last = Some(error),
+            Err(error) => return Err(error),
         }
         #[cfg(windows)]
         std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
@@ -148,6 +151,21 @@ pub(super) fn hold(folder: &Path) -> io::Result<Held> {
         let _ = attempt;
     }
     Err(last.unwrap_or_else(|| io::Error::other("the state's folder cannot be held")))
+}
+
+/// Returns whether `error`, from holding a folder that was just there, can
+/// come from a run that ended a moment ago: the folder was removed, or on
+/// Windows its lock is still open exclusively, or about to be removed, by
+/// that run.
+fn passing(error: &io::Error) -> bool {
+    /// Windows' `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+    const SHARING: [i32; 2] = [32, 33];
+    error.kind() == io::ErrorKind::NotFound
+        || (cfg!(windows)
+            && (error.kind() == io::ErrorKind::PermissionDenied
+                || error
+                    .raw_os_error()
+                    .is_some_and(|code| SHARING.contains(&code))))
 }
 
 /// Holds the existing state's folder, waiting for any run that holds it to
@@ -266,4 +284,22 @@ mod windows {
     pub(super) const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     pub(super) const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     pub(super) const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder removed a moment ago is held on the next try; a wait that
+    /// timed out is not tried again, or the wait would start over.
+    #[test]
+    fn only_what_a_run_ending_causes_is_tried_again() {
+        assert!(passing(&io::ErrorKind::NotFound.into()));
+        assert!(!passing(&io::ErrorKind::TimedOut.into()));
+        assert!(!passing(&io::ErrorKind::InvalidData.into()));
+        assert_eq!(
+            passing(&io::ErrorKind::PermissionDenied.into()),
+            cfg!(windows)
+        );
+    }
 }
