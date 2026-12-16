@@ -119,15 +119,18 @@ impl Config {
     /// The application's name keeps its state and working folders apart
     /// from those of every other application, and is part of the key the
     /// state is sealed with. It is also the name of the state's folder in
-    /// the user's cache folder, so it should be the application's own name,
-    /// in lower case. It must be a plain file name on every system: letters,
+    /// the user's cache folder, so it should be the application's own name.
+    /// It is folded to lower case, so `MyApp` and `myapp` are one
+    /// application on every system, as they would be on a file system that
+    /// ignores case, such as macOS's and Windows'. It must be a plain file
+    /// name on every system: letters,
     /// digits, `-`, `_` and `.`, at most 64 bytes, not starting or ending
     /// with a dot, and not a name Windows reserves for a device, such as
     /// `con`, `nul` or `com1`, with any extension. With any other name
     /// [`Session::new`](crate::Session::new) fails, and says why.
     pub fn new(application: &str) -> Self {
         Self {
-            application: application.to_owned(),
+            application: application.to_ascii_lowercase(),
             keep: Keep::default(),
             state_folder: None,
             working_folder: None,

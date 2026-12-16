@@ -683,7 +683,8 @@ impl Drop for Store {
 }
 
 /// Deletes the state that `application` keeps, including the onion keys
-/// kept with it, and its folder, without creating either.
+/// kept with it, and its folder, without creating either. The name is
+/// folded to lower case, as [`Config::new`](crate::Config::new) folds it.
 ///
 /// Each file is overwritten before it is removed, as are the files a run
 /// that ended while writing one left. This keeps their contents from being
@@ -721,6 +722,9 @@ impl Drop for Store {
 /// removed. If no folder is known on the system, nothing is kept and there
 /// is nothing to purge.
 pub fn purge(application: &str) -> std::io::Result<()> {
+    // Folded as `Config::new` folds it, so the name purges what a session
+    // of that name kept, in any case.
+    let application = &application.to_ascii_lowercase();
     check_application(application)?;
     match location(application, None) {
         Some(folder) => wipe_folder(&folder),
@@ -728,7 +732,8 @@ pub fn purge(application: &str) -> std::io::Result<()> {
     }
 }
 
-/// Deletes the state that `application` keeps in `folder`, as
+/// Deletes the state that `application`, folded to lower case as
+/// [`Config::new`](crate::Config::new) folds it, keeps in `folder`, as
 /// [`Config::state_folder`](crate::Config::state_folder) names it,
 /// including the onion keys kept with it, and the application's folder
 /// inside `folder`, but not `folder` itself.
@@ -749,6 +754,7 @@ pub fn purge(application: &str) -> std::io::Result<()> {
 /// `folder` is not named by a full path on this machine, as
 /// [`Config::state_folder`](crate::Config::state_folder) requires.
 pub fn purge_in(folder: impl AsRef<Path>, application: &str) -> std::io::Result<()> {
+    let application = &application.to_ascii_lowercase();
     check_application(application)?;
     let folder = folder.as_ref();
     if !crate::names::names_a_local_file(folder) {

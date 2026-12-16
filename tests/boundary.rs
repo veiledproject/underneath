@@ -2016,3 +2016,29 @@ fn a_kept_onion_key_opens_for_its_identity_wherever_it_is_copied() {
     assert!(!from.exists() && !to.exists());
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// An application's name is folded to lower case, so names that differ
+/// only in case are one application on every system, whatever its file
+/// system does with case.
+#[test]
+fn names_that_differ_only_in_case_are_one_application() {
+    let base = std::env::temp_dir().join(format!("underneath-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base).unwrap();
+    let keep = |name: &str| {
+        let session = Session::new(Config::new(name).state_folder(&base)).unwrap();
+        session
+            .keep_onion_key("service")
+            .unwrap()
+            .address()
+            .to_owned()
+    };
+    let first = keep("MyApp");
+    assert_eq!(keep("myapp"), first);
+    assert_eq!(keep("MYAPP"), first);
+    assert!(base.join("myapp").is_dir());
+    assert!(!base.join("MyApp").exists() || cfg!(any(target_os = "macos", windows)));
+    underneath::purge_in(&base, "MyApp").unwrap();
+    assert!(!base.join("myapp").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -55,6 +55,13 @@ follows Underneath's pin, as the guide's Building section says.
   Windows on x86_64 and arm64, Linux with musl, and armv7, ppc64le and
   the big-endian s390x under emulation.
 
+### Changed
+
+- The application's name is folded to lower case in `Config::new`,
+  `purge` and `purge_in`, so names that differ only in case are one
+  application on every system, as a file system that ignores case would
+  make them.
+
 ## [0.1.0] - 2026-12-16
 
 The first release.
