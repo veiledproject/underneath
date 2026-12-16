@@ -21,7 +21,7 @@ const USAGE: &str = "\
 Usage: cargo xtask <task>
 
 Tasks:
-  ci              Run every check a change must pass: formatting, clippy for the
+  ci [part]       Run every check a change must pass: formatting, clippy for the
                   profile that is tested and the one that ships, the tests, with
                   and without the optional features, a build with the oldest
                   Rust the crate supports, with and without them, clippy for
@@ -30,7 +30,11 @@ Tasks:
                   programs in checks/standalone and the crate's examples name no
                   tokio and the programs do not depend on it, cargo-deny, that the
                   mirror below was reviewed against the tokio and the Rust that are
-                  built, and the mirror itself
+                  built, and the mirror itself. With `platform`, only what can
+                  differ from one system to another: clippy, the documentation
+                  and the tests, with and without the optional features. With
+                  `shared`, the rest, whose result is the same on every system,
+                  which CI runs on one
   network-audit   Check dependencies' network calls, their reads of proxy settings and
                   of the TLS key log's file, the programs they run, and the values
                   they record for the metrics crate, with every feature on, against
@@ -115,92 +119,128 @@ enum Step {
     Mirror,
 }
 
-/// The checks that `cargo xtask ci` runs, in order, on every system.
-const CI_STEPS: &[Step] = &[
-    Step::Cargo(&["fmt", "--all", "--check"]),
-    Step::Cargo(&[
-        "clippy",
-        "--workspace",
-        "--all-targets",
-        "--locked",
-        "--",
-        "--deny",
-        "warnings",
-    ]),
+/// Which part of `cargo xtask ci` a step belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// A check whose result can differ from one system to another, through
+    /// code compiled for one system only: CI runs it on every system.
+    Platform,
+    /// A check whose result is the same on every system, such as the
+    /// formatting, the oldest Rust or the dependencies' licences: CI runs it
+    /// on one.
+    Shared,
+}
+
+/// The checks that `cargo xtask ci` runs, in order, each with its scope.
+const CI_STEPS: &[(Scope, Step)] = &[
+    (Scope::Shared, Step::Cargo(&["fmt", "--all", "--check"])),
+    (
+        Scope::Platform,
+        Step::Cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--locked",
+            "--",
+            "--deny",
+            "warnings",
+        ]),
+    ),
     // The release profile, which applications ship. Clippy sees only what
     // one build compiles, and the ban on direct calls must hold here too.
-    Step::Cargo(&[
-        "clippy",
-        "--workspace",
-        "--all-targets",
-        "--release",
-        "--locked",
-        "--",
-        "--deny",
-        "warnings",
-    ]),
-    Step::Cargo(&["test", "--workspace", "--locked"]),
-    Step::OldestRust,
-    Step::Cargo(&["doc", "--workspace", "--no-deps", "--locked"]),
+    (
+        Scope::Shared,
+        Step::Cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--release",
+            "--locked",
+            "--",
+            "--deny",
+            "warnings",
+        ]),
+    ),
+    (
+        Scope::Platform,
+        Step::Cargo(&["test", "--workspace", "--locked"]),
+    ),
+    (Scope::Shared, Step::OldestRust),
+    (
+        Scope::Platform,
+        Step::Cargo(&["doc", "--workspace", "--no-deps", "--locked"]),
+    ),
     // Without the default features, which take the attribute macros away:
     // the documentation and its examples hold without them.
-    Step::Cargo(&[
-        "doc",
-        "--package",
-        "underneath",
-        "--no-deps",
-        "--no-default-features",
-        "--locked",
-    ]),
-    Step::Cargo(&[
-        "test",
-        "--package",
-        "underneath",
-        "--doc",
-        "--no-default-features",
-        "--locked",
-    ]),
+    (
+        Scope::Shared,
+        Step::Cargo(&[
+            "doc",
+            "--package",
+            "underneath",
+            "--no-deps",
+            "--no-default-features",
+            "--locked",
+        ]),
+    ),
+    (
+        Scope::Shared,
+        Step::Cargo(&[
+            "test",
+            "--package",
+            "underneath",
+            "--doc",
+            "--no-default-features",
+            "--locked",
+        ]),
+    ),
     // The optional features: the lab's private network, and proof of work
     // for onion addresses.
-    Step::Cargo(&[
-        "clippy",
-        "--package",
-        "underneath",
-        "--all-targets",
-        "--features",
-        "private-network,proof-of-work",
-        "--locked",
-        "--",
-        "--deny",
-        "warnings",
-    ]),
+    (
+        Scope::Platform,
+        Step::Cargo(&[
+            "clippy",
+            "--package",
+            "underneath",
+            "--all-targets",
+            "--features",
+            "private-network,proof-of-work",
+            "--locked",
+            "--",
+            "--deny",
+            "warnings",
+        ]),
+    ),
     // The library's tests, and the start of the Tor client in every host
     // runtime, which needs a private network to reach nothing.
-    Step::Cargo(&[
-        "test",
-        "--package",
-        "underneath",
-        "--lib",
-        "--test",
-        "host_runtime",
-        "--features",
-        "private-network,proof-of-work",
-        "--locked",
-    ]),
-    Step::Windows,
-    Step::ArtiBoundary,
-    Step::Standalone,
-    Step::NoTokio,
-    Step::MirrorReviewed,
-    Step::Cargo(&["deny", "check"]),
-    Step::NetworkAudit,
+    (
+        Scope::Platform,
+        Step::Cargo(&[
+            "test",
+            "--package",
+            "underneath",
+            "--lib",
+            "--test",
+            "host_runtime",
+            "--features",
+            "private-network,proof-of-work",
+            "--locked",
+        ]),
+    ),
+    (Scope::Shared, Step::Windows),
+    (Scope::Shared, Step::ArtiBoundary),
+    (Scope::Shared, Step::Standalone),
+    (Scope::Shared, Step::NoTokio),
+    (Scope::Shared, Step::MirrorReviewed),
+    (Scope::Shared, Step::Cargo(&["deny", "check"])),
+    (Scope::Shared, Step::NetworkAudit),
     // Last, since it builds tokio's documentation.
-    Step::Mirror,
+    (Scope::Shared, Step::Mirror),
 ];
 
 fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
-        Some("ci") => ci(),
+        Some("ci") => ci(std::env::args().nth(2).as_deref()),
         Some("network-audit") => network_audit::run(
             &workspace(),
             std::env::args().nth(2).as_deref() == Some("--print"),
@@ -467,9 +507,24 @@ fn oldest_rust_builds(workspace: &Path) -> Result<(), String> {
         .env("CARGO_TARGET_DIR", &target))
 }
 
-fn ci() -> Result<(), String> {
+/// `cargo xtask ci [platform|shared]`: the steps of `scope`, or all of
+/// them.
+fn ci(scope: Option<&str>) -> Result<(), String> {
+    let only = match scope {
+        None => None,
+        Some("platform") => Some(Scope::Platform),
+        Some("shared") => Some(Scope::Shared),
+        Some(other) => {
+            return Err(format!(
+                "no part of ci is named {other}: platform or shared"
+            ));
+        }
+    };
     let workspace = workspace();
-    for step in CI_STEPS {
+    for (scope, step) in CI_STEPS {
+        if only.is_some_and(|only| only != *scope) {
+            continue;
+        }
         match step {
             Step::Cargo(args) => {
                 // The tests are the steps that link.

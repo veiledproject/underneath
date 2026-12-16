@@ -21,6 +21,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line tables are all a failing test's backtrace needs, and keep the
+  # builds and their cache small. The container passes them on.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # A build that starts from a cache gains nothing from incremental
+  # compilation, whose files would only fill the cache.
+  CARGO_INCREMENTAL: 0
 
 jobs:
   proof:
@@ -33,4 +40,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The container's downloads and builds, in a folder the cache keeps,
+      # by the lock file, the toolchain and the image. Only `main` saves.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: proof-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
+          restore-keys: proof-${{ runner.arch }}-
       - run: cargo xtask proof
+        env:
+          UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
+      # The container writes as root, and some crates' files are readable by
+      # their owner alone: the runner's user takes the folder back to save
+      # it. A cache that is not saved is only a slower next run.
+      - if: github.ref == 'refs/heads/main'
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/container-cache"
+      - if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: proof-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}

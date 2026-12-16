@@ -107,6 +107,10 @@ const TARGET: &str = "/target";
 /// Where Cargo keeps the crates it downloads.
 const REGISTRY: &str = "/usr/local/cargo/registry";
 
+/// The variable that names a folder for the containers' downloads and
+/// builds, in place of Docker volumes.
+const CONTAINER_CACHE: &str = "UNDERNEATH_CONTAINER_CACHE";
+
 /// The Windows target that MinGW builds for.
 const MINGW_TARGET: &str = "x86_64-pc-windows-gnu";
 
@@ -473,7 +477,24 @@ fn prepare_image(workspace: &Path, image: &Image, check: &str) -> Result<(), Str
 /// ignore the signal a stopped `docker run` forwards and leave the
 /// container running. The variables that make a scenario print the Tor
 /// client's log are passed in when they are set, and otherwise not.
+///
+/// With `UNDERNEATH_CONTAINER_CACHE` set to a full path, the two are folders
+/// under it in place of volumes, `<check>/registry` and `<check>/target`, so
+/// that CI can keep them between runs as it keeps any folder.
 fn inside_image(workspace: &Path, image: &Image, check: &str) -> Vec<String> {
+    let (registry, target) = match std::env::var_os(CONTAINER_CACHE) {
+        Some(cache) if Path::new(&cache).is_absolute() => {
+            let folder = Path::new(&cache).join(check);
+            (
+                folder.join("registry").display().to_string(),
+                folder.join("target").display().to_string(),
+            )
+        }
+        _ => (
+            format!("underneath-{check}-registry"),
+            format!("underneath-{check}-target"),
+        ),
+    };
     let mut arguments = platform(image);
     arguments.extend([
         "--rm".to_owned(),
@@ -481,9 +502,9 @@ fn inside_image(workspace: &Path, image: &Image, check: &str) -> Vec<String> {
         "--volume".to_owned(),
         format!("{}:/src:ro", workspace.display()),
         "--volume".to_owned(),
-        format!("underneath-{check}-registry:{REGISTRY}"),
+        format!("{registry}:{REGISTRY}"),
         "--volume".to_owned(),
-        format!("underneath-{check}-target:{TARGET}"),
+        format!("{target}:{TARGET}"),
         "--workdir".to_owned(),
         "/src".to_owned(),
         "--env".to_owned(),
@@ -492,6 +513,15 @@ fn inside_image(workspace: &Path, image: &Image, check: &str) -> Vec<String> {
         "UNDERNEATH_PROOF_TRACE".to_owned(),
         "--env".to_owned(),
         "UNDERNEATH_LAB_TRACE".to_owned(),
+        // How much debug information a build keeps, and whether it is
+        // incremental, which CI turns down to keep its caches small and
+        // readable; unset, Cargo's defaults hold.
+        "--env".to_owned(),
+        "CARGO_INCREMENTAL".to_owned(),
+        "--env".to_owned(),
+        "CARGO_PROFILE_DEV_DEBUG".to_owned(),
+        "--env".to_owned(),
+        "CARGO_PROFILE_TEST_DEBUG".to_owned(),
     ]);
     arguments
 }

@@ -23,9 +23,20 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line tables are all a failing test's backtrace needs. Full debug
+  # information would make every build, and every cache, several times
+  # larger. The container checks pass these on.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # A build that starts from a cache gains nothing from incremental
+  # compilation, whose files would only fill the cache.
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  ci:
+  # What can differ from one system to another: clippy, the documentation
+  # and the tests, with and without the optional features, which hold code
+  # of their own for each system.
+  platform:
     name: ci (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -50,6 +61,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The dependencies' builds, kept by the lock file and the toolchain.
+      # Only `main` saves, so a branch or pull request reads its cache and
+      # never evicts it; a failed run on `main` saves what it built too.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - run: cargo xtask ci platform
+
+  # What is the same on every system, run once: the formatting, clippy for
+  # the release profile, the oldest Rust, the documentation without the
+  # default features, the boundaries, the standalone programs, cargo-deny,
+  # the network audit and the mirror of tokio::net.
+  shared:
+    name: ci (shared checks)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The oldest Rust the crate supports, as Cargo.toml's rust-version
       # names it, which `cargo xtask ci` also builds with.
       - name: Install the oldest supported Rust
@@ -62,8 +94,17 @@ jobs:
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny
+      # The oldest Rust and the mirror build in target folders of their own,
+      # which the cache keeps beside the main one.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo xtask ci
+        with:
+          workspaces: |
+            . -> target
+            . -> target/oldest-rust
+            . -> target/mirror
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - run: cargo xtask ci shared
 
   # Every offline test of the workspace on Linux with musl, in Alpine, on
   # each architecture's own runner.
@@ -79,7 +120,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The container's downloads and builds, in a folder the cache keeps,
+      # by the lock file, the toolchain and the image. Only `main` saves.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: musl-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
+          restore-keys: musl-${{ runner.arch }}-
       - run: cargo xtask musl
+        env:
+          UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
+      # The container writes as root, and some crates' files are readable by
+      # their owner alone: the runner's user takes the folder back to save
+      # it. A cache that is not saved is only a slower next run.
+      - if: github.ref == 'refs/heads/main'
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/container-cache"
+      - if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: musl-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
 
   # Builds and lints the workspace for Windows with MinGW-w64 in a
   # container, and runs the crate's tests under Wine, which the x86_64
@@ -92,4 +157,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The container's downloads and builds, in a folder the cache keeps,
+      # by the lock file, the toolchain and the image. Only `main` saves.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: mingw-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
+          restore-keys: mingw-${{ runner.arch }}-
       - run: cargo xtask mingw
+        env:
+          UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
+      # The container writes as root, and some crates' files are readable by
+      # their owner alone: the runner's user takes the folder back to save
+      # it. A cache that is not saved is only a slower next run.
+      - if: github.ref == 'refs/heads/main'
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/container-cache"
+      - if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: mingw-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}

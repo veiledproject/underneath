@@ -66,7 +66,7 @@ installed, and it fetches the advisory database.
 
 | Command | What it does | Needs |
 |---------|--------------|-------|
-| `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. It does not run `mingw`, `linux`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
+| `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. `cargo xtask ci platform` runs only what can differ from one system to another: clippy, the documentation and the tests, with and without the optional features; `cargo xtask ci shared` runs the rest, whose result is the same on every system. It does not run `mingw`, `linux`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
 | `cargo xtask arti-boundary` | Checks every Rust file in the workspace, under any `cfg`: Arti is used only in the crate's private `arti` module, which exposes none of Arti's items through a re-export or a type alias, and names Arti's runtime traits and types only in the listed files; every function outside it that returns `impl` or `dyn` is listed; sockets are opened only in the `direct` module, and named elsewhere only as the reviewed list in `xtask/src/sockets.rs` allows; no socket is created from another socket or from its file descriptor by a trait conversion outside that module; every call to a banned name outside it is on the reviewed list, by file, spelling and count; programs are run only from the reviewed files; the environment is read, by the crate and by its macro crate, only as the reviewed list in `xtask/src/environment.rs` allows, and never for a proxy, resolver or key-log variable; the lint against direct connections is silenced nowhere else, but on the module that holds tokio's or the standard library's side of a comparison test, and weakened by no manifest, cargo configuration, flag or macro; there is no other clippy configuration, and `clippy.toml` contains exactly the bans listed in `xtask/src/arti_boundary.rs`; `#![forbid(unsafe_code)]` is in the crate root; no code is under a `cfg` of clippy, rustfmt, miri, `debug_assertions` or `overflow_checks`; there is no `#[path]` except a test's path to its own support folder, and no `include!`; no socket crate is a direct dependency, none is renamed, and nothing is patched or replaced. | |
 | `cargo xtask standalone` | Checks that the crate stands on its own: no document or comment presents it as a version of another library; its manifest takes nothing from the workspace, by path or from a repository, except its companion crate `underneath-macros`, which it must take by its path and at exactly its own version, and requires exactly the release of each Arti crate that the lock file holds; the companion crate's manifest takes nothing from the workspace at all; the parts of arti-client that the crate copies or relies on are unchanged in the arti-client being built, by a digest of each (a change to the crate's own copy is for review, not for this check); its build without optional features contains no copyleft crate except the one listed, `option-ext`; and both container images name the Rust release the repository is built with, pinned by a digest in the right form (the image itself is not fetched to compare). | |
 | `cargo xtask mirror` | Builds the rustdoc JSON of the crate and of the tokio in `Cargo.lock`, with the features the workspace's build resolves, into `target/mirror`, and compares `underneath::net` with `tokio::net` item by item: paths, kinds, the methods of each type with their signatures, and trait implementations. Signatures are compared as written, by the last segment of each path, without lifetimes, and a generic parameter counts the same as `impl Trait` in its place; the first two layers of tests catch what that leaves out. It fails on any difference not on the reviewed list in `xtask/src/mirror.rs`, each with its reason, and on a listed difference that no longer occurs. It compares the items of Unix, and is skipped on Windows, whose named pipes it does not cover; `UnixDatagram`, which tokio's documentation hides, is not compared. The standard library's documentation is not available as JSON, so `blocking` is held to `std::net` by the tests alone. It needs no network beyond what cargo resolves. | |
@@ -127,10 +127,17 @@ by digest.
 A scenario that names a public address fails if that address belongs to a
 relay, because a direct connection there would look like one of Tor's.
 
-**GitHub.** `.github/workflows/ci.yml` runs `cargo xtask ci` on Linux
-(x86_64 and arm64), macOS (arm64) and Windows, each on the newest image
-GitHub offers, named rather than taken as `-latest`, and
-`cargo xtask mingw` on Linux. `lab.yml` runs the lab on every push to a
+**GitHub.** `.github/workflows/ci.yml` runs `cargo xtask ci platform` on
+Linux, macOS and Windows, each on x86_64 and arm64 and on the newest image
+GitHub offers, named rather than taken as `-latest`; `cargo xtask ci
+shared` once, on Linux; and `cargo xtask musl` and `cargo xtask mingw` on
+Linux. The dependencies' builds are cached by the lock file and the
+toolchain, and only runs on `main` save, so a branch or pull request
+reads the cache and never evicts it. The container checks keep their
+downloads and builds in the folder that `UNDERNEATH_CONTAINER_CACHE` names,
+in place of Docker volumes, so that CI can cache them too. CI builds with
+line tables only for debug information and without incremental
+compilation, which keeps builds and caches small. `lab.yml` runs the lab on every push to a
 branch and every pull request. Both can also be run by hand from the
 Actions tab. `proof.yml` runs the live proof nightly
 and on demand, since the live Tor network sometimes fails on its own.
