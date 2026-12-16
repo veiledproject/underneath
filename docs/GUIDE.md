@@ -1301,11 +1301,30 @@ It is tested on every platform below, and supported on those alone:
 
 | System | Architectures | How it is tested |
 |---|---|---|
-| Linux, glibc | x86_64, arm64 | every check, on a machine of each |
-| Linux, musl | x86_64, arm64 | every offline test, in Alpine, on a machine of each |
-| Linux, glibc | armv7, ppc64le, s390x | every offline test, under emulation, nightly and before each release |
-| macOS | arm64, x86_64 | every check, on a machine of each |
-| Windows | x86_64, arm64 | every check, on a machine of each |
+| Linux, glibc | x86_64, arm64 | the platform checks, on a machine of each; the shared checks, on x86_64 |
+| Linux, musl | x86_64, arm64 | the offline tests of the workspace, with every feature and SQLite built in, in Alpine, on a machine of each |
+| Linux, glibc | armv7, ppc64le, s390x | the crate's offline tests with SQLite built in, under emulation, nightly and before each release, except the few the emulator cannot run |
+| macOS | arm64, x86_64 | the platform checks, on a machine of each |
+| Windows | x86_64, arm64 | the platform checks, on a machine of each, with SQLite built in; on x86_64, also built and linted with MinGW-w64 and tested under Wine |
+
+The platform checks are those whose result can differ from one system to
+another, because code is compiled for one system only: clippy, the
+documentation and the tests of the workspace with the default features,
+and clippy, the library's tests and the tests of host runtimes with the
+optional features. The shared checks run once, on Linux on x86_64: the
+formatting, clippy for the release profile, the build with the oldest
+supported Rust, the documentation and its examples without the default
+features, the checks of the crate's boundaries and dependencies, the
+network audit, and the comparison of `net` with `tokio::net`, whose
+reviewed differences are Unix's. The oldest Rust, the release profile and
+the documentation without the default features are therefore checked for
+Linux alone.
+
+Under emulation, four tests are skipped, each for a gap of QEMU's user
+mode, and each runs on the native machines: two read back a socket's
+read timeout, which QEMU does not report, and two bind a socket to an
+interface, which QEMU does not implement. The proof and the lab, which
+run in a container, run on Linux on x86_64 alone.
 
 s390x is big-endian, the only one of them, so a mistake in byte order
 shows there. Other systems may build it, but nothing shows that it works

@@ -66,15 +66,15 @@ installed, and it fetches the advisory database.
 
 | Command | What it does | Needs |
 |---------|--------------|-------|
-| `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. `cargo xtask ci platform` runs only what can differ from one system to another: clippy, the documentation and the tests, with and without the optional features; `cargo xtask ci shared` runs the rest, whose result is the same on every system. It does not run `mingw`, `linux`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
+| `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. `cargo xtask ci platform` runs only what can differ from one system to another: clippy, the documentation and the tests, with and without the optional features; `cargo xtask ci shared` runs the rest, whose result is the same on every system. It does not run `mingw`, `linux`, `musl`, `emulated`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
 | `cargo xtask arti-boundary` | Checks every Rust file in the workspace, under any `cfg`: Arti is used only in the crate's private `arti` module, which exposes none of Arti's items through a re-export or a type alias, and names Arti's runtime traits and types only in the listed files; every function outside it that returns `impl` or `dyn` is listed; sockets are opened only in the `direct` module, and named elsewhere only as the reviewed list in `xtask/src/sockets.rs` allows; no socket is created from another socket or from its file descriptor by a trait conversion outside that module; every call to a banned name outside it is on the reviewed list, by file, spelling and count; programs are run only from the reviewed files; the environment is read, by the crate and by its macro crate, only as the reviewed list in `xtask/src/environment.rs` allows, and never for a proxy, resolver or key-log variable; the lint against direct connections is silenced nowhere else, but on the module that holds tokio's or the standard library's side of a comparison test, and weakened by no manifest, cargo configuration, flag or macro; there is no other clippy configuration, and `clippy.toml` contains exactly the bans listed in `xtask/src/arti_boundary.rs`; `#![forbid(unsafe_code)]` is in the crate root; no code is under a `cfg` of clippy, rustfmt, miri, `debug_assertions` or `overflow_checks`; there is no `#[path]` except a test's path to its own support folder, and no `include!`; no socket crate is a direct dependency, none is renamed, and nothing is patched or replaced. | |
-| `cargo xtask standalone` | Checks that the crate stands on its own: no document or comment presents it as a version of another library; its manifest takes nothing from the workspace, by path or from a repository, except its companion crate `underneath-macros`, which it must take by its path and at exactly its own version, and requires exactly the release of each Arti crate that the lock file holds; the companion crate's manifest takes nothing from the workspace at all; the parts of arti-client that the crate copies or relies on are unchanged in the arti-client being built, by a digest of each (a change to the crate's own copy is for review, not for this check); its build without optional features contains no copyleft crate except the one listed, `option-ext`; and both container images name the Rust release the repository is built with, pinned by a digest in the right form (the image itself is not fetched to compare). | |
+| `cargo xtask standalone` | Checks that the crate stands on its own: no document or comment presents it as a version of another library; its manifest takes nothing from the workspace, by path or from a repository, except its companion crate `underneath-macros`, which it must take by its path and at exactly its own version, and requires exactly the release of each Arti crate that the lock file holds; the companion crate's manifest takes nothing from the workspace at all; the parts of arti-client that the crate copies or relies on are unchanged in the arti-client being built, by a digest of each (a change to the crate's own copy is for review, not for this check); its build without optional features contains no copyleft crate except the one listed, `option-ext`; and the four container images, of `container/`, `xtask/mingw/`, `xtask/musl/` and `xtask/emulated/`, name the Rust release the repository is built with, pinned by a digest in the right form (the image itself is not fetched to compare). | |
 | `cargo xtask mirror` | Builds the rustdoc JSON of the crate and of the tokio in `Cargo.lock`, with the features the workspace's build resolves, into `target/mirror`, and compares `underneath::net` with `tokio::net` item by item: paths, kinds, the methods of each type with their signatures, and trait implementations. Signatures are compared as written, by the last segment of each path, without lifetimes, and a generic parameter counts the same as `impl Trait` in its place; the first two layers of tests catch what that leaves out. It fails on any difference not on the reviewed list in `xtask/src/mirror.rs`, each with its reason, and on a listed difference that no longer occurs. It compares the items of Unix, and is skipped on Windows, whose named pipes it does not cover; `UnixDatagram`, which tokio's documentation hides, is not compared. The standard library's documentation is not available as JSON, so `blocking` is held to `std::net` by the tests alone. It needs no network beyond what cargo resolves. | |
 | `cargo xtask network-audit` | Counts the network calls in every dependency's Rust source, for every platform and with every feature enabled, their reads of proxy settings and of the TLS key log file, and, listed separately, the programs they run and the values they record for the `metrics` crate, against the reviewed list in `xtask/network-surface.txt`, by file and count. It is an inventory of known spellings, in the versions of the lock file: it cannot see into C code or macro expansions, and a call in a spelling it does not know is not counted. A source file it cannot read fails it. | |
 | `cargo xtask mingw` | Lints and builds the workspace for Windows with MinGW-w64 in a container, and runs the tests under Wine where Docker runs on x86_64 itself. Where Docker emulates x86_64, as under Rosetta, the tests are built but not run, because Rosetta cannot run the threads Wine starts; elsewhere they are built only. Wine is not Windows: the Windows job on GitHub is the real check. | Docker |
 | `cargo xtask proof [name]` | Traces the crate's network activity through the live Tor network, in its container, and fails on anything that leaves outside Tor, on anything it cannot parse, and on anything a run leaves behind. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker, the network |
 | `cargo xtask musl` | Runs every offline test of the workspace, with every feature and SQLite compiled in, on Linux with musl in an Alpine container with no network, on the machine's own architecture. | Docker |
-| `cargo xtask emulated [target]` | Builds the crate's tests for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. s390x is big-endian. Emulation is several times slower; GitHub runs it nightly and before every release. | Docker |
+| `cargo xtask emulated [target]` | Builds the crate's tests, with SQLite compiled in, for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. It skips the tests listed in `xtask/src/linux.rs`, each by its full path and for a gap of QEMU's user mode, and a unit test of xtask fails when one of them no longer names a test. s390x is big-endian. Emulation is several times slower; GitHub runs it nightly and before every release. | Docker |
 | `cargo xtask linux` | Runs every offline test of the workspace, with every feature, on Linux in the crate's container, which has no network access, so what is Linux's own (abstract Unix names, Multipath TCP, binding to a device) runs on any machine. | Docker |
 | `cargo xtask package` | Packages both crates as crates.io receives them, unpacks them in a temporary folder, and runs the unpacked crate's unit tests, documentation examples and documentation build against the unpacked `underneath-macros`, then a small program that depends on it. A file the package leaves out, or a dependency Cargo rewrites as it packages, fails here rather than on crates.io. | |
 | `cargo xtask release-check <tag>` | Fails unless the tag can be released: `v` and the crate's version, `underneath-macros` at the same version and required at exactly it, neither manifest keeping the crate from being published, and a changelog entry for the version with its date. | |
@@ -90,15 +90,15 @@ of the proof or the lab prints the Tor client's log, from the debug
 level up, and a failing scenario shows it:
 `UNDERNEATH_LAB_TRACE=1 cargo xtask lab exits`.
 
-**Containers.** `proof`, `lab` and `mingw` mount the checkout read-only
-at `/src`, so nothing a container runs, including a build script or a
-test running as root, can change it. Downloaded crates and build output
-are kept in separate Docker volumes for each check
-(`underneath-proof-registry`, `underneath-lab-target` and so on), not
-under the checkout's `target/`, so the proof, whose container has network
-access, shares nothing with the lab, which has none. Both images are
-Rust's official image for the release `rust-toolchain.toml` names, pinned
-by digest.
+**Containers.** `proof`, `lab`, `linux`, `mingw`, `musl` and `emulated`
+mount the checkout read-only at `/src`, so nothing a container runs,
+including a build script or a test running as root, can change it.
+Downloaded crates and build output are kept in separate Docker volumes
+for each check (`underneath-proof-registry`, `underneath-lab-target` and
+so on), not under the checkout's `target/`, so the proof, whose container
+has network access, shares nothing with the lab, which has none. All four
+images are Rust's official image for the release `rust-toolchain.toml`
+names, pinned by digest: the plain one, and the Alpine one for musl.
 
 **What a trace fails on.** A scenario in the proof or the lab fails on:
 
@@ -131,13 +131,15 @@ relay, because a direct connection there would look like one of Tor's.
 Linux, macOS and Windows, each on x86_64 and arm64 and on the newest image
 GitHub offers, named rather than taken as `-latest`; `cargo xtask ci
 shared` once, on Linux; and `cargo xtask musl` and `cargo xtask mingw` on
-Linux. The dependencies' builds are cached by the lock file and the
-toolchain, and only runs on `main` save, so a branch or pull request
-reads the cache and never evicts it. The container checks keep their
-downloads and builds in the folder that `UNDERNEATH_CONTAINER_CACHE` names,
-in place of Docker volumes, so that CI can cache them too. CI builds with
-line tables only for debug information and without incremental
-compilation, which keeps builds and caches small. Before a container check,
+Linux. `emulated.yml` runs `cargo xtask emulated` for each of its
+targets nightly and on demand. The dependencies' builds are cached by the
+lock file and the toolchain, and only runs on `main` save, so a branch or
+pull request reads the cache and never evicts it. The container checks
+keep their downloads and builds in the folder that
+`UNDERNEATH_CONTAINER_CACHE` names, in place of Docker volumes, so that CI
+can cache them too; a cache made with another toolchain or image is not
+restored. CI builds with line tables only for debug information and
+without incremental compilation, which keeps builds and caches small. Before a container check,
 `.github/actions/docker-mirror` has the runner's Docker pull Docker Hub's
 images through Google's mirror, `mirror.gcr.io`, first; every image is
 pinned by digest, so it is the same image either way. `lab.yml` runs the lab on every push to a
@@ -180,9 +182,9 @@ create, move or delete a tag.
    `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 The workflow then checks the tag again, and that it is on `main`; runs
-`ci.yml` on every system, the lab and the live proof on the tagged commit,
-and `cargo xtask package`; publishes both crates to crates.io, the companion
-first; makes a GitHub release with the changelog's entry as its notes;
+`ci.yml` on every system, the emulated tests, the lab and the live proof
+on the tagged commit, and `cargo xtask package`; publishes both crates to
+crates.io, the companion first; makes a GitHub release with the changelog's entry as its notes;
 and starts the deployment of the site, underneath.dev, which reads the
 new release from crates.io. For that it takes a token that lasts an
 hour from the organization's GitHub App, which may only start the site's
