@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime};
@@ -252,6 +252,9 @@ pub(crate) struct Tor {
     /// How many times the circuits were renewed: streams from before and
     /// after a renewal never share a circuit.
     renewed: AtomicU64,
+    /// Whether the session put the client to sleep and nothing has woken
+    /// it since, as far as the session knows.
+    asleep: AtomicBool,
     /// The circuits kept for later streams.
     kept: Mutex<Kept<Arc<ClientDataTunnel>>>,
     /// The folder of client keys that an onion address kept from being
@@ -330,6 +333,7 @@ impl Tor {
             client,
             runtime: ending,
             renewed: AtomicU64::new(0),
+            asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
             admitted: dir.join(ADMITTED),
         };
@@ -365,6 +369,7 @@ impl Tor {
             client,
             runtime: runtime::Ending(held),
             renewed: AtomicU64::new(0),
+            asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
             admitted: dir.join(ADMITTED),
         }
@@ -654,6 +659,7 @@ impl Tor {
         isolation: &str,
         address: SocketAddr,
     ) -> Result<Stream, Error> {
+        self.wake();
         let key = (isolation.to_owned(), Toward::Address(address.ip()));
         let kept = self.kept_tunnels().get(&key, Instant::now());
         if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed())
@@ -733,6 +739,7 @@ impl Tor {
         leading: &Leading<'_>,
         ports: &[TargetPort],
     ) -> Result<Option<Result<Stream, Error>>, Error> {
+        self.wake();
         let key = (isolation.to_owned(), toward);
         let kept = self.kept_tunnels().get(&key, Instant::now());
         if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed()) {
@@ -764,6 +771,7 @@ impl Tor {
         leading: &Leading<'_>,
         ports: &[TargetPort],
     ) -> Result<Option<Result<Stream, Error>>, Error> {
+        self.wake();
         let renewed = self.renewed.load(Ordering::SeqCst);
         let Some(tunnel) = self.tunnel_for(isolation, ports).await else {
             return Ok(None);
@@ -836,6 +844,7 @@ impl Tor {
     /// such as keeping the directory fresh, stops; the next stream or lookup
     /// wakes it.
     pub(crate) fn sleep(&self, asleep: bool) {
+        self.asleep.store(asleep, Ordering::SeqCst);
         self.client.set_dormant(if asleep {
             arti_client::DormantMode::Soft
         } else {
@@ -843,8 +852,32 @@ impl Tor {
         });
     }
 
-    /// Drops every isolation key's circuits, so the next streams build new
-    /// ones: none of them uses a circuit built before.
+    /// Wakes the client if the session put it to sleep.
+    ///
+    /// Arti wakes a sleeping client only when a stream or lookup goes
+    /// through the client itself. The kept circuits are asked of the
+    /// circuit manager, and their streams begun on the circuit, which wakes
+    /// nothing, so those paths wake the client here. Each change of mode
+    /// restarts Arti's periodic tasks, so the client is told only when the
+    /// session put it to sleep.
+    fn wake(&self) {
+        if self.asleep.swap(false, Ordering::SeqCst) {
+            self.client.set_dormant(arti_client::DormantMode::Normal);
+        }
+    }
+
+    /// Returns whether the session put the client to sleep and nothing has
+    /// woken it since.
+    #[cfg(test)]
+    pub(crate) fn is_asleep(&self) -> bool {
+        self.asleep.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next streams of every isolation key take circuits apart
+    /// from those before, and lets the kept circuits go. No circuit a
+    /// stream has used is used again. A circuit built before but never
+    /// used, such as one Arti built ahead of need without isolation, may
+    /// still be given to a later stream.
     pub(crate) fn renew_circuits(&self) {
         self.renewed.fetch_add(1, Ordering::SeqCst);
         self.kept_tunnels().clear();
@@ -1358,6 +1391,45 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         done()
+    }
+
+    /// What the lifecycle calls do to the client, on one that is never
+    /// bootstrapped, so nothing is reached: a stream on the kept circuits'
+    /// path wakes a client the session put to sleep, and a renewal puts
+    /// the next streams apart from those before. Arti's own mode cannot be read back, so the session's record of
+    /// it is checked.
+    #[tokio::test]
+    async fn the_lifecycle_calls_change_what_the_client_does() {
+        let dir = folder("lifecycle");
+        let tor = Tor::unstarted(&dir);
+        assert!(!tor.is_asleep());
+        tor.sleep(true);
+        assert!(tor.is_asleep());
+        tor.sleep(false);
+        assert!(!tor.is_asleep());
+        // The kept circuits' path wakes the client before it asks the
+        // circuit manager, which has no directory here and gives nothing.
+        tor.sleep(true);
+        let address = SocketAddr::from(([192, 0, 2, 7], 80));
+        let kept = tor
+            .keeping(
+                "key",
+                Toward::Address(address.ip()),
+                &Leading::Address(address),
+                &[target_port(false, 80)],
+            )
+            .await
+            .unwrap();
+        assert!(kept.is_none());
+        assert!(!tor.is_asleep());
+        // A renewal: the same key's next streams share no circuit with the
+        // streams before.
+        let before = tor.apart("key");
+        assert!(before.compatible_same_type(&tor.apart("key")));
+        tor.renew_circuits();
+        assert!(!before.compatible_same_type(&tor.apart("key")));
+        drop(tor);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A key is added to the client's store while it runs, given again,

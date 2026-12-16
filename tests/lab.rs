@@ -158,7 +158,10 @@ async fn run(name: &str, description: &Path) {
             let session = Session::new(on_network(description)).expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
             // Asleep, the next stream wakes the client; after a change of
-            // network, streams take new circuits.
+            // network, streams take new circuits. Arti's mode cannot be
+            // read from outside, so this shows only that streams still
+            // work; the unit tests of `src/arti/` check what the calls
+            // change.
             session.suspend();
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
             session.resume();
@@ -333,9 +336,12 @@ async fn circuits(description: &Path) {
         }
     };
     let first = net.isolated("first");
-    let one = patiently(&session, "the first circuit", || answer(first.clone())).await;
-    let again = patiently(&session, "the first circuit again", || {
-        answer(first.clone())
+    // The two streams are retried together: a retry renews the circuits,
+    // so a second stream retried alone could come on another circuit.
+    let (one, again) = patiently(&session, "two streams on the first circuit", || {
+        let one = Box::pin(answer(first.clone()));
+        let again = Box::pin(answer(first.clone()));
+        async move { Ok((one.await?, again.await?)) }
     })
     .await;
     assert!(one.starts_with("[100::"), "{one}");

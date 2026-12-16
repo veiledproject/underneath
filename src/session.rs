@@ -887,16 +887,18 @@ impl Session {
         self.shared.names().forget(name);
     }
 
-    /// Drops every path the session has built through the Tor network (its
-    /// circuits), the ones kept for a host's exit included, so the next
-    /// connections go on new ones.
+    /// Puts the next connections on paths through the Tor network
+    /// (circuits) apart from those before: no circuit a stream has used,
+    /// the ones kept for a host's exit included, is used again.
     ///
     /// This is optional. An application gains by it when it retries after
     /// a failure that another path may avoid, such as
     /// [`ErrorKind::ExitRefused`], or when it wants its next connections on
-    /// circuits apart from those before. A new circuit is chosen afresh, so
-    /// it may pass through the same relays as an old one; streams already
-    /// open keep their circuits until they end.
+    /// circuits apart from those before. A circuit the client built ahead
+    /// of need and no stream has used yet may still carry a later
+    /// connection. A new circuit is chosen afresh, so it may pass through
+    /// the same relays as an old one, and the client keeps its connections
+    /// to relays. Streams already open keep their circuits until they end.
     pub fn renew_circuits(&self) {
         if let Some(client) = self.shared.started() {
             client.renew_circuits();
@@ -904,9 +906,14 @@ impl Session {
     }
 
     /// Puts the client to sleep while the application cannot use the
-    /// network, such as an app in the background on a phone: its background
-    /// work, such as keeping the list of relays fresh, stops, and it uses
-    /// no processor time of its own. Open streams are left as they are.
+    /// network, such as an app in the background on a phone: the Tor
+    /// client's background work, such as keeping the list of relays fresh,
+    /// stops. Open streams are left as they are.
+    ///
+    /// Some work goes on. The session still looks at the client's state
+    /// every ten seconds, and the onion addresses it listens on keep their
+    /// own work, such as their pools of introduction points and their
+    /// descriptors.
     ///
     /// The next connection or lookup wakes it, as does
     /// [`Session::resume`]. Before the client has started, this does
@@ -928,9 +935,9 @@ impl Session {
 
     /// Tells the session that the machine's network changed, such as a
     /// phone moving from Wi-Fi to a mobile network, or a laptop to another
-    /// network. The circuits built over the old network are dropped, as
-    /// [`Session::renew_circuits`] drops them, so new streams do not wait
-    /// on paths that may be gone, and the client is woken.
+    /// network. New streams take circuits apart from those used over the old
+    /// network, as after [`Session::renew_circuits`], so they do not wait on
+    /// paths that may be gone, and the client is woken.
     ///
     /// Open streams are left as they are; those whose path is gone fail.
     /// The Tor client's connections to relays are not dropped: one that no

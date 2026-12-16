@@ -218,8 +218,8 @@ impl Client {
         self.tor.connect_host_keeping(isolation, host, port).await
     }
 
-    /// Drops every circuit, so the next streams and lookups build new ones
-    /// through other exit relays.
+    /// Puts the next streams and lookups on circuits apart from those any
+    /// stream has used.
     pub(crate) fn renew_circuits(&self) {
         self.tor.renew_circuits();
     }

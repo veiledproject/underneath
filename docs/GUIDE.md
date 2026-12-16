@@ -825,10 +825,11 @@ optional, for a program that wants more of Tor than private connections.
   own (circuits), so an exit relay cannot tell from the circuit that
   traffic to two hosts comes from one client. On a handle with a key, the
   hosts it reaches share that key's circuits. Two circuits may still pass
-  through the same relays. `Session::renew_circuits` discards every
-  circuit, the kept ones included: later connections go on new circuits,
-  which may use the same relays as before, and streams already open keep
-  theirs.
+  through the same relays. After `Session::renew_circuits`, no circuit a
+  stream has used, the kept ones included, is used again: later
+  connections go on other circuits, which may use the same relays as
+  before. A circuit the client built ahead of need, which no stream has
+  used, may still carry one. Streams already open keep theirs.
 
 ### Onion addresses
 
@@ -1016,11 +1017,14 @@ runs for a second, with nothing extra to call:
 - **An application that the system suspends, or whose network changes,
   can say so.** `session.suspend()` puts the client to sleep while the
   application cannot use the network, such as an app sent to the
-  background on a phone: its background work stops, and the next
-  connection wakes it, as `session.resume()` does. `session.network_changed()`
-  drops the circuits built over the old network, so new streams do not
-  wait on paths that may be gone, and wakes the client. Nothing needs
-  them: a client that is never told finds out as connections fail.
+  background on a phone: the Tor client's background work stops, and the
+  next connection wakes it, as `session.resume()` does. The session
+  still looks at the client every ten seconds, and an onion address it
+  listens on keeps its own work going. `session.network_changed()` puts
+  new streams on circuits apart from those used over the old network, so
+  they do not wait on paths that may be gone, and wakes the client.
+  Nothing needs them: a client that is never told finds out as
+  connections fail.
 
 - **The state is sealed while the client runs**: shortly after it can
   build circuits, after each consensus it receives, and within ten

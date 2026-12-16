@@ -208,9 +208,9 @@
 //! - **Isolation**: [`Net::isolated`] keeps the connections of one user or
 //!   identity on paths through the Tor network of their own (circuits),
 //!   which no other key's connections share.
-//! - **New paths**: [`Session::renew_circuits`] drops every path, so the
-//!   next connections go on new ones, which may still pass through the
-//!   same relays.
+//! - **New paths**: after [`Session::renew_circuits`], no path a stream
+//!   has used is used again, so the next connections go on others, which
+//!   may still pass through the same relays.
 //! - **New entry relays**: [`Keep::StateWithNewGuards`] starts a run that
 //!   chooses its entry relays (guards) afresh, forgetting those of earlier
 //!   runs; the new choice may pick the same relays, and a session with one
