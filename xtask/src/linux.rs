@@ -5,7 +5,7 @@
 //! build's image has MinGW-w64, and Wine where it can run; the musl image is
 //! Alpine; the emulated image has the cross compilers and QEMU.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An image the checks run in: its tag and the folder of its `Dockerfile`.
@@ -70,7 +70,11 @@ pub(crate) const EMULATED_TARGETS: &[&str] = &[
 /// emulated target and correctly on a real machine. Such a test is skipped
 /// under emulation alone; it runs on every native runner.
 struct EmulationGap {
+    /// The test's full path in its test binary, which the skip matches
+    /// exactly.
     test: &'static str,
+    /// The source file of the test, relative to the workspace.
+    file: &'static str,
     reason: &'static str,
 }
 
@@ -79,22 +83,26 @@ struct EmulationGap {
 const EMULATION_GAPS: &[EmulationGap] = &[
     EmulationGap {
         test: "direct::tests::a_blocking_receive_keeps_its_timeout_over_everything_it_drops",
+        file: "src/direct.rs",
         reason: "QEMU's user mode reads back no SO_RCVTIMEO: read_timeout() is None right \
                  after set_read_timeout()",
     },
     EmulationGap {
         test: "direct::tests::a_relay_connection_leaves_by_the_interface_named_as_it_is_made",
+        file: "src/direct.rs",
         reason: "QEMU's user mode does not implement SO_BINDTOIFINDEX, which fails with \
                  ENOPROTOOPT",
     },
     EmulationGap {
         test: "the_same_as_std::timeouts",
+        file: "tests/differential_std.rs",
         reason: "QEMU's user mode reads back no SO_RCVTIMEO, so the standard library's \
                  sockets report no read timeout where the crate's, which keep their own, \
                  report the one set; natively the two agree",
     },
     EmulationGap {
         test: "a_socket_bound_to_an_interface_leaves_by_it_or_fails",
+        file: "tests/boundary.rs",
         reason: "QEMU's user mode does not implement SO_BINDTOIFINDEX, which \
                  local::bind_to_interface sets on Linux; it fails with ENOPROTOOPT",
     },
@@ -274,7 +282,10 @@ fn mingw_image(workspace: &Path) -> &'static Image {
             .is_ok_and(|status| status.success())
     });
     if emulated {
-        eprintln!("==> Docker is of {architecture}, and emulates x86_64: Wine runs there");
+        eprintln!(
+            "==> Docker is of {architecture}, and emulates x86_64: the Windows build runs \
+             there, and its tests are built, not run under Wine"
+        );
         &MINGW_X86_64
     } else {
         eprintln!(
@@ -407,7 +418,10 @@ pub(crate) fn emulated(workspace: &Path, only: Option<&str>) -> Result<(), Strin
     };
     prepare_image(workspace, &EMULATED, "emulated")?;
     for gap in EMULATION_GAPS {
-        eprintln!("==> skipped under emulation: {}: {}", gap.test, gap.reason);
+        eprintln!(
+            "==> skipped under emulation: {} in {}: {}",
+            gap.test, gap.file, gap.reason
+        );
     }
     let mut failed = Vec::new();
     for target in targets {
@@ -428,6 +442,9 @@ pub(crate) fn emulated(workspace: &Path, only: Option<&str>) -> Result<(), Strin
                 "--target",
                 target,
                 "--",
+                // Each skip names one test by its full path, not every test
+                // whose name contains it.
+                "--exact",
             ]
             .map(str::to_owned),
         );
@@ -482,9 +499,22 @@ fn prepare_image(workspace: &Path, image: &Image, check: &str) -> Result<(), Str
 /// under it in place of volumes, `<check>/registry` and `<check>/target`, so
 /// that CI can keep them between runs as it keeps any folder.
 fn inside_image(workspace: &Path, image: &Image, check: &str) -> Vec<String> {
-    let (registry, target) = match std::env::var_os(CONTAINER_CACHE) {
-        Some(cache) if Path::new(&cache).is_absolute() => {
-            let folder = Path::new(&cache).join(check);
+    let cache = std::env::var_os(CONTAINER_CACHE).map(PathBuf::from);
+    inside_image_with(workspace, image, check, cache.as_deref())
+}
+
+/// Returns what [`inside_image`] returns, with `cache` in place of the
+/// value of `UNDERNEATH_CONTAINER_CACHE`. A cache that is not a full path
+/// is not used, and the check keeps its volumes.
+fn inside_image_with(
+    workspace: &Path,
+    image: &Image,
+    check: &str,
+    cache: Option<&Path>,
+) -> Vec<String> {
+    let (registry, target) = match cache {
+        Some(cache) if cache.is_absolute() => {
+            let folder = cache.join(check);
             (
                 folder.join("registry").display().to_string(),
                 folder.join("target").display().to_string(),
@@ -534,13 +564,62 @@ fn platform(image: &Image) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Returns whether `text`, the source of `file`, has the test at `path`:
+/// each module of the path within the file as a `mod`, in order, and after
+/// them the test's name as a whole word, written as a function or as the
+/// argument of a macro that makes one. A file under `src/` is the module
+/// its path names, so the path starts with that module; a file under
+/// `tests/` is a test binary of its own, and the path starts inside it.
+#[cfg(test)]
+fn names_a_test(file: &str, text: &str, path: &str) -> bool {
+    let mut segments: Vec<&str> = path.split("::").collect();
+    if let Some(module) = file.strip_prefix("src/") {
+        let module = module.trim_end_matches(".rs").trim_end_matches("/mod");
+        if module != "lib" {
+            let prefix: Vec<&str> = module.split('/').collect();
+            if !segments.starts_with(&prefix) {
+                return false;
+            }
+            segments.drain(..prefix.len());
+        }
+    }
+    let Some((name, modules)) = segments.split_last() else {
+        return false;
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Finds `wanted` as a whole word in `text` at or after `from`, and
+    // returns where it ends.
+    let find = |wanted: &str, from: usize| -> Option<usize> {
+        let mut at = from;
+        while let Some(found) = text[at..].find(wanted) {
+            let start = at + found;
+            let end = start + wanted.len();
+            let clean_start = !text[..start].chars().next_back().is_some_and(word);
+            let clean_end = !text[end..].chars().next().is_some_and(word);
+            if clean_start && clean_end {
+                return Some(end);
+            }
+            at = end;
+        }
+        None
+    };
+    let mut from = 0;
+    for module in modules {
+        match find(&format!("mod {module}"), from) {
+            Some(end) => from = end,
+            None => return false,
+        }
+    }
+    find(name, from).is_some()
+}
+
 fn docker(args: &[String]) -> Result<(), String> {
     crate::run(Command::new("docker").args(args))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{UNDERNEATH, inside_image, traced_tests};
+    use super::{EMULATION_GAPS, UNDERNEATH, inside_image_with, names_a_test, traced_tests};
     use std::path::Path;
 
     #[test]
@@ -570,33 +649,104 @@ mod tests {
         );
     }
 
+    /// Returns the `--volume` arguments of a container's arguments.
+    fn volumes(arguments: &[String]) -> Vec<String> {
+        arguments
+            .windows(2)
+            .filter(|pair| pair[0] == "--volume")
+            .map(|pair| pair[1].clone())
+            .collect()
+    }
+
+    /// Returns the volumes of `first` that `second` has too.
+    fn shared(first: &[String], second: &[String]) -> Vec<String> {
+        let second = volumes(second);
+        volumes(first)
+            .into_iter()
+            .filter(|volume| second.contains(volume))
+            .collect()
+    }
+
     #[test]
     fn a_container_reads_the_source_and_keeps_its_crates_and_build_to_its_check() {
-        let proof = inside_image(Path::new("/checkout"), &UNDERNEATH, "proof");
-        let lab = inside_image(Path::new("/checkout"), &UNDERNEATH, "lab");
-        let volumes = |arguments: &[String]| -> Vec<String> {
-            arguments
-                .windows(2)
-                .filter(|pair| pair[0] == "--volume")
-                .map(|pair| pair[1].clone())
-                .collect()
-        };
+        let checkout = Path::new("/checkout");
+        // With no cache, or one that is not a full path, each check has
+        // volumes of its own.
+        for cache in [None, Some(Path::new("relative/cache"))] {
+            let proof = inside_image_with(checkout, &UNDERNEATH, "proof", cache);
+            let lab = inside_image_with(checkout, &UNDERNEATH, "lab", cache);
+            assert_eq!(
+                volumes(&proof),
+                [
+                    "/checkout:/src:ro",
+                    "underneath-proof-registry:/usr/local/cargo/registry",
+                    "underneath-proof-target:/target",
+                ]
+            );
+            // Only the source is shared with the lab, which has no network.
+            assert_eq!(shared(&proof, &lab), ["/checkout:/src:ro"]);
+            assert!(proof.contains(&"CARGO_TARGET_DIR=/target".to_owned()));
+            assert!(proof.contains(&"UNDERNEATH_PROOF_TRACE".to_owned()));
+            assert!(proof.contains(&"--rm".to_owned()) && proof.contains(&"--init".to_owned()));
+        }
+        // With a cache that is a full path, each check has folders of its
+        // own under it.
+        let cache = std::env::temp_dir().join("container-cache");
+        let proof = inside_image_with(checkout, &UNDERNEATH, "proof", Some(&cache));
+        let lab = inside_image_with(checkout, &UNDERNEATH, "lab", Some(&cache));
+        let folder = |check: &str, part: &str| cache.join(check).join(part).display().to_string();
         assert_eq!(
             volumes(&proof),
             [
-                "/checkout:/src:ro",
-                "underneath-proof-registry:/usr/local/cargo/registry",
-                "underneath-proof-target:/target",
+                "/checkout:/src:ro".to_owned(),
+                format!("{}:/usr/local/cargo/registry", folder("proof", "registry")),
+                format!("{}:/target", folder("proof", "target")),
             ]
         );
-        // Only the source is shared with the lab, which has no network.
-        let shared: Vec<String> = volumes(&lab)
-            .into_iter()
-            .filter(|volume| volumes(&proof).contains(volume))
-            .collect();
-        assert_eq!(shared, ["/checkout:/src:ro"]);
+        assert_eq!(shared(&proof, &lab), ["/checkout:/src:ro"]);
         assert!(proof.contains(&"CARGO_TARGET_DIR=/target".to_owned()));
-        assert!(proof.contains(&"UNDERNEATH_PROOF_TRACE".to_owned()));
-        assert!(proof.contains(&"--rm".to_owned()) && proof.contains(&"--init".to_owned()));
+    }
+
+    /// Each test skipped under emulation is still a test of the file it
+    /// names, at the path the skip gives, so that a skip left behind by a
+    /// renamed or moved test fails here rather than skipping nothing.
+    #[test]
+    fn every_test_skipped_under_emulation_is_still_there() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask is a folder of the workspace");
+        for gap in EMULATION_GAPS {
+            let text = std::fs::read_to_string(workspace.join(gap.file))
+                .unwrap_or_else(|error| panic!("{}: {error}", gap.file));
+            assert!(
+                names_a_test(gap.file, &text, gap.test),
+                "{} names no test of {}",
+                gap.test,
+                gap.file
+            );
+        }
+    }
+
+    #[test]
+    fn a_skip_is_checked_against_its_modules_and_its_name() {
+        let text = "mod tests {\n    #[test]\n    fn a_timeout() {}\n}\n";
+        assert!(names_a_test(
+            "src/direct.rs",
+            text,
+            "direct::tests::a_timeout"
+        ));
+        assert!(!names_a_test(
+            "src/direct.rs",
+            text,
+            "direct::tests::a_time"
+        ));
+        assert!(!names_a_test(
+            "src/direct.rs",
+            text,
+            "direct::other::a_timeout"
+        ));
+        assert!(!names_a_test("src/direct.rs", text, "tests::a_timeout"));
+        assert!(names_a_test("tests/boundary.rs", text, "tests::a_timeout"));
+        assert!(!names_a_test("tests/boundary.rs", text, "a_timeout_extra"));
     }
 }
