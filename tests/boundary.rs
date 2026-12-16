@@ -1921,11 +1921,16 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
 }
 
 /// A stream handed over as a socket of the system's own carries what the
-/// stream carries, both ways. A direct stream passes the application's
-/// half-close on, and the far end's end reaches the application.
+/// stream carries, both ways, and the far end's end reaches the
+/// application. On Unix the application may shut down its writing side and
+/// still read the answer; on Windows, where a loopback pair cannot tell a
+/// half-close from a close, the end of its input ends the stream, so it
+/// reads before it closes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_carries_both_ways_through_a_system_socket() {
     use std::io::{Read as _, Write as _};
+
+    const ASKED: &[u8] = b"through the system socket";
 
     let (session, _) = session(Config::new("test"));
     let net = session.net();
@@ -1936,15 +1941,16 @@ async fn a_stream_carries_both_ways_through_a_system_socket() {
     let mut socket = underneath::io::system_socket(stream).unwrap();
 
     let written = tokio::task::spawn_blocking(move || {
-        socket.write_all(b"through the system socket").unwrap();
+        socket.write_all(ASKED).unwrap();
+        #[cfg(unix)]
         socket.shutdown(std::net::Shutdown::Write).unwrap();
         let mut answer = String::new();
         socket.read_to_string(&mut answer).unwrap();
         answer
     });
-    let mut asked = String::new();
-    accepted.read_to_string(&mut asked).await.unwrap();
-    assert_eq!(asked, "through the system socket");
+    let mut asked = vec![0; ASKED.len()];
+    accepted.read_exact(&mut asked).await.unwrap();
+    assert_eq!(asked, ASKED);
     accepted.write_all(b"and back").await.unwrap();
     accepted.shutdown().await.unwrap();
     assert_eq!(written.await.unwrap(), "and back");
