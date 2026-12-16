@@ -5,7 +5,7 @@
 # only a week after it is out, so one that is pulled or found to be
 # compromised soon after is never proposed.
 #
-# Arti's crates are pinned to one release, and the Rust of both images
+# Arti's crates are pinned to one release, and the Rust of every image
 # must stay the release rust-toolchain.toml names: a proposal of either
 # is a notice to move by hand, with the checks that come with it.
 version: 2
@@ -20,7 +20,7 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: docker
-    directories: ["/container", "/xtask/mingw"]
+    directories: ["/container", "/xtask/mingw", "/xtask/musl", "/xtask/emulated"]
     schedule:
       interval: weekly
     cooldown:
