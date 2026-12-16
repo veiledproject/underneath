@@ -49,6 +49,9 @@ jobs:
             !${{ runner.temp }}/container-cache/*/registry/src
           key: proof-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
           restore-keys: proof-${{ runner.arch }}-
+      # Docker Hub has refused the runners' pulls: take its images from
+      # Google's mirror first.
+      - uses: $/.github/actions/docker-mirror
       - run: cargo xtask proof
         env:
           UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache

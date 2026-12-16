@@ -137,7 +137,10 @@ reads the cache and never evicts it. The container checks keep their
 downloads and builds in the folder that `UNDERNEATH_CONTAINER_CACHE` names,
 in place of Docker volumes, so that CI can cache them too. CI builds with
 line tables only for debug information and without incremental
-compilation, which keeps builds and caches small. `lab.yml` runs the lab on every push to a
+compilation, which keeps builds and caches small. Before a container check,
+`.github/actions/docker-mirror` has the runner's Docker pull Docker Hub's
+images through Google's mirror, `mirror.gcr.io`, first; every image is
+pinned by digest, so it is the same image either way. `lab.yml` runs the lab on every push to a
 branch and every pull request. Both can also be run by hand from the
 Actions tab. `proof.yml` runs the live proof nightly
 and on demand, since the live Tor network sometimes fails on its own.

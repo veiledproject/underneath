@@ -55,6 +55,9 @@ jobs:
             !${{ runner.temp }}/container-cache/*/registry/src
           key: emulated-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
           restore-keys: emulated-${{ runner.arch }}-${{ matrix.target }}-
+      # Docker Hub has refused the runners' pulls: take its images from
+      # Google's mirror first.
+      - uses: $/.github/actions/docker-mirror
       - run: cargo xtask emulated "$TARGET"
         env:
           TARGET: ${{ matrix.target }}

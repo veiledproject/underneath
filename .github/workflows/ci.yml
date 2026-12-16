@@ -129,6 +129,9 @@ jobs:
             !${{ runner.temp }}/container-cache/*/registry/src
           key: musl-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
           restore-keys: musl-${{ runner.arch }}-
+      # Docker Hub has refused the runners' pulls: take its images from
+      # Google's mirror first.
+      - uses: $/.github/actions/docker-mirror
       - run: cargo xtask musl
         env:
           UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
@@ -166,6 +169,9 @@ jobs:
             !${{ runner.temp }}/container-cache/*/registry/src
           key: mingw-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
           restore-keys: mingw-${{ runner.arch }}-
+      # Docker Hub has refused the runners' pulls: take its images from
+      # Google's mirror first.
+      - uses: $/.github/actions/docker-mirror
       - run: cargo xtask mingw
         env:
           UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
