@@ -136,7 +136,9 @@ impl Network {
                     "--port=53",
                 ])
                 .arg(format!("--listen-address={RESOLVER}"))
-                .arg(format!("--address=/{DESTINATION_NAME}/{DESTINATION_IP}")),
+                // A host record answers the name's address and the
+                // address's name (its PTR record) alike.
+                .arg(format!("--host-record={DESTINATION_NAME},{DESTINATION_IP}")),
             &dir.join("resolver.log"),
         ));
         lifelines.push(lifelong(

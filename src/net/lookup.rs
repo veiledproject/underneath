@@ -398,6 +398,183 @@ pub(crate) async fn through_tor_at(
         .collect())
 }
 
+/// The result of a lookup by address: the address's names and where they
+/// came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameLookup {
+    names: Vec<String>,
+    source: Source,
+}
+
+impl NameLookup {
+    /// Returns the names, in lower case and without a final dot, in the
+    /// order their source gave them. It is never empty.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Returns where the names came from: [`Source::Localhost`] for a
+    /// loopback address, the address book, the hosts file, or Tor.
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// Consumes the lookup and returns its names.
+    pub fn into_names(self) -> Vec<String> {
+        self.names
+    }
+}
+
+/// Looks up the names of `address` without asking anyone.
+///
+/// A loopback address is `localhost`. Otherwise the names come from the
+/// application's address book, then from the hosts file unless the handle
+/// skips it ([`Net::without_hosts_file`]): every name either gives the
+/// address. Nothing is sent anywhere and the Tor client is not started.
+/// Returns `None` if only Tor could answer.
+///
+/// # Errors
+///
+/// Fails if the configuration's names cannot be used, or the hosts file
+/// exists and cannot be read, as [`lookup_known`] does. An address that is
+/// not public, such as one of this machine's network, fails with
+/// [`ErrorKind::NameNotFound`](crate::ErrorKind::NameNotFound) when none
+/// of these names it: it is never sent to an exit relay, which would learn
+/// an address of the application's own network.
+pub fn lookup_addr_known(net: &Net, address: IpAddr) -> std::io::Result<Option<NameLookup>> {
+    let (names, file) = own_names(net, address)?;
+    let found = match (names, file) {
+        (Some(found), _) => Some(found),
+        (None, Some(file)) => from_file(file.names_of(address)?),
+        (None, None) => None,
+    };
+    unanswered_if_private(address, found)
+}
+
+/// Looks up the names of `address`, never on this machine.
+///
+/// The address is first tried as [`lookup_addr_known`] does. If that finds
+/// nothing, a Tor exit relay looks its names up (its PTR records), on the
+/// handle's circuit for the address, the same circuit a connection to it
+/// takes. Only names that are host names are kept. The result says where
+/// its names came from.
+///
+/// # Errors
+///
+/// Fails as [`lookup_addr_known`] does, and with the errors of the lookup
+/// through Tor, among them the crate's
+/// [`ErrorKind::NameNotFound`](crate::ErrorKind::NameNotFound) if the
+/// address has no name and
+/// [`ErrorKind::LookupFailed`](crate::ErrorKind::LookupFailed) if the exit
+/// relay could not look it up.
+pub async fn lookup_addr(net: &Net, address: IpAddr) -> std::io::Result<NameLookup> {
+    let (names, file) = own_names(net, address)?;
+    let found = match (names, file) {
+        (Some(found), _) => Some(found),
+        (None, Some(file)) => {
+            let listed = match crate::runtime::own() {
+                Ok(runtime) => runtime
+                    .spawn_blocking(move || file.names_of(address))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::other("the hosts file could not be read: cut short")
+                    })??,
+                Err(_) => file.names_of(address)?,
+            };
+            from_file(listed)
+        }
+        (None, None) => None,
+    };
+    if let Some(found) = unanswered_if_private(address, found)? {
+        return Ok(found);
+    }
+    let client = net.client().await?;
+    let isolation = net.isolation.as_deref().map_or_else(
+        || crate::client::host_isolation(&address.to_string()),
+        crate::client::key_isolation,
+    );
+    let answered = client
+        .resolve_ptr(&isolation, address)
+        .await
+        .map_err(std::io::Error::from)?;
+    let mut names: Vec<String> = Vec::new();
+    for name in answered {
+        if let Ok(name) = super::host_name(&name) {
+            let name = name.to_ascii_lowercase();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(no_name(address));
+    }
+    Ok(NameLookup {
+        names,
+        source: Source::Tor,
+    })
+}
+
+/// Returns the names of `address` that need no file: `localhost` for a
+/// loopback address, or the address book's; and otherwise the hosts file
+/// to read, if the handle reads one.
+fn own_names(
+    net: &Net,
+    address: IpAddr,
+) -> std::io::Result<(Option<NameLookup>, Option<crate::names::HostsFile>)> {
+    if address.is_loopback() {
+        return Ok((
+            Some(NameLookup {
+                names: vec!["localhost".to_owned()],
+                source: Source::Localhost,
+            }),
+            None,
+        ));
+    }
+    let (names, file) = net.shared.names().names_of(address, net.hosts_file)?;
+    if names.is_empty() {
+        return Ok((None, file));
+    }
+    Ok((
+        Some(NameLookup {
+            names,
+            source: Source::AddressBook,
+        }),
+        None,
+    ))
+}
+
+/// Returns the hosts file's `names` as a lookup, or `None` if there are
+/// none.
+fn from_file(names: Vec<String>) -> Option<NameLookup> {
+    (!names.is_empty()).then_some(NameLookup {
+        names,
+        source: Source::HostsFile,
+    })
+}
+
+/// Passes on what the application's names `found`, and fails for an
+/// address that is not public if they found nothing, since only a public
+/// address may be looked up through Tor.
+fn unanswered_if_private(
+    address: IpAddr,
+    found: Option<NameLookup>,
+) -> std::io::Result<Option<NameLookup>> {
+    if found.is_none() && !super::is_public_destination(address) {
+        return Err(no_name(address));
+    }
+    Ok(found)
+}
+
+/// Returns the error for an address with no name.
+fn no_name(address: IpAddr) -> std::io::Error {
+    crate::Error::at(
+        crate::ErrorKind::NameNotFound,
+        crate::gate::Endpoint::Name(address.to_string()),
+    )
+    .into()
+}
+
 /// Returns `name` as a host name for a lookup, without a trailing dot.
 ///
 /// Fails for anything no lookup takes: a string that is not a host name, an

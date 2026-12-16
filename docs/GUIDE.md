@@ -238,6 +238,18 @@ transports, and, behind a feature, `private_network`. Behind these types:
   `io::ErrorKind::InvalidInput` before the client is started for it. No
   function in the crate takes the standard library's `ToSocketAddrs`, so
   no address can reach it from a resolver.
+
+- **Lookups by address take the same steps.** `names::lookup_addr(&net,
+  address)` returns an address's names: `localhost` for a loopback
+  address, then the names the address book or the hosts file give it,
+  then the names a Tor exit relay finds (its PTR records), on the circuit
+  a connection to the address takes. Its `NameLookup` says which. An
+  address that is not public, such as one of this machine's network, is
+  never sent to an exit relay, which would learn it: if the application's
+  own names do not name it, the lookup fails with `NameNotFound`.
+  `names::lookup_addr_known` answers without Tor, and `names::blocking`
+  has the blocking form. Tor's answers carry a time to live, which the
+  Tor client does not pass on, so a lookup gives none.
   `net::lookup_host(&net, host)` matches tokio's, and
   `net::blocking::ToSocketAddrs::to_socket_addrs(&net)` matches std's,
   accepting the same forms and returning the same errors; a name whose
@@ -850,7 +862,11 @@ that folder, a backup that leaves it out, a reinstalled system or a
 changed user name loses the key, and the address with it, for good. For
 an address that must last, write the key out with
 `OnionKey::write_service_dir` in C Tor's `HiddenServiceDir` layout, store
-it somewhere safe, and read it back with `OnionKey::read_service_dir`.
+it somewhere safe, and read it back with `OnionKey::read_service_dir`; or
+keep its 64 bytes in a store of the application's own, such as a keychain,
+with `OnionKey::to_expanded`, and make the key again with
+`OnionKey::from_expanded`. The bytes are a copy the key no longer looks
+after: clear them once they are stored.
 Only the secret is kept: the clients an address admits and its defences
 are the application's to keep and to give the key on each run, for
 example with `ClientPublicKey::write_file` and `ClientPublicKey::read_dir`.
@@ -914,7 +930,9 @@ fn session() -> Result<Session, Box<dyn std::error::Error>> {
     let keys = ClientKey::read_dir("/home/me/.tor/onion-auth")?;
     let session = Session::new(Config::new("myapp").client_keys(keys))?;
 
-    // Or one key, from memory, for part of the session only.
+    // Or one key, from memory, for part of the session only. A key the
+    // application made with ClientKey::generate gives its secret back
+    // with ClientKey::to_bytes, for such a store.
     let mut secret = [0u8; 32]; // from the application's own store
     let key = ClientKey::from_bytes("xyz….onion", &mut secret)?;
     session.add_client_key(key)?;

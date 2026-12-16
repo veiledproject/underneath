@@ -447,6 +447,17 @@ impl ClientKey {
         &self.address
     }
 
+    /// Returns the key's secret, its x25519 private key, as
+    /// [`ClientKey::from_bytes`] takes it, so that an application can keep
+    /// it in a store of its own.
+    ///
+    /// The returned array is a copy the key no longer looks after: clear it
+    /// once it is stored, for example with the `zeroize` crate.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.secret
+    }
+
     /// Returns the address of the onion service the key is for, without
     /// `.onion`, as the Tor client files keys.
     pub(crate) fn service(&self) -> &str {
@@ -1026,6 +1037,20 @@ impl OnionKey {
         key
     }
 
+    /// Returns the key's expanded ed25519 secret key, in the form C Tor
+    /// keeps it, as [`OnionKey::from_expanded`] takes it, so that an
+    /// application can keep the key in a store of its own. A key made from
+    /// a seed returns what the seed expanded to; the seed itself is not
+    /// kept.
+    ///
+    /// The returned array is a copy the key no longer looks after: clear it
+    /// once it is stored, for example with the `zeroize` crate. The clients
+    /// and defences of the key are not part of it.
+    #[must_use]
+    pub fn to_expanded(&self) -> [u8; 64] {
+        self.secret
+    }
+
     /// Creates the key whose expanded ed25519 secret key is `secret`, in the
     /// form C Tor keeps it: the scalar, followed by the 32 bytes its
     /// signatures are made with.
@@ -1477,6 +1502,33 @@ mod tests {
             KeyError::Address
         );
         assert_eq!(other, [1; 32]);
+    }
+
+    #[test]
+    fn a_key_gives_back_the_secret_it_was_made_from() {
+        let mut secret = <[u8; 32]>::try_from(base32_decode(KEY.as_bytes()).unwrap()).unwrap();
+        let expected = secret;
+        let client = ClientKey::from_bytes(SERVICE, &mut secret).unwrap();
+        let mut exported = client.to_bytes();
+        assert_eq!(exported, expected);
+        let again = ClientKey::from_bytes(SERVICE, &mut exported).unwrap();
+        assert_eq!(again.public_key(), client.public_key());
+
+        let onion = OnionKey::generate().unwrap();
+        let mut expanded = onion.to_expanded();
+        let restored = OnionKey::from_expanded(&mut expanded).unwrap();
+        assert_eq!(restored.address(), onion.address());
+        assert_eq!(restored.to_expanded(), onion.to_expanded());
+        // A key made from a seed gives what the seed expanded to.
+        let mut seed = [7; 32];
+        let seeded = OnionKey::from_seed(&mut seed).unwrap();
+        let mut seeded_expanded = seeded.to_expanded();
+        assert_eq!(
+            OnionKey::from_expanded(&mut seeded_expanded)
+                .unwrap()
+                .address(),
+            seeded.address()
+        );
     }
 
     #[cfg(unix)]

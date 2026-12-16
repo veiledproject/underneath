@@ -86,6 +86,23 @@ impl Client {
         self.tor.resolve(isolation, host, version).await
     }
 
+    /// Looks up the names of `address` through Tor, by an exit relay, on
+    /// the circuit of `isolation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::NameNotFound`](crate::ErrorKind::NameNotFound)
+    /// if the address has no name,
+    /// [`ErrorKind::LookupFailed`](crate::ErrorKind::LookupFailed) if the
+    /// exit relay could not look it up, and another kind otherwise.
+    pub(crate) async fn resolve_ptr(
+        &self,
+        isolation: &str,
+        address: IpAddr,
+    ) -> Result<Vec<String>, Error> {
+        self.tor.resolve_ptr(isolation, address).await
+    }
+
     /// Connects to `address` through Tor, on the circuit of `isolation`,
     /// from an exit relay that supports the address's IP version.
     ///

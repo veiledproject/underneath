@@ -1806,3 +1806,85 @@ async fn an_abstract_unix_name_goes_through_the_gate() {
         ErrorKind::PermissionDenied
     );
 }
+
+/// A lookup by address takes the application's names first, in the same
+/// order as a lookup by name, and never sends an address of this machine or
+/// its network to an exit relay.
+#[tokio::test]
+async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_one_else() {
+    use std::net::IpAddr;
+
+    use underneath::names::{Source, blocking, lookup_addr, lookup_addr_known};
+
+    let dir = std::env::temp_dir().join(format!("underneath-reverse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let hosts = dir.join("hosts");
+    std::fs::write(
+        &hosts,
+        "10.1.2.3 nas.example.net\n10.1.2.3 Files.Example.Net. nas.example.net\n10.9.9.9 other.example.net\n",
+    )
+    .unwrap();
+    let book: IpAddr = "10.4.4.4".parse().unwrap();
+    let (session, _) = session(
+        Config::new("test")
+            .resolve("printer.example.net", [book])
+            .resolve("scanner.example.net", [book])
+            .hosts_file(&hosts),
+    );
+    let net = session.net();
+
+    let found = lookup_addr(&net, "127.0.0.1".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found.source(), Source::Localhost);
+    assert_eq!(found.names(), ["localhost"]);
+    let found = lookup_addr(&net, "::1".parse().unwrap()).await.unwrap();
+    assert_eq!(found.names(), ["localhost"]);
+
+    let found = lookup_addr(&net, book).await.unwrap();
+    assert_eq!(found.source(), Source::AddressBook);
+    assert_eq!(
+        found.names(),
+        ["printer.example.net", "scanner.example.net"]
+    );
+
+    let found = lookup_addr(&net, "10.1.2.3".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found.source(), Source::HostsFile);
+    assert_eq!(found.names(), ["files.example.net", "nas.example.net"]);
+    assert_eq!(
+        blocking::lookup_addr(&net, "10.1.2.3".parse().unwrap()).unwrap(),
+        found
+    );
+
+    // A private address that nothing names is answered by no one.
+    for unnamed in ["10.200.0.1", "192.168.1.1", "fd00::1", "169.254.1.1"] {
+        let address: IpAddr = unnamed.parse().unwrap();
+        let error = lookup_addr(&net, address).await.unwrap_err();
+        assert_eq!(
+            underneath::Error::of(&error).map(underneath::Error::kind),
+            Some(underneath::ErrorKind::NameNotFound),
+            "{unnamed}"
+        );
+        assert!(lookup_addr_known(&net, address).is_err(), "{unnamed}");
+    }
+    // Only a public address is left for Tor, and nothing asked it yet.
+    assert!(
+        lookup_addr_known(&net, "192.0.2.1".parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!session.is_started());
+
+    // A handle that skips the hosts file does not read it for addresses
+    // either.
+    let skipping = net.without_hosts_file();
+    assert!(
+        lookup_addr(&skipping, "10.1.2.3".parse().unwrap())
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

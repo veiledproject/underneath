@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use underneath::bridge::{Bridge, Transport};
-use underneath::names::{Source, lookup};
+use underneath::names::{Source, lookup, lookup_addr};
 use underneath::net::{TcpListener, TcpStream};
 use underneath::onion::{ClientKey, Defences, OnionKey};
 use underneath::private_network::DirectoryAuthority;
@@ -177,6 +177,13 @@ async fn run(name: &str, description: &Path) {
             let found = patiently(&session, "the lookup", || lookup(&net, DESTINATION_NAME)).await;
             assert_eq!(found.source(), Source::Tor);
             assert_eq!(found.addresses(), [DESTINATION.ip()]);
+            // The exit looks the address's name up too.
+            let named = patiently(&session, "the lookup by address", || {
+                lookup_addr(&net, DESTINATION.ip())
+            })
+            .await;
+            assert_eq!(named.source(), Source::Tor);
+            assert_eq!(named.names(), [DESTINATION_NAME]);
         }
         "bridge" => {
             let session =

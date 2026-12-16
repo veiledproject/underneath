@@ -26,6 +26,14 @@ follows Underneath's pin, as the guide's Building section says.
   address in `100::/64`, for rate limiters and logs that need one; off by
   default. `TcpStream::onion_circuit` and `onion::Circuit` give the
   circuit as a value of its own. The blocking types have them too.
+- `names::lookup_addr`, `names::lookup_addr_known` and
+  `names::blocking::lookup_addr`, which look up an address's names: from
+  the application's own names first, then through a Tor exit relay for a
+  public address. An address that is not public is never sent to an exit
+  relay. `NameLookup` gives the names and where they came from.
+- `OnionKey::to_expanded` and `ClientKey::to_bytes`, which give a key's
+  secret back, as `OnionKey::from_expanded` and `ClientKey::from_bytes`
+  take it, for an application that keeps keys in a store of its own.
 
 ## [0.1.0] - 2026-12-16
 

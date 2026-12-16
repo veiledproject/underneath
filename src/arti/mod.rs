@@ -539,6 +539,23 @@ impl Tor {
         .await
     }
 
+    /// Looks up the names of `address` through Tor, by an exit relay, on the
+    /// circuit of `isolation`: the exit relay asks for its PTR records.
+    pub(crate) async fn resolve_ptr(
+        &self,
+        isolation: &str,
+        address: IpAddr,
+    ) -> Result<Vec<String>, Error> {
+        let prefs = self.prefs(isolation);
+        self.unless_ended(async {
+            self.client
+                .resolve_ptr_with_prefs(address, &prefs)
+                .await
+                .map_err(|error| failure(error.kind()))
+        })
+        .await
+    }
+
     /// Connects to `address` through Tor, on the circuit of `isolation`.
     pub(crate) async fn connect(
         &self,

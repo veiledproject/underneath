@@ -15,15 +15,23 @@
 //! [`Lookup::source`] tells an application how each address may be reached:
 //! only its own addresses may be reached directly, never one an exit relay
 //! returned.
+//!
+//! A lookup by address, [`lookup_addr`], takes the same steps backwards: a
+//! loopback address is `localhost`, then the address book and the hosts
+//! file name it, then a Tor exit relay, for a public address alone.
 
-pub use crate::net::lookup::{Lookup, Source, lookup, lookup_known};
+pub use crate::net::lookup::{
+    Lookup, NameLookup, Source, lookup, lookup_addr, lookup_addr_known, lookup_known,
+};
 pub use crate::net::zone::{is_localhost, is_onion_address};
 
 /// The blocking forms of the lookups of [`names`](crate::names), for
 /// applications without an async runtime.
 pub mod blocking {
+    use std::net::IpAddr;
+
     use crate::Net;
-    use crate::names::Lookup;
+    use crate::names::{Lookup, NameLookup};
 
     /// Looks up `name`, blocking the current thread, and reports where its
     /// addresses came from, as [`names::lookup`](crate::names::lookup)
@@ -38,6 +46,22 @@ pub mod blocking {
             return Ok(known);
         }
         net.block_on(crate::names::lookup(net, name))?
+    }
+
+    /// Looks up the names of `address`, blocking the current thread, and
+    /// reports where they came from, as
+    /// [`names::lookup_addr`](crate::names::lookup_addr) does.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`names::lookup_addr`](crate::names::lookup_addr) does, and
+    /// if the address must be looked up through Tor from inside an async
+    /// runtime.
+    pub fn lookup_addr(net: &Net, address: IpAddr) -> std::io::Result<NameLookup> {
+        if let Some(known) = crate::names::lookup_addr_known(net, address)? {
+            return Ok(known);
+        }
+        net.block_on(crate::names::lookup_addr(net, address))?
     }
 }
 
@@ -287,6 +311,29 @@ impl Names {
         })
     }
 
+    /// Returns the names the address book gives `address`, in order, and
+    /// the hosts file to read for more, unless `hosts_file` is false, as
+    /// [`Names::given`] does for a name.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Names::given`] does.
+    pub(crate) fn names_of(
+        &self,
+        address: IpAddr,
+        hosts_file: bool,
+    ) -> std::io::Result<(Vec<String>, Option<HostsFile>)> {
+        self.fault()?;
+        let mut names: Vec<String> = self
+            .book
+            .iter()
+            .filter(|(_, addresses)| addresses.contains(&address))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        Ok((names, self.hosts_file.clone().filter(|_| hosts_file)))
+    }
+
     /// Returns what is given for `name` without reading any file: the
     /// address book's addresses or, unless `hosts_file` is false, the hosts
     /// file to read for it, in that order.
@@ -459,6 +506,20 @@ impl HostsFile {
         match self.table()? {
             Some(table) => table.listed(&key(name)),
             None => Ok(None),
+        }
+    }
+
+    /// Returns the names the file lists for `address`, in order, each once,
+    /// or none if it does not list the address or does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file exists and cannot be read, as
+    /// [`HostsFile::listed`] does.
+    pub(crate) fn names_of(&self, address: IpAddr) -> std::io::Result<Vec<String>> {
+        match self.table()? {
+            Some(table) => Ok(table.names_of(address)),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -657,6 +718,31 @@ impl Table {
             ));
         }
         Ok(found.then_some(addresses))
+    }
+}
+
+impl Table {
+    /// Returns the names listed on the lines of `address`, in order, each
+    /// once.
+    fn names_of(&self, address: IpAddr) -> Vec<String> {
+        let Some(at) = self
+            .addresses
+            .iter()
+            .position(|listed| *listed == address)
+            .and_then(|at| u32::try_from(at).ok())
+        else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        // The entries are sorted by name, so a name repeated on several
+        // lines comes in a run.
+        for entry in self.entries.iter().filter(|entry| entry.address == at) {
+            let name = named(&self.names, *entry);
+            if names.last().map(String::as_str) != Some(name) {
+                names.push(name.to_owned());
+            }
+        }
+        names
     }
 }
 
