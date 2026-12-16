@@ -187,6 +187,8 @@ tokio programs: Command::new=src/process/unix/pidfd_reaper.rs*4 StdCommand::new=
   | `StdCommand::new` is `tokio::process::Command::new`, tokio's process support, which Arti's `async_executors` turns on and no crate in the build calls: tor-ptmgr starts its program with the standard library's. underneath's own code may not name `tokio::process` (the arti-boundary check). The others are tokio's tests of it.
 redox_users programs: Command::new=src/lib.rs*1
   | `User::shell_cmd` and `login_cmd`, which make the command of a user's shell: Redox only, and called by nothing in the build, which takes the crate for the user's folders.
+machine-uid programs: Command::new=src/lib.rs*2
+  | The machine's identifier, which underneath takes on macOS and Windows only. There it runs no program outside its own tests: on macOS it asks the system with `gethostuuid`, and runs `ioreg` only in a test, under `cfg(test)`; on Windows it reads the registry. The other call runs `kenv` on the BSDs, where underneath does not use the crate.
 
 # As the build is made, on the machine that makes it
 cc programs: Command::new=src/build_env.rs*3 Command::new=src/lib.rs*4 Command::new=src/logger.rs*1
