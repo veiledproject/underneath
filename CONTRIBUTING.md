@@ -140,6 +140,14 @@ that would bring such calls in, or record values for the application's
 
 ## Releasing
 
+Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html),
+as `CHANGELOG.md` sets out: before 1.0, a change that breaks code raises
+the minor version, and a patch release breaks nothing. Moving to a new
+release of the Tor client is a patch release unless it changes
+Underneath's own interface. Changes to the client's network
+compatibility and security fixes then reach every application through
+`cargo update`, with no change to its manifest.
+
 A release is made by pushing a version tag, and `.github/workflows/release.yml`
 does the rest. `underneath` and `underneath-macros` are released together, at
 one version. Only the maintainers release: the repository lets only them
