@@ -16,14 +16,17 @@ use std::net::IpAddr;
 
 use crate::{IpVersion, Net};
 
-/// Where the addresses of a lookup came from.
+/// Where the answer of a lookup came from: the addresses of a lookup by
+/// name ([`Lookup`]), or the names of a lookup by address
+/// ([`NameLookup`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Source {
-    /// The name was itself an address.
+    /// The name was itself an address. A lookup by address never gives it.
     Address,
     /// `localhost` or a name under it, which means loopback and is never
-    /// looked up.
+    /// looked up; or, for a lookup by address, a loopback address, whose
+    /// name is `localhost`.
     Localhost,
     /// The application's address book, filled by
     /// [`Config::resolve`](crate::Config::resolve) or
@@ -31,14 +34,16 @@ pub enum Source {
     AddressBook,
     /// The session's hosts file, read as a file.
     HostsFile,
-    /// A Tor exit relay looked the name up. Any private addresses in its
-    /// answer were dropped.
+    /// A Tor exit relay looked the name up, and any private addresses in
+    /// its answer were dropped; or, for a lookup by address, it looked up
+    /// the address's names (its PTR records), and anything in its answer
+    /// that is not a host name was dropped.
     Tor,
 }
 
 impl Source {
-    /// Returns whether the addresses are the application's own rather than
-    /// an answer from the network.
+    /// Returns whether the answer is the application's own rather than one
+    /// from the network.
     ///
     /// Only the application's own addresses may be reached directly.
     pub fn is_known(self) -> bool {
@@ -407,8 +412,15 @@ pub struct NameLookup {
 }
 
 impl NameLookup {
-    /// Returns the names, in lower case and without a final dot, in the
-    /// order their source gave them. It is never empty.
+    /// Returns the names, in lower case and without a final dot, each once.
+    /// It is never empty, and holds only host names: a name the source gave
+    /// that is not one, such as `*`, is left out.
+    ///
+    /// The hosts file's names come in the file's order, so the first is the
+    /// first name on the address's first line, its canonical name by the
+    /// file's convention. The address book has no order, so its names come
+    /// in the order of the names. Tor's come in the order the exit relay
+    /// gave them.
     pub fn names(&self) -> &[String] {
         &self.names
     }
@@ -440,8 +452,12 @@ impl NameLookup {
 /// not public, such as one of this machine's network, fails with
 /// [`ErrorKind::NameNotFound`](crate::ErrorKind::NameNotFound) when none
 /// of these names it: it is never sent to an exit relay, which would learn
-/// an address of the application's own network.
+/// an address of the application's own network. So does an address the
+/// Tor client would refuse to look up, such as one in the shared address
+/// space `100.64.0.0/10` (RFC 6598). An IPv4-mapped IPv6 address is looked
+/// up as its IPv4 address.
 pub fn lookup_addr_known(net: &Net, address: IpAddr) -> std::io::Result<Option<NameLookup>> {
+    let address = address.to_canonical();
     let (names, file) = own_names(net, address)?;
     let found = match (names, file) {
         (Some(found), _) => Some(found),
@@ -454,10 +470,11 @@ pub fn lookup_addr_known(net: &Net, address: IpAddr) -> std::io::Result<Option<N
 /// Looks up the names of `address`, never on this machine.
 ///
 /// The address is first tried as [`lookup_addr_known`] does. If that finds
-/// nothing, a Tor exit relay looks its names up (its PTR records), on the
-/// handle's circuit for the address, the same circuit a connection to it
-/// takes. Only names that are host names are kept. The result says where
-/// its names came from.
+/// nothing, a Tor exit relay looks its names up (its PTR records), under
+/// the same isolation key as a connection to the address on this handle,
+/// so the lookup shares circuits only with what that key's connections
+/// may share them with. Only names that are host names are kept. The
+/// result says where its names came from.
 ///
 /// # Errors
 ///
@@ -468,6 +485,7 @@ pub fn lookup_addr_known(net: &Net, address: IpAddr) -> std::io::Result<Option<N
 /// [`ErrorKind::LookupFailed`](crate::ErrorKind::LookupFailed) if the exit
 /// relay could not look it up.
 pub async fn lookup_addr(net: &Net, address: IpAddr) -> std::io::Result<NameLookup> {
+    let address = address.to_canonical();
     let (names, file) = own_names(net, address)?;
     let found = match (names, file) {
         (Some(found), _) => Some(found),
@@ -532,6 +550,7 @@ fn own_names(
         ));
     }
     let (names, file) = net.shared.names().names_of(address, net.hosts_file)?;
+    let names = host_names(names);
     if names.is_empty() {
         return Ok((None, file));
     }
@@ -544,9 +563,17 @@ fn own_names(
     ))
 }
 
-/// Returns the hosts file's `names` as a lookup, or `None` if there are
-/// none.
+/// Keeps those of `names` that are host names, such as the hosts file's
+/// names, in which a line may list anything.
+fn host_names(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|name| super::host_name(name).is_ok());
+    names
+}
+
+/// Returns the host names among the hosts file's `names` as a lookup, or
+/// `None` if there are none.
 fn from_file(names: Vec<String>) -> Option<NameLookup> {
+    let names = host_names(names);
     (!names.is_empty()).then_some(NameLookup {
         names,
         source: Source::HostsFile,
@@ -555,12 +582,15 @@ fn from_file(names: Vec<String>) -> Option<NameLookup> {
 
 /// Passes on what the application's names `found`, and fails for an
 /// address that is not public if they found nothing, since only a public
-/// address may be looked up through Tor.
+/// address may be looked up through Tor. An address the Tor client would
+/// refuse to look up fails here too, without starting the client.
 fn unanswered_if_private(
     address: IpAddr,
     found: Option<NameLookup>,
 ) -> std::io::Result<Option<NameLookup>> {
-    if found.is_none() && !super::is_public_destination(address) {
+    if found.is_none()
+        && (!super::is_public_destination(address) || crate::arti::refuses_reverse_lookup(address))
+    {
         return Err(no_name(address));
     }
     Ok(found)

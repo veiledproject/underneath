@@ -1822,7 +1822,8 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
     let hosts = dir.join("hosts");
     std::fs::write(
         &hosts,
-        "10.1.2.3 nas.example.net\n10.1.2.3 Files.Example.Net. nas.example.net\n10.9.9.9 other.example.net\n",
+        "10.1.2.3 nas.example.net\n10.1.2.3 Files.Example.Net. nas.example.net\n10.9.9.9 other.example.net\n\
+         10.5.5.5 * good.example.net\n10.6.6.6 *\n",
     )
     .unwrap();
     let book: IpAddr = "10.4.4.4".parse().unwrap();
@@ -1841,6 +1842,11 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
     assert_eq!(found.names(), ["localhost"]);
     let found = lookup_addr(&net, "::1".parse().unwrap()).await.unwrap();
     assert_eq!(found.names(), ["localhost"]);
+    // An IPv4-mapped address is the IPv4 address.
+    let found = lookup_addr(&net, "::ffff:127.0.0.1".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found.names(), ["localhost"]);
 
     let found = lookup_addr(&net, book).await.unwrap();
     assert_eq!(found.source(), Source::AddressBook);
@@ -1853,14 +1859,39 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
         .await
         .unwrap();
     assert_eq!(found.source(), Source::HostsFile);
-    assert_eq!(found.names(), ["files.example.net", "nas.example.net"]);
+    // In the file's order, each name once: the first name on the first
+    // line is the canonical one.
+    assert_eq!(found.names(), ["nas.example.net", "files.example.net"]);
     assert_eq!(
         blocking::lookup_addr(&net, "10.1.2.3".parse().unwrap()).unwrap(),
         found
     );
+    assert_eq!(
+        lookup_addr_known(&net, "::ffff:10.1.2.3".parse().unwrap())
+            .unwrap()
+            .unwrap(),
+        found
+    );
+    // A word that is not a host name is left out.
+    let found = lookup_addr(&net, "10.5.5.5".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(found.names(), ["good.example.net"]);
 
     // A private address that nothing names is answered by no one.
-    for unnamed in ["10.200.0.1", "192.168.1.1", "fd00::1", "169.254.1.1"] {
+    // Nor is one that the client would refuse to look up, such as one of
+    // the shared address space (RFC 6598), or one whose every name was
+    // left out.
+    for unnamed in [
+        "10.200.0.1",
+        "192.168.1.1",
+        "fd00::1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "::ffff:100.64.0.1",
+        "10.6.6.6",
+    ] {
         let address: IpAddr = unnamed.parse().unwrap();
         let error = lookup_addr(&net, address).await.unwrap_err();
         assert_eq!(

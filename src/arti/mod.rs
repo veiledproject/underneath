@@ -1182,6 +1182,38 @@ fn private_network(
     Some(())
 }
 
+/// Returns whether the client refuses to look up the names of `address`
+/// through an exit relay, as it does after it has started.
+///
+/// This is arti-client's own rule for a reverse lookup, its
+/// `is_globally_reachable_unicast`, copied so that the crate refuses the
+/// same addresses before it starts the client: loopback, private, shared
+/// (RFC 6598), link-local, unspecified, broadcast and multicast IPv4
+/// addresses, and loopback, unspecified, unique local, link-local and
+/// multicast IPv6 addresses, an IPv4-mapped address judged as its IPv4
+/// address. The client is never told to look up local addresses.
+pub(crate) fn refuses_reverse_lookup(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || (first == 100 && second & 0b1100_0000 == 0b0100_0000)
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+        }
+    }
+}
+
 /// Returns whether `hex` is an RSA identity in Tor's notation: 40
 /// hexadecimal digits.
 #[cfg(feature = "private-network")]

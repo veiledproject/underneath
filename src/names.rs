@@ -311,7 +311,8 @@ impl Names {
         })
     }
 
-    /// Returns the names the address book gives `address`, in order, and
+    /// Returns the names the address book gives `address`, in the order of
+    /// the names, and
     /// the hosts file to read for more, unless `hosts_file` is false, as
     /// [`Names::given`] does for a name.
     ///
@@ -324,6 +325,8 @@ impl Names {
         hosts_file: bool,
     ) -> std::io::Result<(Vec<String>, Option<HostsFile>)> {
         self.fault()?;
+        // The address book has no order of its own, so its names come in
+        // the order of the names.
         let mut names: Vec<String> = self
             .book
             .iter()
@@ -509,8 +512,8 @@ impl HostsFile {
         }
     }
 
-    /// Returns the names the file lists for `address`, in order, each once,
-    /// or none if it does not list the address or does not exist.
+    /// Returns the names the file lists for `address`, in the file's order,
+    /// each once, or none if it does not list the address or does not exist.
     ///
     /// # Errors
     ///
@@ -722,8 +725,9 @@ impl Table {
 }
 
 impl Table {
-    /// Returns the names listed on the lines of `address`, in order, each
-    /// once.
+    /// Returns the names listed on the lines of `address`, in the file's
+    /// order, each once where it first appears: by the hosts file's
+    /// convention, the first name on a line is the address's canonical one.
     fn names_of(&self, address: IpAddr) -> Vec<String> {
         let Some(at) = self
             .addresses
@@ -733,16 +737,22 @@ impl Table {
         else {
             return Vec::new();
         };
-        let mut names: Vec<String> = Vec::new();
-        // The entries are sorted by name, so a name repeated on several
-        // lines comes in a run.
-        for entry in self.entries.iter().filter(|entry| entry.address == at) {
-            let name = named(&self.names, *entry);
-            if names.last().map(String::as_str) != Some(name) {
-                names.push(name.to_owned());
-            }
-        }
-        names
+        // The entries are sorted by name; their positions in the table's
+        // string are in the file's order.
+        let mut entries: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.address == at)
+            .copied()
+            .collect();
+        entries.sort_by_key(|entry| entry.start);
+        let mut seen = std::collections::HashSet::new();
+        entries
+            .into_iter()
+            .map(|entry| named(&self.names, entry))
+            .filter(|name| seen.insert(*name))
+            .map(str::to_owned)
+            .collect()
     }
 }
 

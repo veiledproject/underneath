@@ -277,11 +277,17 @@ transports, and, behind a feature, `private_network`. Behind these types:
 - **Lookups by address take the same steps.** `names::lookup_addr(&net,
   address)` returns an address's names: `localhost` for a loopback
   address, then the names the address book or the hosts file give it,
-  then the names a Tor exit relay finds (its PTR records), on the circuit
-  a connection to the address takes. Its `NameLookup` says which. An
+  then the names a Tor exit relay finds (its PTR records), under the
+  same isolation key as a connection to the address. Its `NameLookup`
+  says which. The hosts file's names come in the file's order, so the
+  first is the address's canonical name; the address book's come in the
+  order of the names; anything that is not a host name is left out. An
+  IPv4-mapped IPv6 address is looked up as its IPv4 address. An
   address that is not public, such as one of this machine's network, is
   never sent to an exit relay, which would learn it: if the application's
-  own names do not name it, the lookup fails with `NameNotFound`.
+  own names do not name it, the lookup fails with `NameNotFound`, and so
+  does one of an address the Tor client would refuse to look up, such as
+  one in the shared address space `100.64.0.0/10`.
   `names::lookup_addr_known` answers without Tor, and `names::blocking`
   has the blocking form. Tor's answers carry a time to live, which the
   Tor client does not pass on, so a lookup gives none.

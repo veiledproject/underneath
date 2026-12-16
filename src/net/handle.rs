@@ -240,9 +240,11 @@ impl Net {
     ///
     /// The exit relay that looks a name up is not chosen for the version,
     /// and Tor's request to look a name up names no version: whatever the
-    /// exit relay answers, the addresses of other versions are dropped. A
-    /// name the session knows, or an exit relay answers, with none of that
-    /// version fails as a name with no addresses does. An address written
+    /// exit relay answers, the addresses of other versions are dropped. For
+    /// a name the session knows, or an exit relay answers, with none of
+    /// that version, [`names::lookup`](crate::names::lookup) gives an empty
+    /// list, while [`lookup_host`](crate::net::lookup_host) and a
+    /// connection by name fail as for a name with no addresses. An address written
     /// as such is returned as it is, as `lookup_host` returns it.
     /// Connections are not limited: a connection to a name goes to
     /// whichever address the exit relay connects to.
@@ -255,7 +257,9 @@ impl Net {
     }
 
     /// Returns a handle on the same session whose lookups and connections by
-    /// name do not read the session's hosts file.
+    /// name do not read the session's hosts file, and whose lookups by
+    /// address ([`names::lookup_addr`](crate::names::lookup_addr)) do not
+    /// read it either.
     ///
     /// This is for an application that looks names up its own way, through
     /// Tor, and treats the hosts file as belonging to the system's lookups
