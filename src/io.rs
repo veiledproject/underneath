@@ -236,8 +236,8 @@ async fn closed(watch: &crate::direct::SystemWatch) {
 /// Never returns: a connection on loopback cannot tell a half-close from a
 /// close, so the end of the application's input stands for both.
 #[cfg(not(unix))]
-async fn closed(_: &crate::direct::SystemWatch) {
-    std::future::pending().await
+async fn closed(_watch: &crate::direct::SystemWatch) {
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
