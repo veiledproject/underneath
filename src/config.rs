@@ -569,6 +569,12 @@ impl Config {
     /// in the cache folder. [`purge_in`](crate::purge_in) removes what is
     /// kept there.
     ///
+    /// On Windows the crate reads no permissions: it creates the
+    /// application's folder with those it inherits from `folder`, and does
+    /// not check who else may enter it. Name a folder that only the user,
+    /// the system and its administrators may enter, as in the user's
+    /// profile.
+    ///
     /// The path must be absolute, and on Windows a path on a drive, for the
     /// same reasons as [`Config::hosts_file`]'s: a relative path would name
     /// a different folder depending on where the process runs, and a folder
@@ -598,9 +604,19 @@ impl Config {
     /// folder for such files names it here, such as iOS's `tmp` or
     /// Android's `getCacheDir()`.
     ///
-    /// The working folder is made inside it, only the user may enter it,
-    /// and it is removed when the session ends, as always. The path must be
-    /// absolute, and on Windows a path on a drive, as
+    /// The folder must exist already: it is not created, and the session
+    /// fails as its client starts if it is missing. The working folder is
+    /// made inside it, only the user may enter it, and it is removed when
+    /// the session ends, as always. The working folders that runs which
+    /// ended without removing theirs left are looked for in this folder
+    /// alone, not in the places the crate would choose: those left in
+    /// another folder, as before the application named this one, stay
+    /// until a run looks there again. On Windows the crate reads no
+    /// permissions, so the working folder has those it inherits from this
+    /// one: name a folder that only the user, the system and its
+    /// administrators may enter.
+    ///
+    /// The path must be absolute, and on Windows a path on a drive, as
     /// [`Config::state_folder`]'s must. With any other path
     /// [`Session::new`](crate::Session::new) fails, and says why.
     #[must_use]
@@ -617,18 +633,29 @@ impl Config {
     /// identifies the machine, such as systemd's `machine-id`, the
     /// hardware's UUID on macOS or the identifier Windows makes when it is
     /// installed. Sources that do not answer are left out. On iOS and
-    /// Android no such source can be read, so a state is kept only for the
-    /// application and its sandbox's user, the same on every device, and a
-    /// copy of the app's folder would open anywhere.
+    /// Android no source of the machine's identity can be read, so a state
+    /// is kept only for the application, the user's name in the
+    /// environment, if any, and the owner of the app's folder. Nothing
+    /// then ties it to the device, and whether a copy opens on another
+    /// depends on what the system there assigns: Android gives each
+    /// installation of an app a user of its own, which can differ from
+    /// device to device.
     ///
     /// `identity` replaces all of that. It is hashed into the key with the
     /// application's name, never used as it is, kept or shown. It may be a
     /// public identifier, such as iOS's `identifierForVendor`, but a secret
-    /// is better: 32 random bytes the application makes once and keeps in
-    /// the Keychain or the Android Keystore, readable on this device only.
-    /// Then a copy of the state opens nowhere else, and no one who knows an
-    /// identifier can derive the key. It must be 16 bytes to 1 KiB; with
-    /// any other length [`Session::new`](crate::Session::new) fails.
+    /// is better: 32 random bytes the application makes once and keeps on
+    /// this device only, in the Keychain on iOS, or on Android in a file
+    /// encrypted under a key of the Android Keystore, which never gives its
+    /// own keys out. Then a copy of the state opens nowhere else, and no
+    /// one who knows an identifier can derive the key; if the secret is
+    /// lost, as when the Keystore's key is, what was kept for it cannot be
+    /// opened again. It must be 16 bytes to 1 KiB; with any other length
+    /// [`Session::new`](crate::Session::new) fails.
+    ///
+    /// The crate clears its own copies of `identity` from memory once the
+    /// last configuration and session that hold it are dropped. A copy the
+    /// application keeps is the application's to clear.
     ///
     /// The key then depends on `identity` and the application's name
     /// alone, so the same two open the kept onion keys on any run and any

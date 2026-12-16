@@ -330,9 +330,13 @@
 //!
 //! Linux, macOS and Windows. The working files are kept in memory on Linux
 //! where a memory-backed folder has room for them, and on disk on other
-//! systems and when there is no room. On Windows no permissions are read or
+//! systems and when there is no room, unless [`Config::working_folder`]
+//! names the folder they are kept in. On Windows no permissions are read or
 //! set: the state is kept in `%LOCALAPPDATA%`, which Windows reserves for
 //! the user, and key files are not checked for being private to the user.
+//! A folder named with [`Config::state_folder`] or
+//! [`Config::working_folder`] keeps the permissions it has, which the
+//! crate does not check.
 //! Unix sockets and Unix pipes are available on Unix only, Windows' named
 //! pipes on Windows only, and Multipath TCP on Linux only.
 //!

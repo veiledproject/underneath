@@ -74,12 +74,12 @@ pub enum Event {
     /// Reported to the same observers as [`Event::Starting`].
     StateDiscarded,
     /// The session was asked to keep what speeds up its next start, but
-    /// cannot this run: there is no folder for it, the folder does not
-    /// belong to the user alone or cannot be locked, or the machine could
-    /// not be identified. Nothing is read, written or wiped, and this start
-    /// takes as long as a first one. It is also reported once the client
-    /// has started if a kept state is there that this run could not hold
-    /// or open: it is left as it is, and nothing is sealed over it.
+    /// cannot this run: there is no folder for it, or the folder does not
+    /// belong to the user alone or cannot be locked. Nothing is read,
+    /// written or wiped, and this start takes as long as a first one. It
+    /// is also reported once the client has started if a kept state is
+    /// there that this run could not hold, open or read: it is left as it
+    /// is, and nothing is sealed over it.
     ///
     /// Reported to the same observers as [`Event::Starting`].
     StateNotKept,
@@ -746,10 +746,14 @@ impl Session {
     /// [`ErrorKind::InvalidConfig`], if the configuration cannot be used:
     /// an application name that is not a plain file name, a name given to
     /// [`Config::resolve`](crate::Config::resolve) that the address book
-    /// cannot hold, a hosts file that is not named by a full path on this
-    /// machine, a private network without authorities, a pluggable
-    /// transport while the session refuses [`Exposure::Transport`] or
-    /// [`Exposure::Loopback`], a bridge that names a transport no
+    /// cannot hold, a hosts file, a folder for the state or a base of the
+    /// working folder that is not named by a full path on this machine, an
+    /// identity shorter than 16 bytes or longer than 1 KiB, a private
+    /// network without authorities or with one at an address no connection
+    /// can be made to, a pluggable transport given to a sandboxed session
+    /// or while the session refuses [`Exposure::Transport`] or
+    /// [`Exposure::Loopback`], a bridge at an address no connection can be
+    /// made to, a bridge that names a transport no
     /// [`Transport`](crate::bridge::Transport) serves, or a bridge at a private
     /// address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
@@ -1109,13 +1113,20 @@ impl Session {
     ///
     /// The key is not given to the session: [`Session::add_onion_key`] does
     /// that, with the clients it admits, if any. A kept key is sealed in a
-    /// file beside the Tor state, under a key derived from this user and
-    /// this machine, and does not expire. It does not open for another
-    /// user or on a machine with another identifier, but anyone who can
-    /// read the user's files can open it. A system with no machine
-    /// identifier gives none to the key, as the repository's
+    /// file beside the Tor state, and does not expire. It is sealed under a
+    /// key derived from the application and the identity the session
+    /// detects: this user and whatever identifies this machine, as the
+    /// repository's
     /// [`docs/STATE.md`](https://github.com/veiledproject/underneath/blob/main/docs/STATE.md)
-    /// explains. [`purge`](crate::purge) wipes it along with the state.
+    /// explains. It then does not open for another user or on a machine
+    /// that identifies itself otherwise, but anyone who can read the user's
+    /// files can open it. With an identity the application gives,
+    /// [`Config::identity`](crate::Config::identity), the key is derived
+    /// from that identity and the application alone, and the file opens
+    /// for them wherever it is. [`purge`](crate::purge), or
+    /// [`purge_in`](crate::purge_in) for a folder named with
+    /// [`Config::state_folder`](crate::Config::state_folder), wipes it
+    /// along with the state.
     ///
     /// Only the secret is kept, not the clients the address admits or its
     /// defences. The application keeps those itself, for example with
@@ -1124,11 +1135,14 @@ impl Session {
     /// and gives them to the key on each run.
     ///
     /// The file is in the user's cache folder, which the system, a cleaner
-    /// or the user may empty, and which backups commonly skip. A key lost
-    /// with it cannot be recovered, and the next call creates a new key for
-    /// a new address. The file stops opening if the user's name in the
-    /// environment or the machine's identifier changes, as on a freshly
-    /// installed system. For an address that must last, write the key out
+    /// or the user may empty, and which backups commonly skip, unless
+    /// [`Config::state_folder`](crate::Config::state_folder) names another.
+    /// A key lost with it cannot be recovered, and the next call creates a
+    /// new key for a new address. The file stops opening if what it was
+    /// sealed for changes: with the detected identity, the user's name in
+    /// the environment, the owner of its folder or what identifies the
+    /// machine, as on a freshly installed system; with a given identity,
+    /// that identity. For an address that must last, write the key out
     /// with [`OnionKey::write_service_dir`](crate::onion::OnionKey::write_service_dir),
     /// keep it somewhere safe, and read it with
     /// [`OnionKey::read_service_dir`](crate::onion::OnionKey::read_service_dir).
@@ -1140,13 +1154,15 @@ impl Session {
     /// a private network (so the key of a public network address is never
     /// published on a test network), or if no folder to keep keys in is
     /// known on the system. Returns `io::ErrorKind::InvalidData` if the kept
-    /// keys exist but cannot be opened, as on another machine, which is
+    /// keys exist but cannot be opened, as when they were sealed for another
+    /// identity, or if something other than a file has their name, which is
     /// never treated as there being none. Returns
     /// `io::ErrorKind::InvalidInput` for a label that is empty or longer
-    /// than 255 bytes, `io::ErrorKind::QuotaExceeded` for a new label when
-    /// 64 keys are kept already, and `io::ErrorKind::Other` if the machine's
-    /// identifier cannot be read on this run. Also returns any error from
-    /// the system.
+    /// than 255 bytes, and `io::ErrorKind::QuotaExceeded` for a new label
+    /// when 64 keys are kept already. Also returns any error from the
+    /// system with its kind, such as `io::ErrorKind::PermissionDenied` for
+    /// a file of keys the user may not read and write; the file is then
+    /// left as it is.
     pub fn keep_onion_key(&self, label: &str) -> std::io::Result<crate::onion::OnionKey> {
         self.shared.kept_keys()?.get_or_make(label)
     }
@@ -1397,10 +1413,11 @@ impl Shared {
     pub(crate) fn kept_keys(&self) -> std::io::Result<crate::state::Keys> {
         // A private network's authorities learn every address published on
         // it, so the kept keys are those of public network addresses only.
+        // Its Tor state is kept, apart from the public network's.
         if self.config.on_private_network() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "a session on a private network keeps nothing between runs, onion keys included",
+                "a session on a private network keeps no onion keys between runs",
             ));
         }
         if self.config.keep == crate::Keep::Nothing {
