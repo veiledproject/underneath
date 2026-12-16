@@ -892,15 +892,17 @@ the block reserved for traffic to be discarded, which is the same for
 every stream a client opens on one circuit. Every stream also has
 `onion_circuit()`, the circuit as a value of its own. The value is
 random, made when the client arrives: it says nothing about the client,
-nothing links two circuits, and no later run makes it again. It
-identifies a circuit, not a person, since one client can open many, so
-limiting by it slows a client but cannot bound one. It is off by default,
-because an access log would then record a value that links one client's
-requests, which the operator of an onion address may not want. Nothing
-routes `100::/64`, and no common check takes it for a loopback, private
-or local address, so code that trusts such addresses never trusts a
-client by it. C Tor's similar option uses `fc00:dead:beef:4dad::/64`, in
-the range of unique local addresses, which such code would trust.
+nothing links two circuits, and a later run practically never makes it
+again. It identifies a circuit, not a person, since one client can open
+many, so limiting by it slows a client but cannot bound one. It is off by
+default, because an access log would then record a value that links one
+client's requests, which the operator of an onion address may not want.
+The address is RFC 6666's discard-only block, which nothing routes, with
+port 0; the gate's `Zone` puts it in `Zone::Tor`. It is not loopback, and
+not a unique local address, as C Tor's similar `fc00:dead:beef:4dad::/64`
+is. Some checks, such as Python's `ipaddress`, count it as private, so
+code that trusts private addresses may trust a client by it: grant no
+trust by peer address on such a listener.
 
 An address made with `OnionKey::generate` lasts as long as its key. To
 keep an address from run to run, keep its key under a label the

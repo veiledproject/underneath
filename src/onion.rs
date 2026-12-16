@@ -704,11 +704,13 @@ impl Circuit {
     ///
     /// The address is IPv6, in `100::/64`, the block RFC 6666 reserves for
     /// traffic to be discarded, with the circuit in its last 64 bits, and
-    /// port 0. Nothing routes that block, and no common check takes it for
-    /// a loopback, private or local address, so code that trusts such
-    /// addresses never trusts a client by it. That is also why it is not
-    /// C Tor's `fc00:dead:beef:4dad::/64`, which lies in the range of unique
-    /// local addresses.
+    /// port 0. Nothing routes that block, and the crate's own
+    /// [`Zone`](crate::gate::Zone) puts it in [`Zone::Tor`](crate::gate::Zone::Tor). It is not
+    /// loopback, and not in the range of unique local addresses, as C Tor's
+    /// `fc00:dead:beef:4dad::/64` is. Some checks do count it as private,
+    /// such as Python's `ipaddress`, so code that trusts private addresses
+    /// may trust a client by it: don't grant trust by a peer address on a
+    /// listener that reports circuits.
     ///
     /// # Examples
     ///
@@ -1335,14 +1337,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_circuit_is_an_address_that_nothing_trusts_as_local() {
+    fn a_circuit_is_a_discard_only_address_outside_the_machine_and_its_network() {
         let circuit = Circuit::new([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
         let addr = circuit.addr();
         assert_eq!(addr.to_string(), "[100::1234:5678:9abc:def0]:0");
         let std::net::IpAddr::V6(ip) = addr.ip() else {
             panic!("an IPv6 address");
         };
-        // In the discard-only block, and nothing code commonly trusts.
+        // In the discard-only block: not loopback, unique local or link-local.
         assert_eq!(ip.segments()[..4], [0x100, 0, 0, 0]);
         assert!(!ip.is_loopback());
         assert!(!ip.is_unspecified());

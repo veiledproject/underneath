@@ -649,9 +649,14 @@ impl Tor {
 async fn rendezvous(request: tor_hsservice::RendRequest, ports: Ports, held: super::runtime::Held) {
     // One identifier for the client's circuit, shared by every stream on
     // it. It is random, so it says nothing of the client, nothing links it
-    // to another circuit, and no later run can make it again.
+    // to another circuit, and a later run practically never makes it again.
+    // Without a random source the client is turned away, rather than given
+    // streams with no circuit to report.
     let mut circuit = [0; 8];
-    let circuit = crate::random::fill(&mut circuit).then_some(circuit);
+    if !crate::random::fill(&mut circuit) {
+        let _ = request.reject().await;
+        return;
+    }
     let Ok(mut streams) = request.accept().await else {
         return;
     };
@@ -666,7 +671,7 @@ async fn rendezvous(request: tor_hsservice::RendRequest, ports: Ports, held: sup
 /// streams waiting as it holds, the stream is refused by closing the
 /// client's circuit. The answer is the same in both cases, and is the one
 /// an onion address commonly gives for a port it does not answer on.
-async fn hand(request: StreamRequest, ports: Ports, circuit: Option<[u8; 8]>) {
+async fn hand(request: StreamRequest, ports: Ports, circuit: [u8; 8]) {
     let port = match request.request() {
         IncomingStreamRequest::Begin(begin) => Some(begin.port().get()),
         _ => None,
@@ -680,9 +685,7 @@ async fn hand(request: StreamRequest, ports: Ports, circuit: Option<[u8; 8]>) {
     };
     if let Ok(stream) = request.accept(Connected::new_empty()).await {
         let stream = super::ending::stream(stream);
-        if let Some(circuit) = circuit {
-            stream.came_on(circuit);
-        }
+        stream.came_on(circuit);
         place.send(stream);
     }
 }
