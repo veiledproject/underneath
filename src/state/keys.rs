@@ -35,8 +35,8 @@ pub(crate) struct Keys {
 impl Keys {
     /// Returns the kept keys of `application`, if there is a folder to keep
     /// them in.
-    pub(crate) fn of(application: &str) -> std::io::Result<Self> {
-        let folder = location(application).ok_or_else(|| {
+    pub(crate) fn of(application: &str, base: Option<&Path>) -> std::io::Result<Self> {
+        let folder = location(application, base).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "no folder to keep onion keys in is known on this system",

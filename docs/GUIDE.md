@@ -116,6 +116,16 @@ name `Session::new` fails with `io::ErrorKind::InvalidInput`, holding the
 crate's `ErrorKind::InvalidConfig`, as it does for every other mistake it
 can see in a configuration before anything is created or opened.
 
+Where the system has no cache folder the crate knows, or none the
+application may write to, as in a container, on a serverless host where
+only `/tmp` is writable, or on a phone that gives each application a
+folder of its own, name the folder with `Config::state_folder`. The state
+and its onion keys then go in a folder named after the application inside
+it, which must belong to the user alone, as in the cache folder, and
+`underneath::purge_in(folder, "myapp")` wipes them. The path must be
+absolute, and on Windows a path on a drive, for the same reasons as the
+hosts file's (below).
+
 ## Async code and other libraries
 
 `underneath::runtime` builds the runtime async code runs on and spawns
@@ -388,7 +398,8 @@ let config = Config::new("myapp")
 ```
 
 `Config::strict` refuses every exposure, and `underneath::purge("myapp")`
-wipes the kept state.
+wipes the kept state (`underneath::purge_in(folder, "myapp")` for a state
+kept with `Config::state_folder`).
 
 ### The hosts file
 

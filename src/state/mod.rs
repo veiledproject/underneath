@@ -175,7 +175,11 @@ impl Store {
     /// # Errors
     ///
     /// Returns why no state is kept this run, if `keep` asks for one.
-    pub(crate) fn open_or_why(application: &str, keep: Keep) -> Result<Option<Self>, NotKept> {
+    pub(crate) fn open_or_why(
+        application: &str,
+        keep: Keep,
+        base: Option<&Path>,
+    ) -> Result<Option<Self>, NotKept> {
         if keep == Keep::Nothing {
             return Ok(None);
         }
@@ -184,7 +188,7 @@ impl Store {
         if identity::machine_id().is_none() {
             return Err(NotKept::NoIdentity);
         }
-        let folder = location(application).ok_or(NotKept::NoFolder)?;
+        let folder = location(application, base).ok_or(NotKept::NoFolder)?;
         Self::open_in(application, &folder, keep).map(Some)
     }
 
@@ -696,15 +700,50 @@ impl Drop for Store {
 /// is nothing to purge.
 pub fn purge(application: &str) -> std::io::Result<()> {
     check_application(application)?;
-    match location(application) {
-        Some(folder) => purge_in(&folder),
+    match location(application, None) {
+        Some(folder) => wipe_folder(&folder),
+        None => Ok(()),
+    }
+}
+
+/// Deletes the state that `application` keeps in `folder`, as
+/// [`Config::state_folder`](crate::Config::state_folder) names it,
+/// including the onion keys kept with it, and the application's folder
+/// inside `folder`, but not `folder` itself.
+///
+/// Everything [`purge`] says of how files are removed holds here.
+///
+/// # Examples
+///
+/// ```no_run
+/// underneath::purge_in("/tmp/state", "myapp")?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`purge`], and also `io::ErrorKind::InvalidInput`, holding an
+/// [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig), if
+/// `folder` is not named by a full path on this machine, as
+/// [`Config::state_folder`](crate::Config::state_folder) requires.
+pub fn purge_in(folder: impl AsRef<Path>, application: &str) -> std::io::Result<()> {
+    check_application(application)?;
+    let folder = folder.as_ref();
+    if !crate::names::names_a_local_file(folder) {
+        return Err(crate::Error::invalid_config(
+            "the folder for the state is not named by a full path on this machine",
+        )
+        .into());
+    }
+    match location(application, Some(folder)) {
+        Some(folder) => wipe_folder(&folder),
         None => Ok(()),
     }
 }
 
 /// Deletes the state in `folder`, and the folder with it, if it is a folder
 /// the state is kept in; any other folder is left as it is.
-fn purge_in(folder: &Path) -> std::io::Result<()> {
+fn wipe_folder(folder: &Path) -> std::io::Result<()> {
     // Only a folder that is not there has nothing to purge: one that
     // cannot be looked at is an error, not a purge that worked.
     match fs::symlink_metadata(folder) {
@@ -1030,8 +1069,16 @@ fn slots_around(now: u64) -> impl Iterator<Item = u64> {
 /// application data, which does not roam to other machines. Values from
 /// the environment are used only if they are absolute paths: a relative
 /// one would depend on where the application happens to run.
-fn location(application: &str) -> Option<PathBuf> {
-    location_from(application, |variable| std::env::var_os(variable))
+///
+/// With `base`, the folder the application named with
+/// [`Config::state_folder`](crate::Config::state_folder), the state's folder
+/// is in it instead, if it is a full path on this machine.
+fn location(application: &str, base: Option<&Path>) -> Option<PathBuf> {
+    match base {
+        Some(base) => (is_plain_name(application) && crate::names::names_a_local_file(base))
+            .then(|| base.join(application)),
+        None => location_from(application, |variable| std::env::var_os(variable)),
+    }
 }
 
 /// Returns the location of the state file's folder, with `environment`
@@ -1469,7 +1516,7 @@ mod tests {
             Some(NotKept::NotPrivate)
         );
         assert_eq!(
-            purge_in(&link).unwrap_err().kind(),
+            wipe_folder(&link).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(fs::read(real.join(FILE_NAME)).unwrap(), b"another file");
@@ -1488,7 +1535,7 @@ mod tests {
                 Some(NotKept::NotPrivate),
                 "{mode:o}"
             );
-            assert!(purge_in(&open).is_err(), "{mode:o}");
+            assert!(wipe_folder(&open).is_err(), "{mode:o}");
             assert_eq!(
                 fs::read(open.join(FILE_NAME)).unwrap(),
                 b"another file",
@@ -1510,10 +1557,10 @@ mod tests {
         assert!(state_folder(&own).is_ok());
         store(&own).save(&work).unwrap();
         assert!(own.join(FILE_NAME).exists());
-        purge_in(&own).unwrap();
+        wipe_folder(&own).unwrap();
         assert!(!own.exists());
         // A purge creates nothing where there is nothing.
-        purge_in(&own).unwrap();
+        wipe_folder(&own).unwrap();
         assert!(!own.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1587,7 +1634,7 @@ mod tests {
         }
         untouched("a wipe");
         assert!(link.is_symlink());
-        purge_in(&dir).unwrap();
+        wipe_folder(&dir).unwrap();
         untouched("a purge");
         // A link under the name of a file being written, as a clean-up
         // wipes those left behind by a crash.
@@ -1638,12 +1685,12 @@ mod tests {
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
         // Root looks into any folder, so there is nothing to show as root.
         let as_root = fs::read_dir(&closed).is_ok();
-        let purged = purge_in(&closed.join("app"));
+        let purged = wipe_folder(&closed.join("app"));
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
         if !as_root {
             assert!(purged.is_err(), "{purged:?}");
         }
-        assert!(purge_in(&dir.join("never")).is_ok());
+        assert!(wipe_folder(&dir.join("never")).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1678,7 +1725,7 @@ mod tests {
         assert!(notes.exists());
         // A purge removes every file being written, however recent.
         drop(held);
-        purge_in(&dir).unwrap();
+        wipe_folder(&dir).unwrap();
         assert!(!new.exists());
         assert!(notes.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -2015,6 +2062,36 @@ mod tests {
         assert!(!dir.join(FILE_NAME).exists());
         drop(held);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_the_application_names_holds_the_state_in_a_folder_of_its_own() {
+        let base = folder_for("named-base");
+        assert_eq!(location("app", Some(&base)), Some(base.join("app")));
+        // Only a full path, and only a plain application name.
+        assert_eq!(location("app", Some(Path::new("state"))), None);
+        assert_eq!(location("../app", Some(&base)), None);
+        // The application's folder is made, private, and holds what is kept.
+        let store = Store::open_or_why("app", Keep::State, Some(&base)).unwrap();
+        assert!(store.is_some());
+        let folder = base.join("app");
+        assert!(trusted(&folder));
+        // A folder left empty is removed, as in the cache folder.
+        drop(store);
+        assert!(!folder.exists());
+        let store = Store::open_or_why("app", Keep::State, Some(&base)).unwrap();
+        fs::write(folder.join(FILE_NAME), b"sealed").unwrap();
+        drop(store);
+        assert!(folder.join(FILE_NAME).exists());
+        // Purged there, and nowhere else: the named folder itself stays.
+        purge_in(&base, "app").unwrap();
+        assert!(!folder.exists());
+        assert!(base.exists());
+        // Purging again finds nothing, and a relative folder is refused.
+        purge_in(&base, "app").unwrap();
+        let refused = purge_in("state", "app").unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

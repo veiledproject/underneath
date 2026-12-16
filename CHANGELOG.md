@@ -13,6 +13,15 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- `Config::state_folder`, to keep the state and its onion keys in a folder
+  the application names, where the system has no cache folder the crate
+  knows or none it may write to, and `purge_in`, to wipe what is kept
+  there.
+
 ## [0.1.0] - 2026-12-16
 
 The first release.

@@ -1369,7 +1369,10 @@ impl Shared {
                 "this session keeps nothing between runs, onion keys included",
             ));
         }
-        crate::state::Keys::of(&self.config.application)
+        crate::state::Keys::of(
+            &self.config.application,
+            self.config.state_folder.as_deref(),
+        )
     }
 
     /// Gives the session `key`, so a listener can be bound to its onion
@@ -1784,7 +1787,8 @@ impl Shared {
                     let _ = runtime.spawn_blocking(crate::state::know_the_machine).await;
                 }
             }
-            starting.store = Store::open_or_why(&name, keep).unwrap_or_else(|_| {
+            let base = self.config.state_folder.as_deref();
+            starting.store = Store::open_or_why(&name, keep, base).unwrap_or_else(|_| {
                 events(Event::StateNotKept);
                 None
             });
@@ -2545,6 +2549,9 @@ mod tests {
             mistake(Config::new("underneath-test").hosts_file("hosts")),
             (ErrorKind::InvalidConfig, None)
         );
+        let error = Session::new(Config::new("underneath-test").state_folder("state")).unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+        assert!(error.to_string().contains("full path"), "{error}");
         #[cfg(feature = "private-network")]
         assert_eq!(
             mistake(Config::new("underneath-test").private_network([])),

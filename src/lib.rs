@@ -273,8 +273,9 @@
 //! The session listens on an onion address of its own like any other
 //! address, once it has the address's [`OnionKey`](onion::OnionKey). The key can be generated
 //! in memory, read from C Tor's files, or kept between runs under a label
-//! the application chooses, in the user's cache folder, for as long as that
-//! folder and the machine last. No port is opened on the machine: only Tor
+//! the application chooses, in the user's cache folder or the folder
+//! [`Config::state_folder`] names, for as long as that folder and the
+//! machine last. No port is opened on the machine: only Tor
 //! reaches the address, and if the key admits only some clients, only those
 //! clients can find it. That decides who can discover the address, not who
 //! may use it: [`Session::set_onion_clients`] says what a client keeps.
@@ -381,7 +382,7 @@ pub use config::{Config, Keep};
 pub use error::{Error, ErrorKind};
 pub use net::handle::Net;
 pub use session::{Blockage, Event, Session};
-pub use state::purge;
+pub use state::{purge, purge_in};
 pub(crate) use stream::Stream;
 #[cfg(feature = "macros")]
 #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]

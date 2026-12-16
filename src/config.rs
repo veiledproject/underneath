@@ -73,6 +73,7 @@ pub enum Keep {
 pub struct Config {
     pub(crate) application: String,
     pub(crate) keep: Keep,
+    pub(crate) state_folder: Option<std::path::PathBuf>,
     pub(crate) relay_setup: Option<RelaySetup>,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
     pub(crate) transports: Vec<crate::bridge::Transport>,
@@ -91,6 +92,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("application", &self.application)
             .field("keep", &self.keep)
+            .field("state_folder", &self.state_folder)
             .field("relay_setup", &self.relay_setup.is_some())
             .field("bridges", &self.bridges.len())
             .field("transports", &self.transports.len())
@@ -121,6 +123,7 @@ impl Config {
         Self {
             application: application.to_owned(),
             keep: Keep::default(),
+            state_folder: None,
             relay_setup: None,
             bridges: Vec::new(),
             transports: Vec::new(),
@@ -149,6 +152,13 @@ impl Config {
         use crate::Error;
         use crate::gate::Endpoint;
         crate::state::check_application(&self.application)?;
+        if let Some(folder) = &self.state_folder
+            && !crate::names::names_a_local_file(folder)
+        {
+            return Err(Error::invalid_config(
+                "the folder for the state is not named by a full path on this machine",
+            ));
+        }
         if let Some(why) = self.names.mistake() {
             return Err(Error::invalid_config(why));
         }
@@ -515,6 +525,41 @@ impl Config {
     #[must_use]
     pub fn keep(mut self, keep: Keep) -> Self {
         self.keep = keep;
+        self
+    }
+
+    /// Keeps the state in `folder` instead of the user's cache folder.
+    ///
+    /// The state and the onion keys kept with it go in a folder named after
+    /// the application inside `folder`, as they would in the cache folder,
+    /// and a session on a private network keeps its own beside it. Name a
+    /// folder where the system has no cache folder the crate knows, or
+    /// none it may write to, such as a container's or a serverless host's,
+    /// or a folder the host gives the application, such as Android's
+    /// `getNoBackupFilesDir()`. The folder is created if it is missing, and
+    /// the application's folder inside it must belong to the user alone, as
+    /// in the cache folder. [`purge_in`](crate::purge_in) removes what is
+    /// kept there.
+    ///
+    /// The path must be absolute, and on Windows a path on a drive, for the
+    /// same reasons as [`Config::hosts_file`]'s: a relative path would name
+    /// a different folder depending on where the process runs, and a folder
+    /// on another machine would be reached over the network, outside Tor.
+    /// With any other path [`Session::new`](crate::Session::new) fails, and
+    /// says why.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::Config;
+    ///
+    /// // On a host where only /tmp may be written.
+    /// let config = Config::new("myapp").state_folder("/tmp/state");
+    /// # let _ = config;
+    /// ```
+    #[must_use]
+    pub fn state_folder(mut self, folder: impl Into<std::path::PathBuf>) -> Self {
+        self.state_folder = Some(folder.into());
         self
     }
 
