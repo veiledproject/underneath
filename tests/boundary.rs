@@ -1933,7 +1933,14 @@ fn the_options_for_a_host_refuse_what_they_cannot_use() {
     invalid(Config::new("test").identity(vec![1; 15]));
     invalid(Config::new("test").identity(vec![1; 1025]));
     invalid(Config::new("test").working_folder("relative/work"));
-    let transport = underneath::bridge::Transport::new("/usr/bin/obfs4proxy", ["obfs4"]).unwrap();
+    // A path that is absolute on the system the test runs on, so that the
+    // transport itself is valid and only the sandbox refuses it.
+    let program = if cfg!(windows) {
+        r"C:\Tor\obfs4proxy.exe"
+    } else {
+        "/usr/bin/obfs4proxy"
+    };
+    let transport = underneath::bridge::Transport::new(program, ["obfs4"]).unwrap();
     invalid(Config::new("test").sandboxed().transport(transport));
     // The shortest and longest identities are taken.
     for length in [16, 1024] {
