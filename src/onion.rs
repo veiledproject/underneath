@@ -1042,8 +1042,10 @@ impl OnionKey {
     /// Returns the key's expanded ed25519 secret key, in the form C Tor
     /// keeps it, as [`OnionKey::from_expanded`] takes it, so that an
     /// application can keep the key in a store of its own. A key made from
-    /// a seed returns what the seed expanded to; the seed itself is not
-    /// kept.
+    /// a seed returns what the seed expanded to, with its scalar reduced
+    /// as the Tor client holds it, which can differ in its bytes from C
+    /// Tor's own expansion of the seed while giving the same address and
+    /// signatures; the seed itself is not kept.
     ///
     /// The returned array is a copy the key no longer looks after: clear it
     /// once it is stored, for example with the `zeroize` crate. The clients

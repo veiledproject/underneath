@@ -85,6 +85,15 @@ const PARTS: &[Part] = &[
                        day, in UTC)",
         digest: 0x443d_7a52_b167_ea58,
     },
+    Part {
+        file: "src/address.rs",
+        from: "pub(crate) fn is_globally_reachable_unicast(addr: IpAddr) -> bool {",
+        to: "\n}\n",
+        relied_on_in: "src/arti/mod.rs (`refuses_reverse_lookup`: the addresses \
+                       the client refuses to look up by address, refused before \
+                       it is started)",
+        digest: 0x2aeb_877e_d88c_bcec,
+    },
 ];
 
 /// The calls that end the process, written by their path.
