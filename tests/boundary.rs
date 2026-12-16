@@ -1888,3 +1888,61 @@ async fn an_address_is_named_by_the_application_first_and_a_private_one_by_no_on
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A stream handed over as a socket of the system's own carries what the
+/// stream carries, both ways, and passes each side's end on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_carries_both_ways_through_a_system_socket() {
+    use std::io::{Read as _, Write as _};
+
+    let (session, _) = session(Config::new("test"));
+    let net = session.net();
+    let listener = TcpListener::bind(&net, "127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stream = TcpStream::connect(&net, address).await.unwrap();
+    let (mut accepted, _) = listener.accept().await.unwrap();
+    let mut socket = underneath::io::system_socket(stream).unwrap();
+
+    let written = tokio::task::spawn_blocking(move || {
+        socket.write_all(b"through the system socket").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        answer
+    });
+    let mut asked = String::new();
+    accepted.read_to_string(&mut asked).await.unwrap();
+    assert_eq!(asked, "through the system socket");
+    accepted.write_all(b"and back").await.unwrap();
+    accepted.shutdown().await.unwrap();
+    assert_eq!(written.await.unwrap(), "and back");
+}
+
+/// What the options for a host can get wrong is a mistake in the
+/// configuration, found before anything starts.
+#[test]
+fn the_options_for_a_host_refuse_what_they_cannot_use() {
+    let invalid = |config: Config| {
+        let error = Session::new(config).unwrap_err();
+        assert_eq!(
+            underneath::Error::of(&error).map(underneath::Error::kind),
+            Some(underneath::ErrorKind::InvalidConfig),
+            "{error}"
+        );
+    };
+    invalid(Config::new("test").identity(vec![1; 15]));
+    invalid(Config::new("test").identity(vec![1; 1025]));
+    invalid(Config::new("test").working_folder("relative/work"));
+    let transport = underneath::bridge::Transport::new("/usr/bin/obfs4proxy", ["obfs4"]).unwrap();
+    invalid(Config::new("test").sandboxed().transport(transport));
+    // The shortest and longest identities are taken.
+    for length in [16, 1024] {
+        assert!(Session::new(Config::new("test").identity(vec![1; length])).is_ok());
+    }
+    // The identity is never shown.
+    let shown = format!(
+        "{:?}",
+        Config::new("test").identity(b"a secret of the host".to_vec())
+    );
+    assert!(!shown.contains("secret"), "{shown}");
+}

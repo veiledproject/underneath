@@ -31,9 +31,29 @@ follows Underneath's pin, as the guide's Building section says.
   the application's own names first, then through a Tor exit relay for a
   public address. An address that is not public is never sent to an exit
   relay. `NameLookup` gives the names and where they came from.
+- `Config::identity`, which gives the identity the kept state and onion
+  keys are sealed for in place of the detected one, on every system; with
+  it, the same identity and application open them on any machine.
+- The detected identity gathers every source the system offers and
+  leaves out those that do not answer: the hardware's UUID on macOS and
+  Windows' `MachineGuid` through the system's own interfaces, so a
+  sandbox finds them too; `/etc/hostid` and the hardware's UUID on the
+  BSDs; and the hardware's UUID on Linux where it may be read. A state is
+  no longer left unkept because a source could not be read.
+- `Config::working_folder`, for a host that gives the application a
+  folder for its working files, and `Config::sandboxed`, for a host that
+  forbids starting programs; on iOS, tvOS, watchOS and visionOS every
+  session is sandboxed.
+- `Session::suspend`, `Session::resume` and `Session::network_changed`,
+  for an application that the system suspends or whose network changes.
+- `io::system_socket`, which turns a stream through Tor into a socket of
+  the system's own, `io::SystemSocket`, for code that needs a descriptor.
 - `OnionKey::to_expanded` and `ClientKey::to_bytes`, which give a key's
   secret back, as `OnionKey::from_expanded` and `ClientKey::from_bytes`
   take it, for an application that keeps keys in a store of its own.
+- Every platform the bindings ship for is tested: Linux, macOS and
+  Windows on x86_64 and arm64, Linux with musl, and armv7, ppc64le and
+  the big-endian s390x under emulation.
 
 ## [0.1.0] - 2026-12-16
 

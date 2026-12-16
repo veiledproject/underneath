@@ -157,6 +157,13 @@ async fn run(name: &str, description: &Path) {
         "exit" => {
             let session = Session::new(on_network(description)).expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+            // Asleep, the next stream wakes the client; after a change of
+            // network, streams take new circuits.
+            session.suspend();
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+            session.resume();
+            session.network_changed();
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "name" => {
             // The exit looks the name up; the session reads no hosts file.

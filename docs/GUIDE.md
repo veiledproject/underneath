@@ -126,6 +126,31 @@ it, which must belong to the user alone, as in the cache folder, and
 absolute, and on Windows a path on a drive, for the same reasons as the
 hosts file's (below).
 
+The state is sealed for an identity, which the crate detects from every
+source the system offers: the user's name, the owner of the state's
+folder, and whatever identifies the machine, such as systemd's
+`machine-id` on Linux, `/etc/hostid` on FreeBSD, the hardware's UUID on
+macOS and the identifier Windows makes when it is installed. A source
+that does not answer is left out; nothing fails for it. On iOS and
+Android no source of the machine's identity can be read, so give one with
+`Config::identity(bytes)`, which replaces the detected identity whole,
+on every system. A secret is better than an identifier: 32 random bytes
+the application makes once and keeps in the Keychain or the Android
+Keystore, readable on this device only. The identity and the
+application's name alone then make the key, so the same two open the
+kept onion keys anywhere, and the Tor state until it expires. Either
+identity goes into the key through HKDF with the application's name and
+the week, and is never kept or shown.
+
+A host that gives the application a folder for its working files, such
+as iOS's `tmp` or Android's `getCacheDir()`, names it with
+`Config::working_folder`; the session's working folder is then made
+there. A host that forbids starting programs, such as the App Sandbox on
+macOS, wants `Config::sandboxed()`: the machine is then identified only
+through the system's own interfaces and files, and a pluggable
+transport, which is a program, is a mistake in the configuration. On iOS
+every session is sandboxed.
+
 ## Async code and other libraries
 
 `underneath::runtime` builds the runtime async code runs on and spawns
@@ -535,6 +560,18 @@ async fn connect(net: &Net) -> std::io::Result<()> {
 
 ## Advanced use
 
+- **A socket of the system's own**: `io::system_socket(stream)` turns a
+  stream through Tor into a socket the system made, for code that needs a
+  descriptor or a handle: OpenSSL's `SSL_set_fd`, Python's `ssl`, Go's
+  netpoller, SwiftNIO. A task on the crate's runtime carries the data
+  between them until both ends close. The `SystemSocket` it returns has
+  the same methods everywhere, and gives its descriptor through the
+  system's own traits. On Unix it is one end of a socket pair, with no
+  address; on Windows a connection on loopback, to a listener that lives
+  only for that one connection and checks it is its own. Either way it
+  carries the application's own stream within its process, so the gate
+  does not count it as an exposure.
+
 - **Zones**: `gate::Zone::of(addr)` says where a connection to an address
   goes, nearest first: this machine, the local network, or through Tor.
   An application that follows one address to the next, as with a
@@ -857,7 +894,8 @@ A kept key is sealed next to the Tor state, as described in
 `purge` wipe it. If a file of kept keys exists but cannot be read or
 opened, that is an error: no new key is made in its place, and nothing is
 written over it. The file lives in the user's cache folder and is sealed
-under a key derived from the user and the machine. A cleaner that empties
+under a key derived from the user and the machine, or from the identity
+the application gives (`Config::identity`). A cleaner that empties
 that folder, a backup that leaves it out, a reinstalled system or a
 changed user name loses the key, and the address with it, for good. For
 an address that must last, write the key out with
@@ -949,6 +987,15 @@ refuse 32 bytes that are not a public key.
 
 A session suits a service that runs for months as well as a tool that
 runs for a second, with nothing extra to call:
+
+- **An application that the system suspends, or whose network changes,
+  can say so.** `session.suspend()` puts the client to sleep while the
+  application cannot use the network, such as an app sent to the
+  background on a phone: its background work stops, and the next
+  connection wakes it, as `session.resume()` does. `session.network_changed()`
+  drops the circuits built over the old network, so new streams do not
+  wait on paths that may be gone, and wakes the client. Nothing needs
+  them: a client that is never told finds out as connections fail.
 
 - **The state is sealed while the client runs**: shortly after it can
   build circuits, after each consensus it receives, and within ten
@@ -1045,9 +1092,11 @@ Underneath:
   that of the consensus last used. It is sealed under a key derived from
   the user, the machine and the week, so a copy of the file alone opens
   on no other machine with another identifier, nor for another user, and
-  it expires on its own after about a month. A system with no machine
-  identifier at all gives none to the key, so a copy opens on another such
-  system for the same application, user name and user id. A file
+  it expires on its own after about a month. A system where no source of
+  the machine's identity answers gives none to the key, so a copy opens
+  on another such system for the same application, user name and user
+  id; an application there gives an identity of its own. With one given,
+  the key is derived from it, the application and the week alone. A file
   that is discarded, purged or replaced by a newer one is overwritten
   first. A replaced file of kept onion keys is overwritten only once its
   folder has been flushed to disk, which Windows provides no call for.
@@ -1059,6 +1108,8 @@ The sealing is ChaCha20-Poly1305 under a key derived from the
 application, the user, the machine and the week. It is obfuscation with
 expiry, not secrecy from someone who can read the user's files: every
 input to the key can be read or guessed by any account on the machine.
+An identity the application gives, kept as a secret in the platform's
+key store, makes it secrecy from anyone without that secret.
 
 A state that cannot be used means a fresh start. It is discarded once
 that start has succeeded, which `Event::StateDiscarded` reports. Until

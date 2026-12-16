@@ -74,6 +74,9 @@ pub struct Config {
     pub(crate) application: String,
     pub(crate) keep: Keep,
     pub(crate) state_folder: Option<std::path::PathBuf>,
+    pub(crate) working_folder: Option<std::path::PathBuf>,
+    pub(crate) identity: Option<Given>,
+    pub(crate) sandboxed: bool,
     pub(crate) relay_setup: Option<RelaySetup>,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
     pub(crate) transports: Vec<crate::bridge::Transport>,
@@ -93,6 +96,9 @@ impl std::fmt::Debug for Config {
             .field("application", &self.application)
             .field("keep", &self.keep)
             .field("state_folder", &self.state_folder)
+            .field("working_folder", &self.working_folder)
+            .field("identity", &self.identity.as_ref().map(|_| "given"))
+            .field("sandboxed", &self.sandboxed)
             .field("relay_setup", &self.relay_setup.is_some())
             .field("bridges", &self.bridges.len())
             .field("transports", &self.transports.len())
@@ -124,6 +130,9 @@ impl Config {
             application: application.to_owned(),
             keep: Keep::default(),
             state_folder: None,
+            working_folder: None,
+            identity: None,
+            sandboxed: false,
             relay_setup: None,
             bridges: Vec::new(),
             transports: Vec::new(),
@@ -157,6 +166,25 @@ impl Config {
         {
             return Err(Error::invalid_config(
                 "the folder for the state is not named by a full path on this machine",
+            ));
+        }
+        if let Some(folder) = &self.working_folder
+            && !crate::names::names_a_local_file(folder)
+        {
+            return Err(Error::invalid_config(
+                "the base of the working folder is not named by a full path on this machine",
+            ));
+        }
+        if let Some(identity) = &self.identity
+            && !(Given::SHORTEST..=Given::LONGEST).contains(&identity.as_ref().len())
+        {
+            return Err(Error::invalid_config(
+                "the identity given is shorter than 16 bytes or longer than 1 KiB",
+            ));
+        }
+        if self.is_sandboxed() && !self.transports.is_empty() {
+            return Err(Error::invalid_config(
+                "a pluggable transport is a program, which a sandboxed session never starts",
             ));
         }
         if let Some(why) = self.names.mistake() {
@@ -563,6 +591,105 @@ impl Config {
         self
     }
 
+    /// Names the folder the session's working folder is made in, in place
+    /// of the place the crate chooses: memory where the system offers it,
+    /// such as Linux's runtime folder or `/dev/shm`, and otherwise the
+    /// system's temporary folder. A host that gives the application a
+    /// folder for such files names it here, such as iOS's `tmp` or
+    /// Android's `getCacheDir()`.
+    ///
+    /// The working folder is made inside it, only the user may enter it,
+    /// and it is removed when the session ends, as always. The path must be
+    /// absolute, and on Windows a path on a drive, as
+    /// [`Config::state_folder`]'s must. With any other path
+    /// [`Session::new`](crate::Session::new) fails, and says why.
+    #[must_use]
+    pub fn working_folder(mut self, folder: impl Into<std::path::PathBuf>) -> Self {
+        self.working_folder = Some(folder.into());
+        self
+    }
+
+    /// Gives the identity the kept state and onion keys are sealed for, in
+    /// place of the one the crate detects.
+    ///
+    /// The crate detects one from every source the system offers: the
+    /// user's name, the owner of the state's folder, and whatever
+    /// identifies the machine, such as systemd's `machine-id`, the
+    /// hardware's UUID on macOS or the identifier Windows makes when it is
+    /// installed. Sources that do not answer are left out. On iOS and
+    /// Android no such source can be read, so a state is kept only for the
+    /// application and its sandbox's user, the same on every device, and a
+    /// copy of the app's folder would open anywhere.
+    ///
+    /// `identity` replaces all of that. It is hashed into the key with the
+    /// application's name, never used as it is, kept or shown. It may be a
+    /// public identifier, such as iOS's `identifierForVendor`, but a secret
+    /// is better: 32 random bytes the application makes once and keeps in
+    /// the Keychain or the Android Keystore, readable on this device only.
+    /// Then a copy of the state opens nowhere else, and no one who knows an
+    /// identifier can derive the key. It must be 16 bytes to 1 KiB; with
+    /// any other length [`Session::new`](crate::Session::new) fails.
+    ///
+    /// The key then depends on `identity` and the application's name
+    /// alone, so the same two open the kept onion keys on any run and any
+    /// machine, wherever the state's folder is found; and the Tor state too,
+    /// until it expires, about a month after a run last kept it. Whoever
+    /// has the folder and the identity can open it, which is why a secret
+    /// in a key store is better than an identifier. A state kept for
+    /// another identity does not open: it is discarded, with
+    /// [`Event::StateDiscarded`](crate::Event::StateDiscarded), and kept
+    /// onion keys sealed for it cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::Config;
+    ///
+    /// let secret: Vec<u8> = vec![7; 32]; // from the platform's key store
+    /// let config = Config::new("myapp").identity(secret);
+    /// # let _ = config;
+    /// ```
+    #[must_use]
+    pub fn identity(mut self, identity: impl Into<Vec<u8>>) -> Self {
+        self.identity = Some(Given::new(identity.into()));
+        self
+    }
+
+    /// Makes the session start no program: the machine is identified only
+    /// through the system's own interfaces and files, and pluggable
+    /// transports, which are programs, are a mistake in the configuration.
+    /// For a host that forbids starting programs, such as the App Sandbox
+    /// on macOS. On iOS, tvOS, watchOS and visionOS every session is
+    /// sandboxed.
+    #[must_use]
+    pub fn sandboxed(mut self) -> Self {
+        self.sandboxed = true;
+        self
+    }
+
+    /// Returns whether the session starts no program: when asked, and on
+    /// every system that allows none.
+    pub(crate) fn is_sandboxed(&self) -> bool {
+        self.sandboxed
+            || cfg!(any(
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            ))
+    }
+
+    /// Returns what the state is sealed for: the identity given, or the
+    /// detected one.
+    pub(crate) fn basis(&self) -> crate::state::Basis {
+        match &self.identity {
+            Some(given) => crate::state::Basis::Given(given.clone()),
+            None => crate::state::Basis::Detected {
+                sandboxed: self.is_sandboxed(),
+            },
+        }
+    }
+
     /// Adds the client key for an onion service that requires client
     /// authorization. If two keys are added for one service, the last is
     /// used. Keys are held in memory only.
@@ -578,5 +705,36 @@ impl Config {
     pub fn client_keys(mut self, keys: impl IntoIterator<Item = ClientKey>) -> Self {
         self.client_keys.extend(keys);
         self
+    }
+}
+
+/// An identity the application gives, cleared from memory when the last
+/// configuration and session that hold it are dropped.
+#[derive(Clone)]
+pub(crate) struct Given(Arc<Secret>);
+
+/// The bytes of a [`Given`] identity.
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl Given {
+    /// The shortest identity accepted, in bytes.
+    pub(crate) const SHORTEST: usize = 16;
+    /// The longest identity accepted, in bytes.
+    pub(crate) const LONGEST: usize = 1024;
+
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Secret(bytes)))
+    }
+}
+
+impl AsRef<[u8]> for Given {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.0
     }
 }

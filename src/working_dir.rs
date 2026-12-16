@@ -55,8 +55,13 @@ pub(crate) struct WorkingDir {
 impl WorkingDir {
     /// Creates a fresh, empty working folder, first removing those of runs
     /// that ended without removing theirs. `application` keeps each
-    /// application's folders apart.
-    pub(crate) fn create(application: &str) -> io::Result<Self> {
+    /// application's folders apart. With `base`, the folder the application
+    /// names for it, it is made there and nowhere else.
+    pub(crate) fn create(application: &str, base: Option<&Path>) -> io::Result<Self> {
+        if let Some(base) = base {
+            sweep(base, application);
+            return Self::create_in(base, application);
+        }
         // Every place a run may have used is cleaned, not only those tried
         // now: one left on disk while memory was full is found once memory
         // has room again.
@@ -884,7 +889,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_folder_is_locked_against_cleaners_while_in_use() {
-        let dir = WorkingDir::create(APP).unwrap();
+        let dir = WorkingDir::create(APP, None).unwrap();
         let folder = File::open(dir.path()).unwrap();
         // A cleaner asks for an exclusive lock on the folder, and is told
         // to skip it.

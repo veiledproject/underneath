@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hold::{Held, hold, hold_existing, open_folder, remove_if_empty};
+pub(crate) use identity::Basis;
 pub(crate) use keys::Keys;
 use seal::{Identity, Kept, Kind};
 
@@ -156,16 +157,6 @@ pub(crate) enum NotKept {
     /// The state's folder cannot be locked, as on a file system without
     /// locks, so no run could tell what another is writing.
     NotHeld,
-    /// The machine's identifier could not be read this time. A state sealed
-    /// without it would open for no later run, and the kept one would not
-    /// open now.
-    NoIdentity,
-}
-
-/// Learns which machine this is, once per process. This may run a system
-/// program and wait for it.
-pub(crate) fn know_the_machine() {
-    let _ = identity::machine_id();
 }
 
 impl Store {
@@ -179,21 +170,23 @@ impl Store {
         application: &str,
         keep: Keep,
         base: Option<&Path>,
+        basis: &Basis,
     ) -> Result<Option<Self>, NotKept> {
         if keep == Keep::Nothing {
             return Ok(None);
         }
-        // Checked before anything is created or cleaned up: without the
-        // identifier, nothing is.
-        if identity::machine_id().is_none() {
-            return Err(NotKept::NoIdentity);
-        }
         let folder = location(application, base).ok_or(NotKept::NoFolder)?;
-        Self::open_in(application, &folder, keep).map(Some)
+        Self::open_in(application, &folder, keep, basis).map(Some)
     }
 
-    /// Returns the store of `application` whose state is kept in `folder`.
-    fn open_in(application: &str, folder: &Path, keep: Keep) -> Result<Self, NotKept> {
+    /// Returns the store of `application` whose state is kept in `folder`,
+    /// sealed for the identity `basis` gives.
+    fn open_in(
+        application: &str,
+        folder: &Path,
+        keep: Keep,
+        basis: &Basis,
+    ) -> Result<Self, NotKept> {
         make_parent(folder).map_err(|_| NotKept::NoFolder)?;
         state_folder(folder).map_err(|_| NotKept::NotPrivate)?;
         let opened = hold(folder).map_err(|_| NotKept::NotHeld).and_then(|held| {
@@ -201,7 +194,7 @@ impl Store {
             // Read from the held folder: reading by name could reach a
             // folder another run has just removed.
             let owner = held.owner().map_err(|_| NotKept::NotHeld)?;
-            let identity = identity::of(application, owner).ok_or(NotKept::NoIdentity)?;
+            let identity = identity::of(application, owner, basis);
             Ok((owner, identity))
         });
         match opened {
@@ -1140,6 +1133,9 @@ fn private_file(path: &Path) -> std::io::Result<File> {
 mod tests {
     use super::*;
 
+    /// The identity the tests seal for: the detected one.
+    const DETECTED: Basis = Basis::Detected { sandboxed: false };
+
     fn store(dir: &Path) -> Store {
         Store {
             path: dir.join(FILE_NAME),
@@ -1512,7 +1508,7 @@ mod tests {
         assert!(state_folder(&link).is_err());
         assert!(store(&link).save(&work).is_err());
         assert_eq!(
-            Store::open_in("test", &link, Keep::State).err(),
+            Store::open_in("test", &link, Keep::State, &DETECTED).err(),
             Some(NotKept::NotPrivate)
         );
         assert_eq!(
@@ -1531,7 +1527,7 @@ mod tests {
             assert!(state_folder(&open).is_err(), "{mode:o}");
             assert!(store(&open).save(&work).is_err(), "{mode:o}");
             assert_eq!(
-                Store::open_in("test", &open, Keep::State).err(),
+                Store::open_in("test", &open, Keep::State, &DETECTED).err(),
                 Some(NotKept::NotPrivate),
                 "{mode:o}"
             );
@@ -1572,7 +1568,7 @@ mod tests {
         let dir = folder_for("open");
         // Neither the cache folder nor the state's folder exists yet.
         let folder = dir.join("cache").join("application");
-        let opened = Store::open_in("application", &folder, Keep::State).unwrap();
+        let opened = Store::open_in("application", &folder, Keep::State, &DETECTED).unwrap();
         for made in [&dir.join("cache"), &folder] {
             let mode = fs::metadata(made).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700, "{}", made.display());
@@ -2072,14 +2068,14 @@ mod tests {
         assert_eq!(location("app", Some(Path::new("state"))), None);
         assert_eq!(location("../app", Some(&base)), None);
         // The application's folder is made, private, and holds what is kept.
-        let store = Store::open_or_why("app", Keep::State, Some(&base)).unwrap();
+        let store = Store::open_or_why("app", Keep::State, Some(&base), &DETECTED).unwrap();
         assert!(store.is_some());
         let folder = base.join("app");
         assert!(trusted(&folder));
         // A folder left empty is removed, as in the cache folder.
         drop(store);
         assert!(!folder.exists());
-        let store = Store::open_or_why("app", Keep::State, Some(&base)).unwrap();
+        let store = Store::open_or_why("app", Keep::State, Some(&base), &DETECTED).unwrap();
         fs::write(folder.join(FILE_NAME), b"sealed").unwrap();
         drop(store);
         assert!(folder.join(FILE_NAME).exists());

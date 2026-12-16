@@ -21,40 +21,158 @@ const LONGEST: Duration = Duration::from_secs(5);
 /// The folder Windows is installed in on nearly every machine.
 const SYSTEM_ROOT: &str = r"C:\Windows";
 
-/// Returns who and where: the application, the user's name, `owner` (the
-/// owner of the state's folder), and the machine's identifier where the
-/// system has one.
+/// Marks the identity an application gives, so that no detected identity
+/// can be read as the same bytes.
+const GIVEN: &[u8] = b"underneath: an identity the application gives";
+
+/// What a session's state is sealed for, besides the application.
+#[derive(Clone)]
+pub(crate) enum Basis {
+    /// The identity the crate detects: the user's name, the owner of the
+    /// state's folder and the machine's identifier. With `sandboxed`, no
+    /// program is run to learn the identifier.
+    Detected {
+        /// Whether the session may start no program.
+        sandboxed: bool,
+    },
+    /// The application's own identity, in place of all three.
+    Given(crate::config::Given),
+}
+
+impl Basis {
+    /// Gathers what the detected identity is made of, if it is detected.
+    /// The first call in a process may run system programs and wait for
+    /// them, unless the session is sandboxed.
+    pub(crate) fn learn(&self) {
+        if let Self::Detected { sandboxed } = self {
+            let _ = machine(*sandboxed);
+        }
+    }
+}
+
+/// Returns who and where the state of `application` is kept for, by
+/// `basis`: the identity the application gives, or the detected one, made
+/// of the user's name, `owner` (the owner of the state's folder) and
+/// whatever identifies the machine. The application is part of either, so
+/// two applications never share a key.
 ///
-/// Returns `None` if the system has an identifier and it could not be
-/// read. A key derived without it would be a different key, which opens
-/// nothing kept, and nothing could open again what was sealed with it.
-pub(super) fn of(application: &str, owner: [u8; 4]) -> Option<Identity> {
-    let machine = machine_id()?;
-    let user = ["USER", "USERNAME", "LOGNAME"]
-        .iter()
-        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
-        .unwrap_or_default();
-    Some(Identity::new(&[
+/// It never fails. A source of the detected identity that does not answer
+/// is left out, so a run that cannot reach one derives another key, which
+/// opens nothing kept: the state is then started afresh and sealed anew,
+/// not given up.
+pub(super) fn of(application: &str, owner: [u8; 4], basis: &Basis) -> Identity {
+    let sandboxed = match basis {
+        Basis::Given(given) => {
+            return Identity::new(&[application.as_bytes(), GIVEN, given.as_ref()]);
+        }
+        Basis::Detected { sandboxed } => *sandboxed,
+    };
+    let user = user();
+    let machine = machine(sandboxed);
+    // The machine's identifier comes fourth, as before more was gathered,
+    // so where nothing else answers a state kept then still opens.
+    let mut parts: Vec<&[u8]> = vec![
         application.as_bytes(),
         user.as_encoded_bytes(),
         &owner,
-        machine,
-    ]))
+        &machine.identifier,
+    ];
+    parts.extend(machine.more.iter().map(Vec::as_slice));
+    Identity::new(&parts)
 }
 
-/// Returns the machine's identifier: systemd's on Linux, the hardware's on
-/// macOS, the one Windows creates when it is installed, or empty on a
-/// system that has none. Returns `None` if it could not be read.
-///
-/// It is read once in the life of the process, whatever the result, so no
-/// program is run a second time and every session of the process gets the
-/// same answer.
-pub(super) fn machine_id() -> Option<&'static [u8]> {
-    static READ: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    READ.get_or_init(read_machine_id).as_deref()
+/// Returns the user's name, from the environment, or empty.
+fn user() -> std::ffi::OsString {
+    ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .unwrap_or_default()
 }
 
-fn read_machine_id() -> Option<Vec<u8>> {
+/// What identifies the machine.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Machine {
+    /// The first of the system's identifiers that answered, or empty if
+    /// none did.
+    identifier: Vec<u8>,
+    /// What else identifies it, where it can be read, such as the
+    /// hardware's UUID on Linux.
+    more: Vec<Vec<u8>>,
+}
+
+/// Returns what identifies the machine, gathered once in the life of the
+/// process for sandboxed sessions and once for others, so no program is
+/// run a second time and every session of the process gets the same
+/// answer.
+pub(super) fn machine(sandboxed: bool) -> &'static Machine {
+    static SANDBOXED: OnceLock<Machine> = OnceLock::new();
+    static FREE: OnceLock<Machine> = OnceLock::new();
+    if sandboxed {
+        SANDBOXED.get_or_init(|| gather(true))
+    } else {
+        FREE.get_or_init(|| gather(false))
+    }
+}
+
+/// Gathers what identifies the machine from every source the system
+/// offers, skipping each that does not answer. A sandboxed session runs no
+/// program, and so skips the sources only a program can read.
+fn gather(sandboxed: bool) -> Machine {
+    let programs = !sandboxed;
+    let identifier = if cfg!(any(target_os = "macos", windows)) {
+        // Through the system's own interface, which a sandbox allows: the
+        // hardware's UUID on macOS (`gethostuuid`), and on Windows the
+        // identifier made when it was installed (`MachineGuid`).
+        system_identifier().or_else(|| programs.then(identifier_by_program).flatten())
+    } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+        // The host's UUID, written at the first boot, or the hardware's.
+        text_in_files(&[Path::new("/etc/hostid")]).or_else(|| {
+            programs
+                .then(|| printed_line(Command::new("/bin/kenv").args(["-q", "smbios.system.uuid"])))
+                .flatten()
+        })
+    } else if cfg!(any(target_os = "openbsd", target_os = "netbsd")) {
+        programs
+            .then(|| printed_line(Command::new("/sbin/sysctl").args(["-n", "hw.uuid"])))
+            .flatten()
+    } else {
+        text_in_files(&[
+            Path::new("/etc/machine-id"),
+            Path::new("/var/lib/dbus/machine-id"),
+        ])
+    };
+    let mut more = Vec::new();
+    if cfg!(target_os = "linux") {
+        // The hardware's UUID, which only the superuser may read on most
+        // systems: a process run by others does without it.
+        if let Some(hardware) = text_in_files(&[Path::new("/sys/class/dmi/id/product_uuid")]) {
+            more.push(hardware);
+        }
+    }
+    Machine {
+        identifier: identifier.unwrap_or_default(),
+        more,
+    }
+}
+
+/// Returns the machine's identifier through the system's own interface,
+/// on macOS and Windows.
+#[cfg(any(target_os = "macos", windows))]
+fn system_identifier() -> Option<Vec<u8>> {
+    machine_uid::get()
+        .ok()
+        .map(|id| id.trim().as_bytes().to_vec())
+        .filter(|id| !id.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn system_identifier() -> Option<Vec<u8>> {
+    None
+}
+
+/// Returns the machine's identifier as a system program prints it: `ioreg`
+/// on macOS and `reg` on Windows.
+fn identifier_by_program() -> Option<Vec<u8>> {
     if cfg!(windows) {
         let reg = reg_program(std::env::var_os("SystemRoot").as_deref())?;
         let mut reg = Command::new(reg);
@@ -66,17 +184,18 @@ fn read_machine_id() -> Option<Vec<u8>> {
         ]);
         return machine_guid(&printed_by(&mut reg)?);
     }
-    if cfg!(target_os = "macos") {
-        // ioreg is part of macOS, in a folder only the system writes to;
-        // its full path keeps PATH out of the lookup.
-        let mut ioreg = Command::new("/usr/sbin/ioreg");
-        ioreg.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
-        return platform_uuid(&printed_by(&mut ioreg)?);
-    }
-    id_in_files(&[
-        Path::new("/etc/machine-id"),
-        Path::new("/var/lib/dbus/machine-id"),
-    ])
+    // ioreg is part of macOS, in a folder only the system writes to; its
+    // full path keeps PATH out of the lookup.
+    let mut ioreg = Command::new("/usr/sbin/ioreg");
+    ioreg.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
+    platform_uuid(&printed_by(&mut ioreg)?)
+}
+
+/// Returns the first line `program` prints, trimmed, if it is not empty.
+fn printed_line(program: &mut Command) -> Option<Vec<u8>> {
+    let printed = printed_by(program)?;
+    let line = printed.split(|byte| *byte == b'\n').next()?.trim_ascii();
+    (!line.is_empty()).then(|| line.to_vec())
 }
 
 /// Returns where Windows' `reg` is, given the environment's `SystemRoot`:
@@ -149,30 +268,15 @@ fn printed_by(program: &mut Command) -> Option<Vec<u8>> {
     read.filter(|_| ended)
 }
 
-/// Returns the machine's identifier from the first of `files` that holds
-/// one.
-///
-/// Returns an empty identifier if none of the files exists: the system has
-/// no identifier, and that is the same from run to run. Returns `None` if a
-/// file exists but none gives an identifier, for example because it is
-/// empty, not yet written by a system booting for the first time, or
-/// unreadable: the system has an identifier that this run cannot learn.
-fn id_in_files(files: &[&Path]) -> Option<Vec<u8>> {
-    let mut none_there = true;
-    for file in files {
-        match crate::private::read_file(file, MOST) {
-            Ok(read) => {
-                let id = read.trim_ascii();
-                if !id.is_empty() && id != b"uninitialized" {
-                    return Some(id.to_vec());
-                }
-                none_there = false;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => none_there = false,
-        }
-    }
-    none_there.then(Vec::new)
+/// Returns what the first of `files` that can be read holds, trimmed, or
+/// `None` if none holds anything: missing, empty, unreadable, or not yet
+/// written by a system booting for the first time (`uninitialized`).
+fn text_in_files(files: &[&Path]) -> Option<Vec<u8>> {
+    files.iter().find_map(|file| {
+        let read = crate::private::read_file(file, MOST).ok()?;
+        let text = read.trim_ascii();
+        (!text.is_empty() && text != b"uninitialized").then(|| text.to_vec())
+    })
 }
 
 /// Returns the `IOPlatformUUID` from the output of macOS's `ioreg`.
@@ -270,39 +374,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_identifier_that_cannot_be_read_is_not_taken_for_none() {
+    fn each_source_that_does_not_answer_is_passed_over() {
         let dir = std::env::temp_dir().join(format!("underneath-machine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let (first, second) = (dir.join("first"), dir.join("second"));
-        let read = || id_in_files(&[&first, &second]);
-        // A system with neither file has no identifier.
-        assert_eq!(read(), Some(Vec::new()));
-        // An empty file holds no identifier, so the next file is read.
+        let read = || text_in_files(&[&first, &second]);
+        // Neither file: nothing.
+        assert_eq!(read(), None);
+        // An empty file holds nothing, so the next file is read.
         std::fs::write(&first, b"\n").unwrap();
         assert_eq!(read(), None);
         std::fs::write(&second, b"0123abcd\n").unwrap();
         assert_eq!(read(), Some(b"0123abcd".to_vec()));
-        // The first file that holds one is used.
+        // The first file that holds something is used.
         std::fs::write(&first, b"4567cdef\n").unwrap();
         assert_eq!(read(), Some(b"4567cdef".to_vec()));
-        // A system booting for the first time has not written one yet.
+        // A system booting for the first time has not written one yet, and
+        // a file that cannot be read is passed over too.
         std::fs::write(&first, b"uninitialized\n").unwrap();
-        std::fs::remove_file(&second).unwrap();
-        assert_eq!(read(), None);
-        // A file that cannot be read is not mistaken for a system without
-        // an identifier.
+        assert_eq!(read(), Some(b"0123abcd".to_vec()));
         std::fs::remove_file(&first).unwrap();
         std::fs::create_dir(&first).unwrap();
-        assert_eq!(read(), None);
+        assert_eq!(read(), Some(b"0123abcd".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn the_system_gives_its_identifier_the_same_each_time() {
-        let id = machine_id().unwrap();
-        assert_ne!(id, b"");
-        assert_eq!(machine_id(), Some(id));
+    fn the_machine_is_identified_the_same_each_time() {
+        assert_eq!(machine(false), machine(false));
+        assert_eq!(machine(true), machine(true));
+        if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+            assert_ne!(machine(false).identifier, b"");
+        }
+        // Without programs, macOS and Windows still answer through their
+        // own interfaces.
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(machine(true).identifier, machine(false).identifier);
+        }
+    }
+
+    #[test]
+    fn a_given_identity_replaces_the_detected_one_and_the_application_stays_apart() {
+        let given = crate::config::Given::new(b"a secret the host keeps".to_vec());
+        let one = of("one", [0; 4], &Basis::Given(given.clone()));
+        let other = of("other", [0; 4], &Basis::Given(given));
+        let detected = of("one", [0; 4], &Basis::Detected { sandboxed: false });
+        assert_ne!(one, other);
+        assert_ne!(one, detected);
+        // The owner is part of the detected identity only.
+        let given = crate::config::Given::new(b"a secret the host keeps".to_vec());
+        assert_eq!(one, of("one", [1, 2, 3, 4], &Basis::Given(given)));
+        assert_ne!(
+            detected,
+            of("one", [1, 2, 3, 4], &Basis::Detected { sandboxed: false })
+        );
     }
 }

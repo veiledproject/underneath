@@ -86,7 +86,9 @@ impl Kind {
 }
 
 /// The inputs to the key, apart from the time: who and where, which stay
-/// the same from run to run.
+/// the same from run to run. HKDF hashes them, whatever their length, into
+/// the key.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Identity(Vec<u8>);
 
 impl Identity {

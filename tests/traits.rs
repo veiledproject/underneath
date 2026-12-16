@@ -47,6 +47,7 @@ fn every_public_type_can_cross_threads() {
     unwind_safe::<underneath::local::Keepalive>();
     unwind_safe::<underneath::names::Lookup>();
     unwind_safe::<underneath::names::NameLookup>();
+    unwind_safe::<underneath::io::SystemSocket>();
     unwind_safe::<underneath::names::Source>();
     unwind_safe::<underneath::gate::Zone>();
     unwind_safe::<net::tcp::ReuniteError>();

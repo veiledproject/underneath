@@ -223,6 +223,11 @@ impl Client {
     pub(crate) fn renew_circuits(&self) {
         self.tor.renew_circuits();
     }
+
+    /// Puts the client to sleep, or wakes it.
+    pub(crate) fn sleep(&self, asleep: bool) {
+        self.tor.sleep(asleep);
+    }
 }
 
 #[cfg(test)]

@@ -30,12 +30,17 @@ const LONGEST_NAME: usize = 255;
 pub(crate) struct Keys {
     path: PathBuf,
     application: String,
+    basis: super::identity::Basis,
 }
 
 impl Keys {
     /// Returns the kept keys of `application`, if there is a folder to keep
     /// them in.
-    pub(crate) fn of(application: &str, base: Option<&Path>) -> std::io::Result<Self> {
+    pub(crate) fn of(
+        application: &str,
+        base: Option<&Path>,
+        basis: super::identity::Basis,
+    ) -> std::io::Result<Self> {
         let folder = location(application, base).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -45,6 +50,7 @@ impl Keys {
         Ok(Self {
             path: folder.join(FILE_NAME),
             application: application.to_owned(),
+            basis,
         })
     }
 
@@ -58,11 +64,6 @@ impl Keys {
     /// key is created in place of one it may hold.
     pub(crate) fn get_or_make(&self, name: &str) -> std::io::Result<OnionKey> {
         check_name(name)?;
-        // Checked before the folder is created: without the machine's
-        // identifier, nothing is opened and nothing created.
-        if super::identity::machine_id().is_none() {
-            return Err(no_identity());
-        }
         let folder = self.path.parent().unwrap_or(Path::new("."));
         make_parent(folder)?;
         let held = hold(folder).map_err(|error| unusable_folder(&error))?;
@@ -138,7 +139,11 @@ impl Keys {
     /// Returns what the keys are sealed with. As for the Tor state, it
     /// includes the owner of the state's folder, which is `held`.
     fn identity(&self, held: &Held) -> std::io::Result<Identity> {
-        super::identity::of(&self.application, held.owner()?).ok_or_else(no_identity)
+        Ok(super::identity::of(
+            &self.application,
+            held.owner()?,
+            &self.basis,
+        ))
     }
 
     /// Returns the kept keys in the folder `held`: none if there is no
@@ -210,12 +215,6 @@ fn unusable_folder(error: &std::io::Error) -> std::io::Error {
     )
 }
 
-fn no_identity() -> std::io::Error {
-    std::io::Error::other(
-        "the machine's identifier could not be read, which the onion keys kept are opened with",
-    )
-}
-
 /// Kept keys held unsealed, cleared when dropped so no key stays behind in
 /// memory that is reused.
 struct Cleared(Vec<Kept>);
@@ -261,6 +260,7 @@ mod tests {
         Keys {
             path: dir.join("app").join(FILE_NAME),
             application: "app".to_owned(),
+            basis: super::super::Basis::Detected { sandboxed: false },
         }
     }
 
@@ -341,6 +341,7 @@ mod tests {
         let elsewhere = Keys {
             path: kept.path.clone(),
             application: "another".to_owned(),
+            basis: super::super::Basis::Detected { sandboxed: false },
         };
         let error = elsewhere.get_or_make("web").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);

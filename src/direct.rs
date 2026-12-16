@@ -606,6 +606,202 @@ pub(crate) fn unix_stream_pair() -> std::io::Result<(tokio::net::UnixStream, tok
     tokio::net::UnixStream::pair()
 }
 
+/// The socket the system made, inside [`SystemSocket`].
+#[cfg(unix)]
+type System = std::os::unix::net::UnixStream;
+
+/// The socket the system made, inside [`SystemSocket`].
+#[cfg(not(unix))]
+type System = std::net::TcpStream;
+
+/// A socket of the system's own that carries a stream through Tor, from
+/// [`system_socket`](crate::io::system_socket).
+///
+/// It has the same methods on every system: it reads and writes as
+/// [`std::io::Read`] and [`std::io::Write`], shuts down, clones, and gives
+/// its descriptor through the system's traits, as the standard library's
+/// sockets do (`AsFd`, `AsRawFd` and `IntoRawFd` on Unix; `AsSocket`,
+/// `AsRawSocket` and `IntoRawSocket` on Windows). Inside, it is one end of
+/// a Unix socket pair on Unix, and a TCP connection on loopback on
+/// Windows; [`SystemSocket::into_inner`] gives that.
+#[derive(Debug)]
+pub struct SystemSocket(System);
+
+impl SystemSocket {
+    /// Shuts down the reading side, the writing side, or both; shutting
+    /// down the writing side passes the end on to the stream.
+    ///
+    /// # Errors
+    ///
+    /// Passes on the system's error.
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        self.0.shutdown(how)
+    }
+
+    /// Makes the socket non-blocking, or blocking again.
+    ///
+    /// # Errors
+    ///
+    /// Passes on the system's error.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        self.0.set_nonblocking(nonblocking)
+    }
+
+    /// Returns another handle to the same socket.
+    ///
+    /// # Errors
+    ///
+    /// Passes on the system's error.
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    /// Returns the system's socket inside: a Unix stream on Unix.
+    #[cfg(unix)]
+    pub fn into_inner(self) -> std::os::unix::net::UnixStream {
+        self.0
+    }
+
+    /// Returns the system's socket inside: a TCP stream on loopback on
+    /// Windows.
+    #[cfg(not(unix))]
+    pub fn into_inner(self) -> std::net::TcpStream {
+        self.0
+    }
+}
+
+impl std::io::Read for SystemSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Read for &SystemSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&self.0).read(buf)
+    }
+}
+
+impl std::io::Write for SystemSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl std::io::Write for &SystemSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&self.0).flush()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for SystemSocket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for SystemSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::IntoRawFd for SystemSocket {
+    fn into_raw_fd(self) -> std::os::fd::RawFd {
+        self.0.into_raw_fd()
+    }
+}
+
+#[cfg(unix)]
+impl From<SystemSocket> for std::os::fd::OwnedFd {
+    fn from(socket: SystemSocket) -> Self {
+        socket.0.into()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for SystemSocket {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        self.0.as_socket()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsRawSocket for SystemSocket {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.0.as_raw_socket()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::IntoRawSocket for SystemSocket {
+    fn into_raw_socket(self) -> std::os::windows::io::RawSocket {
+        self.0.into_raw_socket()
+    }
+}
+
+#[cfg(windows)]
+impl From<SystemSocket> for std::os::windows::io::OwnedSocket {
+    fn from(socket: SystemSocket) -> Self {
+        socket.0.into()
+    }
+}
+
+/// Creates the two ends of a system socket for a stream: a Unix socket pair, which
+/// has no address and reaches nothing else. The first end is the
+/// application's, as the system's own socket; the second is the crate's,
+/// on its runtime.
+#[cfg(unix)]
+pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, tokio::net::UnixStream)> {
+    let (theirs, ours) = std::os::unix::net::UnixStream::pair()?;
+    Ok((SystemSocket(theirs), unix_stream_of(ours)?))
+}
+
+/// Creates the two ends of a system socket for a stream where the system has no
+/// socket pair: a connection on loopback, to a listener at a port the
+/// system picks, which is closed once that connection is accepted. The
+/// accepted connection is checked to be the one just made, so no other
+/// process that reached the port first takes its place. The first end is
+/// the application's, as the system's own socket; the second is the
+/// crate's, on its runtime.
+#[cfg(not(unix))]
+pub(crate) fn system_socket_pair() -> std::io::Result<(SystemSocket, TcpStream)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a listener on loopback for one connection of its own, a system socket's"
+    )]
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a system socket's own connection to its listener on loopback"
+    )]
+    let theirs = std::net::TcpStream::connect(listener.local_addr()?)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a system socket's connection, checked below to be its own"
+    )]
+    let (ours, peer) = listener.accept()?;
+    drop(listener);
+    if peer != theirs.local_addr()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "another connection reached the system socket's port first",
+        ));
+    }
+    Ok((SystemSocket(theirs), tcp_stream_of(ours)?))
+}
+
 /// Creates an anonymous pipe, which reaches nothing but its own ends.
 #[cfg(unix)]
 pub(crate) fn pipe_pair() -> std::io::Result<(

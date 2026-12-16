@@ -899,6 +899,46 @@ impl Session {
         }
     }
 
+    /// Puts the client to sleep while the application cannot use the
+    /// network, such as an app in the background on a phone: its background
+    /// work, such as keeping the list of relays fresh, stops, and it uses
+    /// no processor time of its own. Open streams are left as they are.
+    ///
+    /// The next connection or lookup wakes it, as does
+    /// [`Session::resume`]. Before the client has started, this does
+    /// nothing.
+    pub fn suspend(&self) {
+        if let Some(client) = self.shared.started() {
+            client.sleep(true);
+        }
+    }
+
+    /// Wakes the client that [`Session::suspend`] put to sleep, so that it
+    /// brings its list of relays up to date before the next connection
+    /// needs it. Before the client has started, this does nothing.
+    pub fn resume(&self) {
+        if let Some(client) = self.shared.started() {
+            client.sleep(false);
+        }
+    }
+
+    /// Tells the session that the machine's network changed, such as a
+    /// phone moving from Wi-Fi to a mobile network, or a laptop to another
+    /// network. The circuits built over the old network are dropped, as
+    /// [`Session::renew_circuits`] drops them, so new streams do not wait
+    /// on paths that may be gone, and the client is woken.
+    ///
+    /// Open streams are left as they are; those whose path is gone fail.
+    /// The Tor client's connections to relays are not dropped: one that no
+    /// longer works fails, and is replaced, when it is next used. Before
+    /// the client has started, this does nothing.
+    pub fn network_changed(&self) {
+        if let Some(client) = self.shared.started() {
+            client.renew_circuits();
+            client.sleep(false);
+        }
+    }
+
     /// Returns the network of this session: connections, listeners and
     /// datagram sockets in the shape Rust networking code expects, through
     /// Tor, or directly to private addresses as the exposure gate admits.
@@ -1372,6 +1412,7 @@ impl Shared {
         crate::state::Keys::of(
             &self.config.application,
             self.config.state_folder.as_deref(),
+            self.config.basis(),
         )
     }
 
@@ -1779,16 +1820,18 @@ impl Shared {
                 Some(name) => (name, self.config.keep),
                 None => (self.config.application.clone(), crate::Keep::Nothing),
             };
+            let basis = self.config.basis();
             if keep != crate::Keep::Nothing {
-                // The first call in a process may run a system program to
-                // learn which machine this is and wait for it, so not on a
-                // thread that other tasks need.
+                // The first call in a process may run system programs to
+                // learn which machine this is and wait for them, so not on
+                // a thread that other tasks need.
                 if let Ok(runtime) = crate::runtime::own() {
-                    let _ = runtime.spawn_blocking(crate::state::know_the_machine).await;
+                    let learning = basis.clone();
+                    let _ = runtime.spawn_blocking(move || learning.learn()).await;
                 }
             }
             let base = self.config.state_folder.as_deref();
-            starting.store = Store::open_or_why(&name, keep, base).unwrap_or_else(|_| {
+            starting.store = Store::open_or_why(&name, keep, base, &basis).unwrap_or_else(|_| {
                 events(Event::StateNotKept);
                 None
             });
@@ -1798,8 +1841,11 @@ impl Shared {
         let fresh = starting.working.is_none();
         let working = match starting.working.take() {
             Some(working) => working,
-            None => WorkingDir::create(&self.config.application)
-                .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?,
+            None => WorkingDir::create(
+                &self.config.application,
+                self.config.working_folder.as_deref(),
+            )
+            .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?,
         };
         // The folder belongs to the session while the client starts; a
         // start that is cut short leaves it for the next.
@@ -1845,8 +1891,11 @@ impl Shared {
             let dir = if quiet {
                 dir.clone()
             } else {
-                let fresh = WorkingDir::create(&self.config.application)
-                    .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
+                let fresh = WorkingDir::create(
+                    &self.config.application,
+                    self.config.working_folder.as_deref(),
+                )
+                .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
                 starting.working.insert(fresh).path().to_owned()
             };
             started = store
@@ -2173,7 +2222,7 @@ mod tests {
 
     #[test]
     fn a_start_from_nothing_that_was_cut_short_is_forgotten_whole() {
-        let working = WorkingDir::create("underneath-test-over").unwrap();
+        let working = WorkingDir::create("underneath-test-over", None).unwrap();
         let path = working.path().to_owned();
         let mut starting = Starting {
             working: Some(working),
@@ -2186,7 +2235,7 @@ mod tests {
         assert!(!path.exists());
         // A start that was not cut short keeps its folder for the next call.
         let mut starting = Starting {
-            working: Some(WorkingDir::create("underneath-test-over").unwrap()),
+            working: Some(WorkingDir::create("underneath-test-over", None).unwrap()),
             ..Starting::default()
         };
         starting.forget_a_start_over_cut_short();

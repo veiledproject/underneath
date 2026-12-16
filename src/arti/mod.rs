@@ -832,6 +832,17 @@ impl Tor {
             .await
     }
 
+    /// Puts the client to sleep, or wakes it. Asleep, its background work,
+    /// such as keeping the directory fresh, stops; the next stream or lookup
+    /// wakes it.
+    pub(crate) fn sleep(&self, asleep: bool) {
+        self.client.set_dormant(if asleep {
+            arti_client::DormantMode::Soft
+        } else {
+            arti_client::DormantMode::Normal
+        });
+    }
+
     /// Drops every isolation key's circuits, so the next streams build new
     /// ones: none of them uses a circuit built before.
     pub(crate) fn renew_circuits(&self) {
