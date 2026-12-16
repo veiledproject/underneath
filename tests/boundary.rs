@@ -1953,3 +1953,66 @@ fn the_options_for_a_host_refuse_what_they_cannot_use() {
     );
     assert!(!shown.contains("secret"), "{shown}");
 }
+
+/// An onion key kept for an identity the application gives opens wherever
+/// its folder is copied, for that identity and application, and for no
+/// other identity. Keeping a key reaches no network.
+#[test]
+fn a_kept_onion_key_opens_for_its_identity_wherever_it_is_copied() {
+    let scratch = std::env::temp_dir().join(format!("underneath-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let (here, there) = (scratch.join("here"), scratch.join("there"));
+    let identity = b"a secret the host keeps for this app".to_vec();
+    let session = |base: &std::path::Path, identity: &[u8]| {
+        Session::new(
+            Config::new("myapp")
+                .state_folder(base)
+                .identity(identity.to_vec()),
+        )
+        .unwrap()
+    };
+    let key = session(&here, &identity).keep_onion_key("web").unwrap();
+    assert_eq!(
+        session(&here, &identity)
+            .keep_onion_key("web")
+            .unwrap()
+            .address(),
+        key.address()
+    );
+
+    // The folder copied elsewhere, as to another machine.
+    std::fs::create_dir_all(&there).unwrap();
+    let (from, to) = (here.join("myapp"), there.join("myapp"));
+    std::fs::create_dir(&to).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for entry in std::fs::read_dir(&from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+    let copied = std::fs::read(to.join("onion-keys")).unwrap();
+    assert_eq!(
+        session(&there, &identity)
+            .keep_onion_key("web")
+            .unwrap()
+            .address(),
+        key.address()
+    );
+
+    // Another identity cannot read it, and leaves it as it is.
+    let error = session(&there, b"another secret of another host")
+        .keep_onion_key("web")
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    assert_eq!(std::fs::read(to.join("onion-keys")).unwrap(), copied);
+
+    underneath::purge_in(&here, "myapp").unwrap();
+    underneath::purge_in(&there, "myapp").unwrap();
+    assert!(!from.exists() && !to.exists());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
