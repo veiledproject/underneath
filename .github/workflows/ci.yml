@@ -121,14 +121,16 @@ jobs:
         with:
           persist-credentials: false
       # The container's downloads and builds, in a folder the cache keeps,
-      # by the lock file, the toolchain and the image. Only `main` saves.
+      # by the toolchain and the images, then the lock file. Only `main`
+      # saves. A cache of another toolchain or image is not restored, since
+      # its builds were made with other compilers and libraries.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/container-cache
             !${{ runner.temp }}/container-cache/*/registry/src
-          key: musl-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
-          restore-keys: musl-${{ runner.arch }}-
+          key: musl-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: musl-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-
       # Docker Hub has refused the runners' pulls: take its images from
       # Google's mirror first.
       - uses: $/.github/actions/docker-mirror
@@ -147,7 +149,7 @@ jobs:
           path: |
             ${{ runner.temp }}/container-cache
             !${{ runner.temp }}/container-cache/*/registry/src
-          key: musl-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
+          key: musl-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
 
   # Builds and lints the workspace for Windows with MinGW-w64 in a
   # container, and runs the crate's tests under Wine, which the x86_64
@@ -161,14 +163,16 @@ jobs:
         with:
           persist-credentials: false
       # The container's downloads and builds, in a folder the cache keeps,
-      # by the lock file, the toolchain and the image. Only `main` saves.
+      # by the toolchain and the images, then the lock file. Only `main`
+      # saves. A cache of another toolchain or image is not restored, since
+      # its builds were made with other compilers and libraries.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/container-cache
             !${{ runner.temp }}/container-cache/*/registry/src
-          key: mingw-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
-          restore-keys: mingw-${{ runner.arch }}-
+          key: mingw-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mingw-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-
       # Docker Hub has refused the runners' pulls: take its images from
       # Google's mirror first.
       - uses: $/.github/actions/docker-mirror
@@ -187,4 +191,4 @@ jobs:
           path: |
             ${{ runner.temp }}/container-cache
             !${{ runner.temp }}/container-cache/*/registry/src
-          key: mingw-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}
+          key: mingw-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
