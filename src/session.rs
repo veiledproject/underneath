@@ -1121,9 +1121,11 @@ impl Session {
 
     /// Returns whether the session listens on the onion address `address`,
     /// with or without `.onion`: whether a listener bound to it on any
-    /// port still exists. Once its last listener is dropped, this returns
-    /// `false`, and a key given again with [`Session::add_onion_key`]
-    /// takes effect at the next bind.
+    /// port still exists and the address still runs. It returns `false`
+    /// once the last listener is dropped, and once the address has stopped,
+    /// as when the session stops, even while a listener is held. A bind
+    /// after that launches the address afresh, with the key and clients
+    /// given then.
     pub fn is_onion_listened(&self, address: &str) -> bool {
         self.shared.is_onion_listened(address)
     }
@@ -1227,7 +1229,8 @@ impl Session {
     /// Remaining handles can make no connection through Tor. A second call
     /// seals nothing more: made while another call is sealing, from any
     /// thread, it waits until that call has finished, so a process can
-    /// call it at exit to finish a close already under way.
+    /// call it at exit to finish a close already under way. A start that
+    /// is still ending is not waited for, as the errors below say.
     ///
     /// Sealing reads and writes files and waits for the disk, so this call
     /// blocks. From async code, call it on a thread of its own, for example
@@ -1541,7 +1544,10 @@ impl Shared {
         crate::locked(&self.listening)
             .running
             .get(service)
-            .is_some_and(|listening| listening.strong_count() > 0)
+            .and_then(Weak::upgrade)
+            // As `launch_or_join` reads it: a closed address is launched
+            // afresh at the next bind.
+            .is_some_and(|listening| !listening.ports().is_closed())
     }
 
     /// Returns the clients an onion address admits, if the session has its

@@ -971,15 +971,16 @@ admits; `without_clients` drops them, so
 `key.without_clients().with_clients(admitted)` admits exactly those
 given. `Session::set_onion_clients` replaces the clients an address
 admits while it is listened on, and `Session::onion_clients` reads them.
-`Session::is_onion_listened` says whether a listener on the address
-still exists, after which a key given again takes effect at the next
-bind. The
-address does not go away: a new descriptor is published for the new
+The address does not go away: a new descriptor is published for the new
 clients, at most once a minute, its introduction points stay, and the
 connections already made to it continue. An address admits at most
 `onion::MAX_CLIENTS` clients, 160, because a descriptor holds a copy of
 what it tells its clients for each of them and the Tor network limits its
 size.
+
+`Session::is_onion_listened` says whether an address still runs with a
+listener on it. Once it returns `false`, a key given again with
+`Session::add_onion_key` takes effect at the next bind.
 
 `Session::set_onion_published(address, false)` keeps an address running
 without publishing its descriptor: its introduction points stay up, its
