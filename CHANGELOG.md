@@ -21,6 +21,13 @@ follows Underneath's pin, as the guide's Building section says.
   with its kinds, signatures and systems, each item in a feature group.
   Bindings to other languages check their coverage against it.
 
+### Changed
+
+- `Session::close` called while another call to it is sealing the state
+  waits until that call has finished, instead of failing at once with
+  `ResourceBusy`. A process can call it at exit to finish a close already
+  under way.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

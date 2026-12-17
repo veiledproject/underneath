@@ -303,6 +303,10 @@ pub(crate) struct Shared {
     ended: Mutex<Vec<crate::arti::Ender>>,
     /// The working folder and kept state of the running client.
     running: Mutex<Option<Running>>,
+    /// Held while the session ends, so a second call to end it waits for
+    /// a seal in progress instead of returning while the first still
+    /// writes.
+    closing: Mutex<()>,
     /// Whether the Tor network requires what the build lacks, in which case
     /// nothing starts the client again.
     obsolete: AtomicBool,
@@ -772,6 +776,7 @@ impl Session {
                 begun: Mutex::default(),
                 ended: Mutex::default(),
                 running: Mutex::default(),
+                closing: Mutex::default(),
                 obsolete: AtomicBool::new(false),
                 starting: StartLock::default(),
                 stopped: AtomicBool::new(false),
@@ -1211,7 +1216,9 @@ impl Session {
     /// seals what is worth keeping of the working folder into the kept
     /// state, as [`Keep`](crate::Keep) asks, and removes the folder.
     /// Remaining handles can make no connection through Tor. A second call
-    /// seals nothing more.
+    /// seals nothing more: made while another call is sealing, from any
+    /// thread, it waits until that call has finished, so a process can
+    /// call it at exit to finish a close already under way.
     ///
     /// Sealing reads and writes files and waits for the disk, so this call
     /// blocks. From async code, call it on a thread of its own, for example
@@ -1240,6 +1247,7 @@ impl Shared {
     /// could write into the folder as it is removed and leave it behind,
     /// or change what is being sealed.
     fn end(&self) -> std::io::Result<()> {
+        let _closing = crate::locked(&self.closing);
         let quiet = self.wait_for_ended();
         let Ok(mut starting) = self.starting.try_lock() else {
             // A start is in progress and working in the folder. The session
@@ -2389,6 +2397,20 @@ mod tests {
         session.set_onion_published(&address, false).unwrap();
         session.add_onion_key(key);
         assert_eq!(published(), Some(true));
+    }
+
+    #[test]
+    fn a_second_close_waits_for_one_in_progress() {
+        let session = session();
+        let sealing = crate::locked(&session.shared.closing);
+        let second = std::thread::spawn({
+            let session = session.clone();
+            move || session.close()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!second.is_finished());
+        drop(sealing);
+        second.join().unwrap().unwrap();
     }
 
     #[test]
