@@ -574,6 +574,12 @@ const CALLING: &[Calling] = &[
               through the gate, accepted from by its iterator",
     },
     Calling {
+        file: "examples/fetch_https.rs",
+        calls: &[(".connect", 0)],
+        why: "an example's own use of the crate: tokio-rustls's `TlsConnector::connect`, \
+              which starts TLS over a stream through Tor and reaches nothing itself",
+    },
+    Calling {
         file: "examples/onion_server.rs",
         calls: &[(".accept", 0)],
         why: "an example's own use of the crate: its listener on an onion address, accepted \

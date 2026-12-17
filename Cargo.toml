@@ -177,6 +177,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 # The Tor client's log in the proof and the lab, shown only when a
 # scenario asks for it. Arti already depends on it, at this version.
 tracing = "0.1"
+# TLS in the `fetch_https` example, as a program would speak it to a web
+# server over a stream through the crate: tokio-rustls with rustls's
+# aws-lc-rs provider, which the crate already builds, and Mozilla's roots.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1"
 
 # The lab runs its sessions on a private Tor network.
 [[test]]
@@ -190,6 +196,10 @@ required-features = ["macros"]
 
 [[example]]
 name = "fetch"
+required-features = ["macros"]
+
+[[example]]
+name = "fetch_https"
 required-features = ["macros"]
 
 [[example]]

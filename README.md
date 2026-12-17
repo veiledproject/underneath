@@ -154,6 +154,7 @@ Runnable programs in [`examples`](examples):
 | Example | What it shows |
 |---------|---------------|
 | [`fetch`](examples/fetch.rs) | Fetching a web page, with `net` |
+| [`fetch_https`](examples/fetch_https.rs) | Fetching a web page over HTTPS, with `net` and tokio-rustls |
 | [`echo_server`](examples/echo_server.rs) | A server with a task per connection |
 | [`blocking_fetch`](examples/blocking_fetch.rs) | Fetching a web page, with `net::blocking` |
 | [`blocking_echo_server`](examples/blocking_echo_server.rs) | A server with a thread per connection |
