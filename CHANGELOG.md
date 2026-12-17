@@ -20,6 +20,10 @@ follows Underneath's pin, as the guide's Building section says.
 - `interface.json`, in the package: the public interface, item by item,
   with its kinds, signatures and systems, each item in a feature group.
   Bindings to other languages check their coverage against it.
+- `OnionKey::without_clients`, which drops the clients a key admits, so
+  that `with_clients` after it gives exactly the clients named.
+- `Session::is_onion_listened`, which says whether a listener on an onion
+  address still exists.
 
 ### Changed
 

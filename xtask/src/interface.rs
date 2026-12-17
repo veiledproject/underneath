@@ -282,6 +282,7 @@ const GROUPS: &[Group] = &[
             "Session::keep_onion_key",
             "Session::wipe_onion_key",
             "Session::set_onion_published",
+            "Session::is_onion_listened",
         ],
     },
     Group {
@@ -298,6 +299,7 @@ const GROUPS: &[Group] = &[
             "onion::OnionKey::clients",
             "onion::OnionKey::with_client",
             "onion::OnionKey::with_clients",
+            "onion::OnionKey::without_clients",
             "Config::client_key",
             "Config::client_keys",
             "Session::add_client_key",

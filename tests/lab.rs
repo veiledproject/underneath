@@ -240,9 +240,12 @@ async fn onion(description: &Path, defences: Defences) {
     let session = Session::new(on_network(description)).expect("a session");
     let key = OnionKey::generate().expect("a key").with_defences(defences);
     let addr = key.onion_addr(80);
+    let address = key.address().to_owned();
     session.add_onion_key(key);
     let net = session.net();
+    assert!(!session.is_onion_listened(&address));
     let listener = TcpListener::bind(&net, &addr).await.expect("listening");
+    assert!(session.is_onion_listened(&address));
     let served = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -265,9 +268,11 @@ async fn onion(description: &Path, defences: Defences) {
     // in the same session, and reached again.
     served.abort();
     let _ = served.await;
+    assert!(!session.is_onion_listened(&address));
     let listener = TcpListener::bind(&net, &addr)
         .await
         .expect("listening again");
+    assert!(session.is_onion_listened(&address));
     let served = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {

@@ -1198,6 +1198,16 @@ impl OnionKey {
         clients.into_iter().fold(self, Self::with_client)
     }
 
+    /// Returns the same key, with its address admitting any client: the
+    /// clients named before are dropped. Followed by
+    /// [`OnionKey::with_clients`], it replaces them, so the address admits
+    /// exactly the clients given there.
+    #[must_use]
+    pub fn without_clients(mut self) -> Self {
+        self.clients.clear();
+        self
+    }
+
     /// Returns the clients the address admits; if none are named, any
     /// client is admitted.
     pub fn clients(&self) -> &[ClientPublicKey] {
@@ -1736,6 +1746,14 @@ mod tests {
         assert_eq!(key.clients(), &[] as &[ClientPublicKey]);
         let key = key.with_client(one).with_clients([one, two]);
         assert_eq!(key.clients(), [one, two]);
+        assert_eq!(
+            key.clone().without_clients().clients(),
+            &[] as &[ClientPublicKey]
+        );
+        assert_eq!(
+            key.clone().without_clients().with_clients([two]).clients(),
+            [two]
+        );
 
         let dir = std::env::temp_dir().join(format!("underneath-admits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

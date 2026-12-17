@@ -966,8 +966,14 @@ fn admit(session: &Session, key: OnionKey) -> std::io::Result<()> {
 }
 ```
 
-`Session::set_onion_clients` replaces the clients an address admits
-while it is listened on, and `Session::onion_clients` reads them. The
+`OnionKey::with_client` and `with_clients` add to the clients a key
+admits; `without_clients` drops them, so
+`key.without_clients().with_clients(admitted)` admits exactly those
+given. `Session::set_onion_clients` replaces the clients an address
+admits while it is listened on, and `Session::onion_clients` reads them.
+`Session::is_onion_listened` says whether a listener on the address
+still exists, after which a key given again takes effect at the next
+bind. The
 address does not go away: a new descriptor is published for the new
 clients, at most once a minute, its introduction points stay, and the
 connections already made to it continue. An address admits at most

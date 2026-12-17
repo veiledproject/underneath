@@ -1119,6 +1119,15 @@ impl Session {
         self.shared.onion_clients(address)
     }
 
+    /// Returns whether the session listens on the onion address `address`,
+    /// with or without `.onion`: whether a listener bound to it on any
+    /// port still exists. Once its last listener is dropped, this returns
+    /// `false`, and a key given again with [`Session::add_onion_key`]
+    /// takes effect at the next bind.
+    pub fn is_onion_listened(&self, address: &str) -> bool {
+        self.shared.is_onion_listened(address)
+    }
+
     /// Returns the onion key the application keeps under `label`, creating
     /// it the first time and keeping it from then on, so the onion address
     /// it owns stays the application's from run to run.
@@ -1523,6 +1532,16 @@ impl Shared {
         }
         key.set_published(published);
         Ok(())
+    }
+
+    /// Returns whether a listener on an onion address exists.
+    pub(crate) fn is_onion_listened(&self, address: &str) -> bool {
+        let address = address.to_ascii_lowercase();
+        let service = address.trim_end_matches(".onion");
+        crate::locked(&self.listening)
+            .running
+            .get(service)
+            .is_some_and(|listening| listening.strong_count() > 0)
     }
 
     /// Returns the clients an onion address admits, if the session has its
@@ -2397,6 +2416,19 @@ mod tests {
         session.set_onion_published(&address, false).unwrap();
         session.add_onion_key(key);
         assert_eq!(published(), Some(true));
+    }
+
+    #[test]
+    fn an_address_without_a_listener_is_not_listened_on() {
+        let session = session();
+        let key = crate::onion::OnionKey::generate().unwrap();
+        let address = key.address().to_owned();
+        session.add_onion_key(key);
+        assert!(!session.is_onion_listened(&address));
+        crate::locked(&session.shared.listening)
+            .running
+            .insert(address.trim_end_matches(".onion").to_owned(), Weak::new());
+        assert!(!session.is_onion_listened(&address.to_ascii_uppercase()));
     }
 
     #[test]
