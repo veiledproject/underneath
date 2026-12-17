@@ -21,6 +21,7 @@ include = [
     "/tests/fixtures/*.bin",
     "/docs/GUIDE.md",
     "/docs/STATE.md",
+    "/docs/INTERFACE.md",
     "/README.md",
     "/CONTRIBUTING.md",
     "/SECURITY.md",

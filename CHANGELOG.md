@@ -18,9 +18,11 @@ follows Underneath's pin, as the guide's Building section says.
 ### Added
 
 - `interface.json`, in the package: Underneath's own features and
-  functions, item by item, with their kinds, signatures and systems, each
-  item in a feature group, and each group with the crate feature it
-  needs. Bindings to other languages check their coverage against it.
+  functions, item by item, each in a feature group and with a digest
+  that changes when the item does. Bindings to other languages check
+  themselves against it, so that a new, removed or changed function
+  fails their checks until they act on it. `docs/INTERFACE.md` describes
+  the format and the check.
 - `OnionKey::without_clients`, which drops the clients a key admits, so
   that `with_clients` after it gives exactly the clients named.
 - `Session::is_onion_listened`, which says whether an onion address still

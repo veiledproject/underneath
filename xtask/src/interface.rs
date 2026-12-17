@@ -475,6 +475,55 @@ struct Entry {
     takes_net: bool,
 }
 
+/// One item of one system as the file holds it: a view's entries for one
+/// path, its trait implementations folded in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Form {
+    kind: String,
+    signature: String,
+    takes_net: bool,
+    traits: BTreeSet<String>,
+}
+
+/// The items of one system, by path.
+type View = BTreeMap<String, Form>;
+
+/// Items whose behaviour changed in a way a binding must follow, though
+/// their signature did not, with their revision, raised by one at each
+/// such change. Every other item is at revision 1. The revision is part
+/// of an item's digest, so a binding that recorded the digest before is
+/// told to review it.
+const REVISIONS: &[(&str, u32)] = &[];
+
+/// Folds a view's entries into one form for each path: an `impl` entry
+/// becomes a trait of its type.
+fn forms(entries: BTreeSet<Entry>) -> Result<View, String> {
+    let mut out = View::new();
+    let (traits, items): (Vec<Entry>, Vec<Entry>) =
+        entries.into_iter().partition(|entry| entry.kind == "impl");
+    for entry in items {
+        let form = Form {
+            kind: entry.kind,
+            signature: entry.signature,
+            takes_net: entry.takes_net,
+            traits: BTreeSet::new(),
+        };
+        if out.insert(entry.path.clone(), form).is_some() {
+            return Err(format!(
+                "{} is two items on one system; the catalogue needs one item per path",
+                entry.path
+            ));
+        }
+    }
+    for entry in traits {
+        let Some(form) = out.get_mut(&entry.path) else {
+            return Err(format!("{} has traits and is not a type", entry.path));
+        };
+        form.traits.insert(entry.signature);
+    }
+    Ok(out)
+}
+
 /// `cargo xtask interface [--write | --view [target]]`.
 pub(crate) fn run(
     workspace: &Path,
@@ -504,15 +553,9 @@ fn check(workspace: &Path) -> Result<(), String> {
     let system = system(None)?;
     let committed =
         fs::read_to_string(workspace.join(FILE)).map_err(|error| format!("{FILE}: {error}"))?;
-    let mut items = read_items(&committed)?;
-    for entries in items.values_mut() {
-        entries.remove(system);
-    }
-    items.retain(|_, systems| !systems.is_empty());
-    for entry in view(workspace, None)? {
-        items.entry(entry).or_default().insert(system);
-    }
-    let written = document(&items)?;
+    let mut views = read_views(&committed)?;
+    views.insert(system, forms(view(workspace, None)?)?);
+    let written = document(&views)?;
     if written == committed {
         eprintln!("==> {FILE} holds the interface on {system}");
         return Ok(());
@@ -528,7 +571,8 @@ fn check(workspace: &Path) -> Result<(), String> {
     }
     Err(format!(
         "{FILE} does not hold the interface on {system}:\n  {}\n\
-         Put each new item in a group in xtask/src/interface.rs, then run \
+         Put each new item in a group in xtask/src/interface.rs, raise the \
+         revision of an item whose behaviour changed (REVISIONS), then run \
          `cargo xtask interface --write`, which needs Docker.",
         shown.join("\n  ")
     ))
@@ -537,10 +581,8 @@ fn check(workspace: &Path) -> Result<(), String> {
 /// Writes the file from the items of every system.
 fn write(workspace: &Path) -> Result<(), String> {
     let here = system(None)?;
-    let mut items: BTreeMap<Entry, BTreeSet<&str>> = BTreeMap::new();
-    for entry in view(workspace, None)? {
-        items.entry(entry).or_default().insert(here);
-    }
+    let mut views = BTreeMap::new();
+    views.insert(here, forms(view(workspace, None)?)?);
     for (system, entries) in crate::linux::interface_views(workspace)? {
         if system == here {
             continue;
@@ -549,13 +591,16 @@ fn write(workspace: &Path) -> Result<(), String> {
             .iter()
             .find(|known| **known == system)
             .ok_or_else(|| format!("a view of an unknown system, {system}"))?;
-        for entry in parse_view(&entries)? {
-            items.entry(entry).or_default().insert(system);
-        }
+        views.insert(system, forms(parse_view(&entries)?)?);
     }
-    let written = document(&items)?;
+    let written = document(&views)?;
+    let count = views
+        .values()
+        .flat_map(BTreeMap::keys)
+        .collect::<BTreeSet<_>>()
+        .len();
     fs::write(workspace.join(FILE), written).map_err(|error| format!("{FILE}: {error}"))?;
-    eprintln!("==> wrote {FILE}, {} items", items.len());
+    eprintln!("==> wrote {FILE}, {count} items");
     Ok(())
 }
 
@@ -891,29 +936,40 @@ fn parse_view(text: &str) -> Result<BTreeSet<Entry>, String> {
     Ok(out)
 }
 
-/// Reads the items of the committed file, with the systems of each.
-fn read_items(text: &str) -> Result<BTreeMap<Entry, BTreeSet<&'static str>>, String> {
+/// Reads the items of each system back from the file.
+fn read_views(text: &str) -> Result<BTreeMap<&'static str, View>, String> {
     let doc = crate::json::parse(text.as_bytes()).map_err(|error| format!("{FILE}: {error}"))?;
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<&'static str, View> = BTreeMap::new();
     for item in doc["items"].as_array().into_iter().flatten() {
-        let entry = Entry {
-            path: item["path"].as_str().unwrap_or_default().to_owned(),
-            kind: item["kind"].as_str().unwrap_or_default().to_owned(),
-            signature: item["signature"].as_str().unwrap_or_default().to_owned(),
-            takes_net: item["takes_net"] == true,
-        };
-        let systems: BTreeSet<&'static str> = item["systems"]
+        let path = item["path"].as_str().unwrap_or_default();
+        let traits: BTreeSet<String> = item["traits"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|system| {
-                SYSTEMS
-                    .iter()
-                    .copied()
-                    .find(|known| system.as_str() == Some(*known))
-            })
+            .filter_map(|written| written.as_str().map(str::to_owned))
             .collect();
-        out.insert(entry, systems);
+        for system in item["systems"].as_array().into_iter().flatten() {
+            let Some(system) = SYSTEMS
+                .iter()
+                .copied()
+                .find(|known| system.as_str() == Some(*known))
+            else {
+                continue;
+            };
+            let signature = match &item["signature"] {
+                Value::String(one) => one.clone(),
+                by_system => by_system[system].as_str().unwrap_or_default().to_owned(),
+            };
+            out.entry(system).or_default().insert(
+                path.to_owned(),
+                Form {
+                    kind: item["kind"].as_str().unwrap_or_default().to_owned(),
+                    signature,
+                    takes_net: item["takes_net"] == true,
+                    traits: traits.clone(),
+                },
+            );
+        }
     }
     Ok(out)
 }
@@ -941,16 +997,11 @@ fn closeness(pattern: &str, path: &str) -> Option<usize> {
     })
 }
 
-/// Returns the group of each path, or the problems: a path in no group,
+/// Returns the group of `groups_given` for each of `paths`, or the problems: a path in no group,
 /// a path whose closest patterns are in two groups, and a pattern that
 /// matches nothing. A path belongs to the group of the pattern that
 /// matches it most closely, so a group can take one method of a type that
 /// another group holds.
-fn grouped<'a>(paths: &BTreeSet<&'a str>) -> Result<BTreeMap<&'a str, &'static str>, String> {
-    grouped_by(GROUPS, paths)
-}
-
-/// Gives each of `paths` its group of `groups`, as [`grouped`] does.
 fn grouped_by<'a>(
     groups_given: &[Group],
     paths: &BTreeSet<&'a str>,
@@ -1014,9 +1065,29 @@ fn grouped_by<'a>(
 
 /// Writes the file: the format, the crate, the systems, the groups, and
 /// the items, one to a line.
-fn document(items: &BTreeMap<Entry, BTreeSet<&str>>) -> Result<String, String> {
-    let paths: BTreeSet<&str> = items.keys().map(|entry| entry.path.as_str()).collect();
-    let groups = grouped(&paths)?;
+///
+/// An item's kind, its handle and its traits must be the same on every
+/// system it exists on; its signature may differ, and is then written for
+/// each system.
+fn document(views: &BTreeMap<&str, View>) -> Result<String, String> {
+    document_with(GROUPS, views)
+}
+
+/// Writes the file with `groups_given`, as [`document`] does.
+fn document_with(groups_given: &[Group], views: &BTreeMap<&str, View>) -> Result<String, String> {
+    let mut by_path: BTreeMap<&str, BTreeMap<&str, &Form>> = BTreeMap::new();
+    for (system, view) in views {
+        for (path, form) in view {
+            by_path.entry(path).or_default().insert(system, form);
+        }
+    }
+    let paths: BTreeSet<&str> = by_path.keys().copied().collect();
+    let groups = grouped_by(groups_given, &paths)?;
+    for (path, _) in REVISIONS {
+        if !paths.contains(path) {
+            return Err(format!("REVISIONS names {path}, which is not an item"));
+        }
+    }
     let text = |value: &str| Value::String(value.to_owned()).to_string();
     let list =
         |values: &mut dyn Iterator<Item = &str>| values.map(text).collect::<Vec<_>>().join(", ");
@@ -1029,7 +1100,7 @@ fn document(items: &BTreeMap<Entry, BTreeSet<&str>>) -> Result<String, String> {
         list(&mut SYSTEMS.iter().copied())
     ));
     out.push_str("  \"groups\": [\n");
-    let shown: Vec<String> = GROUPS
+    let shown: Vec<String> = groups_given
         .iter()
         .map(|group| {
             format!(
@@ -1044,30 +1115,85 @@ fn document(items: &BTreeMap<Entry, BTreeSet<&str>>) -> Result<String, String> {
     out.push_str(&shown.join(",\n"));
     out.push_str("\n  ],\n");
     out.push_str("  \"items\": [\n");
-    let shown: Vec<String> = items
-        .iter()
-        .map(|(entry, systems)| {
-            format!(
-                "    {{\"path\": {}, \"group\": {}, \"kind\": {}, \"signature\": {}, \"takes_net\": {}, \"systems\": [{}]}}",
-                text(&entry.path),
-                text(groups.get(entry.path.as_str()).copied().unwrap_or("")),
-                text(&entry.kind),
-                text(&entry.signature),
-                entry.takes_net,
-                list(&mut systems.iter().copied())
-            )
-        })
-        .collect();
+    let mut shown = Vec::new();
+    for (path, forms) in &by_path {
+        let mut all = forms.values();
+        let Some(first) = all.next() else {
+            continue;
+        };
+        if all.any(|form| {
+            form.kind != first.kind
+                || form.takes_net != first.takes_net
+                || form.traits != first.traits
+        }) {
+            return Err(format!(
+                "{path} differs between systems in its kind, handle or traits, \
+                 which the format cannot hold"
+            ));
+        }
+        let signature = if forms.values().all(|form| form.signature == first.signature) {
+            text(&first.signature)
+        } else {
+            let each: Vec<String> = forms
+                .iter()
+                .map(|(system, form)| format!("{}: {}", text(system), text(&form.signature)))
+                .collect();
+            format!("{{{}}}", each.join(", "))
+        };
+        let group = groups.get(path).copied().unwrap_or("");
+        let revision = REVISIONS
+            .iter()
+            .find(|(named, _)| named == path)
+            .map_or(1, |(_, revision)| *revision);
+        let systems = list(&mut forms.keys().copied());
+        let traits = list(&mut first.traits.iter().map(String::as_str));
+        let digest = digest(&[
+            &first.kind,
+            group,
+            &signature,
+            &first.takes_net.to_string(),
+            &traits,
+            &systems,
+            &revision.to_string(),
+        ]);
+        shown.push(format!(
+            "    {{\"path\": {}, \"group\": {}, \"kind\": {}, \"signature\": {signature}, \"takes_net\": {}, \"traits\": [{traits}], \"systems\": [{systems}], \"revision\": {revision}, \"digest\": {}}}",
+            text(path),
+            text(group),
+            text(&first.kind),
+            first.takes_net,
+            text(&digest)
+        ));
+    }
     out.push_str(&shown.join(",\n"));
     out.push_str("\n  ]\n}\n");
     Ok(out)
+}
+
+/// Returns the digest of an item's fields, as written in the file: 64-bit
+/// FNV-1a over each field and a separator, in hexadecimal. It tells a
+/// change apart, not an attack: the file is the crate's own.
+fn digest(fields: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for field in fields {
+        for byte in field.bytes().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Group, grouped_by, is_kept_trait, is_rust_plumbing, matches, parse_view};
+    use std::collections::BTreeMap;
+
+    use super::{
+        Entry, Group, digest, document_with, forms, grouped_by, is_kept_trait, is_rust_plumbing,
+        matches, parse_view, read_views,
+    };
 
     #[test]
     fn a_pattern_with_a_star_matches_what_is_below_its_path_alone() {
@@ -1136,6 +1262,93 @@ mod tests {
         assert!(is_rust_plumbing("into_std"));
         assert!(!is_rust_plumbing("connect"));
         assert!(!is_rust_plumbing("try_read"));
+    }
+
+    fn entry(path: &str, kind: &str, signature: &str) -> Entry {
+        Entry {
+            path: path.to_owned(),
+            kind: kind.to_owned(),
+            signature: signature.to_owned(),
+            takes_net: false,
+        }
+    }
+
+    #[test]
+    fn a_type_holds_its_traits_and_each_path_is_one_item() {
+        let view = forms(BTreeSet::from([
+            entry("bridge::Bridge", "struct", "struct {}"),
+            entry("bridge::Bridge", "impl", "impl FromStr for Bridge"),
+            entry("bridge::Bridge", "impl", "impl Display for Bridge"),
+        ]))
+        .unwrap();
+        assert_eq!(view.len(), 1);
+        assert_eq!(view["bridge::Bridge"].traits.len(), 2);
+        assert!(forms(BTreeSet::from([entry("x", "impl", "impl Display for X")])).is_err());
+        assert!(
+            forms(BTreeSet::from([
+                entry("x", "fn", "fn()"),
+                entry("x", "const", "u8")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_file_reads_back_as_it_was_written_with_a_signature_for_each_system() {
+        let unix = forms(BTreeSet::from([
+            entry("Session", "struct", "struct {}"),
+            entry("Session::close", "fn", "fn(&self) -> Result<()>"),
+            entry(
+                "io::SystemSocket::into_inner",
+                "fn",
+                "fn(self) -> UnixStream",
+            ),
+        ]))
+        .unwrap();
+        let mut windows = unix.clone();
+        windows
+            .get_mut("io::SystemSocket::into_inner")
+            .unwrap()
+            .signature = "fn(self) -> TcpStream".to_owned();
+        let views = BTreeMap::from([
+            ("linux", unix.clone()),
+            ("macos", unix),
+            ("windows", windows),
+        ]);
+        let groups = [Group {
+            id: "all",
+            summary: "",
+            rust_only: false,
+            feature: None,
+            items: &["Session", "Session::*", "io::*"],
+        }];
+        let written = document_with(&groups, &views).unwrap();
+        assert!(written.contains(
+            "\"signature\": {\"linux\": \"fn(self) -> UnixStream\", \"macos\": \"fn(self) -> UnixStream\", \"windows\": \"fn(self) -> TcpStream\"}"
+        ));
+        assert_eq!(read_views(&written).unwrap(), views);
+        assert_eq!(
+            document_with(&groups, &read_views(&written).unwrap()).unwrap(),
+            written
+        );
+    }
+
+    #[test]
+    fn a_digest_changes_with_any_field() {
+        let one = digest(&["fn", "session", "\"fn()\"", "false", "", "\"linux\"", "1"]);
+        assert_eq!(one.len(), 16);
+        assert_eq!(
+            one,
+            digest(&["fn", "session", "\"fn()\"", "false", "", "\"linux\"", "1"])
+        );
+        assert_ne!(
+            one,
+            digest(&["fn", "session", "\"fn()\"", "false", "", "\"linux\"", "2"])
+        );
+        assert_ne!(
+            one,
+            digest(&["fn", "sessio", "n\"fn()\"", "false", "", "\"linux\"", "1"])
+        );
     }
 
     #[test]
