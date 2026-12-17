@@ -2468,35 +2468,29 @@ mod tests {
         }
 
         // Connections: one from a refused port, then one taken, through
-        // each form of accepting.
-        let refused = std_listen(loopback()).unwrap().local_addr().unwrap().port();
-        let inbound = Refusing::port(refused);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a test's client, on loopback, from a port it chooses"
-        )]
-        let connect_from = |port: u16, at: SocketAddr| {
+        // each form of accepting. The refused port is the one the system
+        // gave the first client, so no other test can hold it.
+        #[expect(clippy::disallowed_methods, reason = "a test's client, on loopback")]
+        let connect = |at: SocketAddr| {
             let socket =
                 socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-            socket.set_reuse_address(true).unwrap();
-            socket
-                .bind(&SocketAddr::from(([127, 0, 0, 1], port)).into())
-                .unwrap();
             socket.connect(&at.into()).unwrap();
             socket
         };
         let listener = std_listen(loopback()).unwrap();
         let at = listener.local_addr().unwrap();
-        let dropped = connect_from(refused, at);
-        let kept = connect_from(0, at);
+        let dropped = connect(at);
+        let kept = connect(at);
+        let inbound = Refusing::port(dropped.local_addr().unwrap().as_socket().unwrap().port());
         let (_, from) = std_accept(&listener, &inbound, false).unwrap();
         assert_eq!(from, kept.local_addr().unwrap().as_socket().unwrap());
         drop(dropped);
         let listener = std_listen(loopback()).unwrap();
         let at = listener.local_addr().unwrap();
         let listener = tcp_listener_of(listener).unwrap();
-        let _dropped = connect_from(refused, at);
-        let kept = connect_from(0, at);
+        let dropped = connect(at);
+        let kept = connect(at);
+        let inbound = Refusing::port(dropped.local_addr().unwrap().as_socket().unwrap().port());
         let (_, from) = tokio::time::timeout(Duration::from_secs(5), accept(&listener, &inbound))
             .await
             .unwrap()
