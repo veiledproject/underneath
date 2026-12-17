@@ -613,6 +613,58 @@ fn names_a_test(file: &str, text: &str, path: &str) -> bool {
     find(name, from).is_some()
 }
 
+/// Returns the views of the interface on Linux, in the crate's container,
+/// and on Windows, in the MinGW container, as `cargo xtask interface
+/// --view` prints them, each with its system. Both containers have no
+/// network.
+pub(crate) fn interface_views(workspace: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut views = Vec::new();
+    let mingw = mingw_image(workspace);
+    for (image, check, system, target) in [
+        (&UNDERNEATH, "linux", "linux", None),
+        (
+            mingw,
+            mingw.tag.trim_start_matches("underneath-"),
+            "windows",
+            Some(MINGW_TARGET),
+        ),
+    ] {
+        prepare_image(workspace, image, check)?;
+        let mut run = vec!["run".to_owned(), "--network".to_owned(), "none".to_owned()];
+        run.extend(inside_image(workspace, image, check));
+        run.extend(
+            [
+                image.tag,
+                "cargo",
+                "run",
+                "--quiet",
+                "--locked",
+                "--offline",
+                "--package",
+                "xtask",
+                "--",
+                "interface",
+                "--view",
+            ]
+            .map(str::to_owned),
+        );
+        run.extend(target.map(str::to_owned));
+        eprintln!("==> the interface on {system}, in {}", image.tag);
+        let output = Command::new("docker")
+            .args(&run)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|error| format!("could not run docker: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("the view of the interface on {system} failed"));
+        }
+        let text = String::from_utf8(output.stdout)
+            .map_err(|_| format!("the view of the interface on {system} is not UTF-8"))?;
+        views.push((system.to_owned(), text));
+    }
+    Ok(views)
+}
+
 fn docker(args: &[String]) -> Result<(), String> {
     crate::run(Command::new("docker").args(args))
 }

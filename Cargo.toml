@@ -29,6 +29,7 @@ include = [
     "/NOTICE.md",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
+    "/interface.json",
 ]
 
 [features]

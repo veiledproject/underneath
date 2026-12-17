@@ -5,6 +5,7 @@
 mod arti_boundary;
 mod arti_copies;
 mod environment;
+mod interface;
 mod json;
 mod linux;
 mod mirror;
@@ -30,9 +31,10 @@ Tasks:
                   programs in checks/standalone and the crate's examples name no
                   tokio and the programs do not depend on it, cargo-deny, that the
                   mirror below was reviewed against the tokio and the Rust that are
-                  built, and the mirror itself. With `platform`, only what can
-                  differ from one system to another: clippy, the documentation
-                  and the tests, with and without the optional features. With
+                  built, the mirror itself, and the interface catalogue. With
+                  `platform`, only what can differ from one system to another:
+                  clippy, the documentation, the tests, with and without the
+                  optional features, and the interface catalogue. With
                   `shared`, the rest, whose result is the same on every system,
                   which CI runs on one
   network-audit   Check dependencies' network calls, their reads of proxy settings and
@@ -73,6 +75,12 @@ Tasks:
                   difference not on the reviewed list, or a reviewed one that no longer
                   occurs; blocking is held to std::net by the tests alone (needs no
                   network beyond what cargo resolves)
+  interface [--write]
+                  Fail unless interface.json lists the public interface on this
+                  system, each item in the group xtask/src/interface.rs gives it,
+                  as the bindings check themselves against; with --write, write
+                  it from this system, Linux and Windows, in containers (needs
+                  Docker)
   mingw           Build and lint the workspace for Windows with MinGW-w64 in a
                   container, and, where Docker is of x86_64 itself, run the crate's
                   tests under Wine; elsewhere they are built only (needs Docker;
@@ -117,6 +125,7 @@ enum Step {
     OldestRust,
     MirrorReviewed,
     Mirror,
+    Interface,
 }
 
 /// Which part of `cargo xtask ci` a step belongs to.
@@ -234,6 +243,8 @@ const CI_STEPS: &[(Scope, Step)] = &[
     (Scope::Shared, Step::MirrorReviewed),
     (Scope::Shared, Step::Cargo(&["deny", "check"])),
     (Scope::Shared, Step::NetworkAudit),
+    // The catalogue of the interface, whose items differ between systems.
+    (Scope::Platform, Step::Interface),
     // Last, since it builds tokio's documentation.
     (Scope::Shared, Step::Mirror),
 ];
@@ -248,6 +259,11 @@ fn main() -> ExitCode {
         Some("arti-boundary") => arti_boundary::run(&workspace()),
         Some("standalone") => standalone::run(&workspace()),
         Some("mirror") => mirror::run(&workspace()),
+        Some("interface") => interface::run(
+            &workspace(),
+            std::env::args().nth(2).as_deref(),
+            std::env::args().nth(3).as_deref(),
+        ),
         Some("mingw") => linux::mingw(&workspace()),
         Some("lab") => linux::lab(&workspace(), std::env::args().nth(2).as_deref()),
         Some("linux") => linux::linux_tests(&workspace()),
@@ -564,6 +580,10 @@ fn ci(scope: Option<&str>) -> Result<(), String> {
             Step::Mirror => {
                 eprintln!("==> the mirror of tokio::net");
                 mirror::run(&workspace)?;
+            }
+            Step::Interface => {
+                eprintln!("==> the interface catalogue");
+                interface::run(&workspace, None, None)?;
             }
             Step::NoTokio => {
                 eprintln!("==> a program on the crate needs no tokio");

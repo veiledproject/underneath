@@ -438,7 +438,7 @@ fn documentation(workspace: &Path, package: &str, file: &str) -> Result<Value, S
 
 /// What one module path holds.
 #[derive(Debug, PartialEq, Eq)]
-enum Item {
+pub(crate) enum Item {
     Module,
     /// A struct, enum or union: its kind and fields, its methods by name,
     /// and its trait implementations.
@@ -460,9 +460,9 @@ enum Item {
 /// A function's signature, written out, and whether it takes the handle
 /// first.
 #[derive(Debug, PartialEq, Eq)]
-struct Signature {
-    written: String,
-    takes_net: bool,
+pub(crate) struct Signature {
+    pub(crate) written: String,
+    pub(crate) takes_net: bool,
 }
 
 /// The items of a module and its submodules, by their path relative to it,
@@ -499,12 +499,12 @@ impl Module {
 }
 
 /// Reads items out of one crate's JSON.
-struct Reader<'a> {
-    doc: &'a Value,
+pub(crate) struct Reader<'a> {
+    pub(crate) doc: &'a Value,
 }
 
 impl Reader<'_> {
-    fn item(&self, id: &Value) -> Option<&Value> {
+    pub(crate) fn item(&self, id: &Value) -> Option<&Value> {
         let key = match id {
             Value::Number(number) => number.to_string(),
             Value::String(text) => text.clone(),
@@ -513,7 +513,7 @@ impl Reader<'_> {
         self.doc["index"].get(&key)
     }
 
-    fn path_of(&self, id: &Value) -> Option<String> {
+    pub(crate) fn path_of(&self, id: &Value) -> Option<String> {
         let key = match id {
             Value::Number(number) => number.to_string(),
             Value::String(text) => text.clone(),
@@ -530,7 +530,7 @@ impl Reader<'_> {
 
     /// Returns the named items directly in the module `id`, re-exports
     /// resolved where the documentation has their target.
-    fn children(&self, id: &Value) -> Vec<(String, &Value)> {
+    pub(crate) fn children(&self, id: &Value) -> Vec<(String, &Value)> {
         let Some(module) = self.item(id) else {
             return Vec::new();
         };
@@ -622,7 +622,7 @@ impl Reader<'_> {
         }
     }
 
-    fn type_entry(&self, item: &Value, kind: &str, name: &str) -> Item {
+    pub(crate) fn type_entry(&self, item: &Value, kind: &str, name: &str) -> Item {
         let inner = &item["inner"][kind];
         let types = Types { own: Some(name) };
         let shape = match kind {
@@ -728,7 +728,7 @@ impl Reader<'_> {
 
 /// Writes out the signature of the function `item`, a method of the
 /// type `own` if one is given.
-fn signature(item: &Value, own: Option<&str>) -> Signature {
+pub(crate) fn signature(item: &Value, own: Option<&str>) -> Signature {
     let function = &item["inner"]["function"];
     let types = Types { own };
     let bounds = types.generic_bounds(&function["generics"]);
@@ -796,13 +796,13 @@ fn name_of(item: &Value) -> &str {
 }
 
 /// Writes types out in the form the comparison uses.
-struct Types<'a> {
+pub(crate) struct Types<'a> {
     /// The type whose items are written, which `Self` stands for.
-    own: Option<&'a str>,
+    pub(crate) own: Option<&'a str>,
 }
 
 impl Types<'_> {
-    fn render(&self, ty: &Value) -> String {
+    pub(crate) fn render(&self, ty: &Value) -> String {
         let Some((kind, value)) = ty.as_object().and_then(|object| object.iter().next()) else {
             return "()".to_owned();
         };

@@ -13,6 +13,14 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- `interface.json`, in the package: the public interface, item by item,
+  with its kinds, signatures and systems, each item in a feature group.
+  Bindings to other languages check their coverage against it.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added
