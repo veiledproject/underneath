@@ -25,6 +25,8 @@ follows Underneath's pin, as the guide's Building section says.
   that `with_clients` after it gives exactly the clients named.
 - `Session::is_onion_listened`, which says whether an onion address still
   runs with a listener on it.
+- The example `fetch_https`, which fetches a page over HTTPS with
+  tokio-rustls on a stream through Tor.
 
 ### Changed
 
