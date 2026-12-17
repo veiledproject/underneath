@@ -1,8 +1,10 @@
 //! The interface catalogue: `interface.json`, the public interface of the
 //! crate as the bindings to other languages check themselves against.
 //!
-//! The file lists every public item of the crate, with its kind, its
-//! signature, whether it takes the session's handle, the systems it exists
+//! The file lists Underneath's own features and functions, not Rust's
+//! plumbing: the methods only Rust needs ([`PLUMBING`]), other crates'
+//! items the crate re-exports, and traits other than [`KEPT_TRAITS`] are
+//! left out. Each item has its kind, its signature, whether it takes the session's handle, the systems it exists
 //! on, and the group it belongs to. A group is either a feature, which
 //! every binding offers in its own language's way or leaves out with a
 //! reason, or a part of the interface that is Rust's own, which no binding
@@ -52,6 +54,9 @@ struct Group {
     summary: &'static str,
     /// Whether the group is Rust's own, which no binding offers.
     rust_only: bool,
+    /// The crate feature every item of the group needs, if any: a binding
+    /// built without it leaves the group out. Reviewed, not derived.
+    feature: Option<&'static str>,
     /// The items, each by its path from the crate root. `path::*` matches
     /// every item below `path`, at any depth, and not `path` itself.
     items: &'static [&'static str],
@@ -63,6 +68,7 @@ const GROUPS: &[Group] = &[
         summary: "A session: its Tor client started and stopped, and its handle, which every \
                   connection takes.",
         rust_only: false,
+        feature: None,
         items: &[
             "Session",
             "Session::new",
@@ -83,6 +89,7 @@ const GROUPS: &[Group] = &[
         id: "version",
         summary: "The version of the core a program runs on.",
         rust_only: false,
+        feature: None,
         items: &["VERSION"],
     },
     Group {
@@ -90,6 +97,7 @@ const GROUPS: &[Group] = &[
         summary: "What a session keeps between runs, where, and for whom: the state folder, the \
                   working folder, the identity it is sealed for, and wiping it.",
         rust_only: false,
+        feature: None,
         items: &[
             "Config::keep",
             "Keep",
@@ -107,6 +115,7 @@ const GROUPS: &[Group] = &[
         summary: "Telling a session the host suspends or resumes it, or that the network changed, \
                   and renewing its circuits.",
         rust_only: false,
+        feature: None,
         items: &[
             "Session::suspend",
             "Session::resume",
@@ -119,6 +128,7 @@ const GROUPS: &[Group] = &[
         summary: "What a session reports as it runs: its progress, what blocks it, exposures, and \
                   its kept state.",
         rust_only: false,
+        feature: None,
         items: &[
             "Config::on_event",
             "Event",
@@ -131,6 +141,7 @@ const GROUPS: &[Group] = &[
         id: "errors",
         summary: "Errors in the crate's own terms, with their kinds.",
         rust_only: false,
+        feature: None,
         items: &["Error", "Error::*", "ErrorKind", "ErrorKind::*"],
     },
     Group {
@@ -138,6 +149,7 @@ const GROUPS: &[Group] = &[
         summary: "The one gate for anything that steps outside Tor: what it admits, refuses or \
                   reports, and the zones of addresses.",
         rust_only: false,
+        feature: None,
         items: &[
             "gate",
             "gate::*",
@@ -153,6 +165,7 @@ const GROUPS: &[Group] = &[
         summary: "TCP streams through Tor, by name or address, onion addresses included, and \
                   directly to private addresses through the gate.",
         rust_only: false,
+        feature: None,
         items: &[
             "net",
             "net::TcpStream",
@@ -167,12 +180,14 @@ const GROUPS: &[Group] = &[
         summary: "TCP listeners on onion addresses, and on loopback and private addresses through \
                   the gate.",
         rust_only: false,
+        feature: None,
         items: &["net::TcpListener", "net::TcpListener::*"],
     },
     Group {
         id: "tcp_sockets",
         summary: "TCP sockets set up before they connect or listen.",
         rust_only: false,
+        feature: None,
         items: &["net::TcpSocket", "net::TcpSocket::*"],
     },
     Group {
@@ -180,6 +195,7 @@ const GROUPS: &[Group] = &[
         summary: "UDP sockets, on loopback and private addresses only, since Tor carries no \
                   datagrams.",
         rust_only: false,
+        feature: None,
         items: &[
             "net::UdpSocket",
             "net::UdpSocket::*",
@@ -192,6 +208,7 @@ const GROUPS: &[Group] = &[
         id: "unix_sockets",
         summary: "Unix domain sockets on this machine, through the gate.",
         rust_only: false,
+        feature: None,
         items: &[
             "net::UnixStream",
             "net::UnixStream::*",
@@ -210,6 +227,7 @@ const GROUPS: &[Group] = &[
         summary: "Unix pipes and FIFOs, and Windows named pipes, on this machine, through the \
                   gate.",
         rust_only: false,
+        feature: None,
         items: &[
             "net::unix::pipe",
             "net::unix::pipe::*",
@@ -221,6 +239,7 @@ const GROUPS: &[Group] = &[
         id: "blocking",
         summary: "Blocking forms of the TCP and UDP types.",
         rust_only: false,
+        feature: None,
         items: &["net::blocking", "net::blocking::*"],
     },
     Group {
@@ -228,6 +247,7 @@ const GROUPS: &[Group] = &[
         summary: "Looking names up through Tor, and addresses back to names, with where each \
                   answer came from; the address book and the hosts file.",
         rust_only: false,
+        feature: None,
         items: &[
             "names",
             "names::*",
@@ -245,6 +265,7 @@ const GROUPS: &[Group] = &[
         summary: "Which circuits and exits a connection uses: isolation, shared and kept exits, \
                   exits by the ports they allow, and the IP version asked of an exit.",
         rust_only: false,
+        feature: None,
         items: &[
             "Net::isolated",
             "Net::sharing_exit",
@@ -260,6 +281,7 @@ const GROUPS: &[Group] = &[
         summary: "Onion addresses of the application's own: keys made, read and written in C \
                   Tor's formats, listened on, published or held back, and kept.",
         rust_only: false,
+        feature: None,
         items: &[
             "onion",
             "onion::OnionAddr",
@@ -290,6 +312,7 @@ const GROUPS: &[Group] = &[
         summary: "Client authorization: the keys a client holds for an address, and the clients \
                   an address admits.",
         rust_only: false,
+        feature: None,
         items: &[
             "onion::ClientKey",
             "onion::ClientKey::*",
@@ -313,6 +336,7 @@ const GROUPS: &[Group] = &[
         summary: "How an onion address holds up under a flood of clients: introduction points, \
                   rate limits and proof of work.",
         rust_only: false,
+        feature: None,
         items: &[
             "onion::Defences",
             "onion::Defences::*",
@@ -321,21 +345,34 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        id: "onion_proof_of_work",
+        summary: "Asking the clients of an onion address for proof of work while it is \
+                  flooded; the feature links LGPL-licensed dependencies.",
+        rust_only: false,
+        feature: Some("proof-of-work"),
+        items: &["onion::Defences::with_proof_of_work"],
+    },
+    Group {
         id: "onion_circuits",
         summary: "Telling the clients of an onion address apart by their circuits.",
         rust_only: false,
+        feature: None,
         items: &[
             "onion::Circuit",
             "onion::Circuit::*",
             "net::TcpStream::onion_circuit",
             "net::TcpListener::set_circuit_addresses",
             "net::TcpListener::circuit_addresses",
+            "net::blocking::TcpStream::onion_circuit",
+            "net::blocking::TcpListener::set_circuit_addresses",
+            "net::blocking::TcpListener::circuit_addresses",
         ],
     },
     Group {
         id: "bridges",
         summary: "Bridges and pluggable transports, for networks that block Tor.",
         rust_only: false,
+        feature: None,
         items: &[
             "bridge",
             "bridge::Bridge",
@@ -357,6 +394,7 @@ const GROUPS: &[Group] = &[
         summary: "The sockets of Tor's own connections to its relays, which the application can \
                   set up, such as to keep them on one network interface.",
         rust_only: false,
+        feature: None,
         items: &[
             "Config::on_relay_socket",
             "bridge::Relay",
@@ -368,6 +406,7 @@ const GROUPS: &[Group] = &[
         summary: "What only connections outside Tor have: keepalive, binding to an interface, \
                   and Multipath TCP.",
         rust_only: false,
+        feature: None,
         items: &[
             "local",
             "local::Keepalive",
@@ -385,6 +424,7 @@ const GROUPS: &[Group] = &[
         summary: "A socket of the system's own, carried to a stream through Tor, for code that \
                   takes only system sockets.",
         rust_only: false,
+        feature: None,
         items: &[
             "io::SystemSocket",
             "io::SystemSocket::*",
@@ -395,6 +435,7 @@ const GROUPS: &[Group] = &[
         id: "private_network",
         summary: "Sessions on a private Tor network, for testing.",
         rust_only: false,
+        feature: Some("private-network"),
         items: &[
             "private_network",
             "private_network::*",
@@ -406,13 +447,22 @@ const GROUPS: &[Group] = &[
         summary: "The async and blocking I/O traits and helpers of Rust's ecosystem, which a \
                   binding replaces with its language's own.",
         rust_only: true,
+        feature: None,
         items: &["io", "io::*"],
     },
     Group {
         id: "rust_runtime",
-        summary: "Running async Rust: the runtime, its tasks, and the attribute macros.",
+        summary: "Running async Rust: the runtime and its tasks.",
         rust_only: true,
-        items: &["runtime", "runtime::*", "main", "test"],
+        feature: None,
+        items: &["runtime", "runtime::*"],
+    },
+    Group {
+        id: "rust_macros",
+        summary: "The attribute macros that run an async `main` or test on the runtime.",
+        rust_only: true,
+        feature: Some("macros"),
+        items: &["main", "test"],
     },
 ];
 
@@ -598,11 +648,19 @@ fn walk(
         if let Some(reexport) = item["inner"].get("use") {
             let target = &reexport["id"];
             let Some(found) = reader.item(target) else {
-                let from = reader
-                    .path_of(target)
-                    .or_else(|| reexport["source"].as_str().map(str::to_owned))
+                // The path the `use` names, which is public, before the
+                // path rustdoc defines the item at, which is often a
+                // private module of the other crate that can move in any
+                // release of it.
+                let from = reexport["source"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| reader.path_of(target))
                     .unwrap_or_default();
-                if reexport["is_glob"] != true {
+                // Another crate's item, such as the I/O traits `io`
+                // re-exports, is that crate's interface, not a feature of
+                // this one: only the companion crate's are listed.
+                if reexport["is_glob"] != true && from.starts_with("underneath") {
                     add(out, &path, "re-export", &from, false);
                 }
                 continue;
@@ -628,11 +686,49 @@ fn walk(
                 walk(reader, &item["id"], &format!("{path}::"), seen, out);
             }
             "struct" | "enum" | "union" => {
-                let Item::Type { shape, methods, .. } = reader.type_entry(item, kind, &name) else {
+                let Item::Type {
+                    shape,
+                    methods,
+                    traits,
+                } = reader.type_entry(item, kind, &name)
+                else {
                     continue;
                 };
                 add(out, &path, kind, &shape, false);
+                // How a value is parsed, written, made by default or given
+                // as an address shows in these traits, which a binding
+                // offers in its own terms. Every other trait says how Rust
+                // copies, compares, shares or does I/O with a value, which
+                // a binding does its own way.
+                for written in traits.iter().filter(|written| is_kept_trait(written)) {
+                    add(out, &path, "impl", written, false);
+                }
+                let types = Types { own: Some(&name) };
+                for id in inner[kind]["impls"].as_array().into_iter().flatten() {
+                    let Some(implementation) = reader.item(id) else {
+                        continue;
+                    };
+                    let implementation = &implementation["inner"]["impl"];
+                    if !implementation["trait"].is_null() {
+                        continue;
+                    }
+                    for id in implementation["items"].as_array().into_iter().flatten() {
+                        let Some(constant) = reader.item(id) else {
+                            continue;
+                        };
+                        if constant["visibility"] == "public"
+                            && let Some(value) = constant["inner"].get("assoc_const")
+                        {
+                            let name = constant["name"].as_str().unwrap_or("?");
+                            let written = types.render(&value["type"]);
+                            add(out, &format!("{path}::{name}"), "const", &written, false);
+                        }
+                    }
+                }
                 for (method, signature) in methods {
+                    if is_rust_plumbing(&method) {
+                        continue;
+                    }
                     add(
                         out,
                         &format!("{path}::{method}"),
@@ -644,7 +740,8 @@ fn walk(
                 for id in inner["enum"]["variants"].as_array().into_iter().flatten() {
                     if let Some(variant) = reader.item(id) {
                         let name = variant["name"].as_str().unwrap_or("?");
-                        add(out, &format!("{path}::{name}"), "variant", "", false);
+                        let written = variant_fields(reader, &types, variant);
+                        add(out, &format!("{path}::{name}"), "variant", &written, false);
                     }
                 }
             }
@@ -682,6 +779,94 @@ fn walk(
             other => add(out, &path, other, "", false),
         }
     }
+}
+
+/// The traits whose implementations the catalogue lists: parsing, text,
+/// a default value, and what can be given as an address.
+const KEPT_TRAITS: &[&str] = &["FromStr", "Display", "Default", "ToSocketAddrs"];
+
+/// Returns whether `written`, an implementation as the mirror writes it,
+/// is of one of [`KEPT_TRAITS`].
+fn is_kept_trait(written: &str) -> bool {
+    let named = written
+        .strip_prefix("impl ")
+        .and_then(|rest| rest.split([' ', '<']).next())
+        .unwrap_or("");
+    KEPT_TRAITS.contains(&named)
+}
+
+/// The methods that are Rust's own plumbing, left out of the catalogue
+/// on every type: polling, vectored and buffer-filling forms, conversions
+/// to and from the standard library's and the system's handles, and the
+/// hooks for a caller's own I/O. A binding has its own event loop and
+/// buffers, and gives each feature through the methods that remain.
+const PLUMBING: &[&str] = &[
+    "async_io",
+    "from_owned_fd",
+    "from_owned_fd_unchecked",
+    "from_std",
+    "from_std_stream",
+    "into_blocking_fd",
+    "into_nonblocking_fd",
+    "into_std",
+    "recv_buf",
+    "recv_buf_from",
+    "try_io",
+    "try_read_buf",
+    "try_read_vectored",
+    "try_recv_buf",
+    "try_recv_buf_from",
+    "try_write_vectored",
+];
+
+/// Returns whether the method `name` is Rust's own plumbing: one of
+/// [`PLUMBING`], or a `poll_` method.
+fn is_rust_plumbing(name: &str) -> bool {
+    name.starts_with("poll_") || PLUMBING.contains(&name)
+}
+
+/// Writes the fields of an enum's variant: `(A, B)` for a tuple variant,
+/// `{a: A, b: B}` for a struct variant, and nothing for a unit variant.
+fn variant_fields(reader: &Reader<'_>, types: &Types<'_>, variant: &Value) -> String {
+    let kind = &variant["inner"]["variant"]["kind"];
+    let field = |id: &Value| reader.item(id);
+    if let Some(fields) = kind.get("tuple") {
+        let fields: Vec<String> = fields
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| {
+                field(id).map_or_else(
+                    || "_".to_owned(),
+                    |field| types.render(&field["inner"]["struct_field"]),
+                )
+            })
+            .collect();
+        return format!("({})", fields.join(", "));
+    }
+    if let Some(fields) = kind.get("struct") {
+        let fields: Vec<String> = fields["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(field)
+            .map(|field| {
+                format!(
+                    "{}: {}",
+                    field["name"].as_str().unwrap_or("?"),
+                    types.render(&field["inner"]["struct_field"])
+                )
+            })
+            .collect();
+        let hidden = if fields_stripped(kind) { ", .." } else { "" };
+        return format!("{{{}{hidden}}}", fields.join(", "));
+    }
+    String::new()
+}
+
+/// Returns whether rustdoc left out private fields of a struct variant.
+fn fields_stripped(kind: &Value) -> bool {
+    kind["struct"]["has_stripped_fields"] == true
 }
 
 fn add(out: &mut BTreeSet<Entry>, path: &str, kind: &str, signature: &str, takes_net: bool) {
@@ -762,12 +947,20 @@ fn closeness(pattern: &str, path: &str) -> Option<usize> {
 /// matches it most closely, so a group can take one method of a type that
 /// another group holds.
 fn grouped<'a>(paths: &BTreeSet<&'a str>) -> Result<BTreeMap<&'a str, &'static str>, String> {
+    grouped_by(GROUPS, paths)
+}
+
+/// Gives each of `paths` its group of `groups`, as [`grouped`] does.
+fn grouped_by<'a>(
+    groups_given: &[Group],
+    paths: &BTreeSet<&'a str>,
+) -> Result<BTreeMap<&'a str, &'static str>, String> {
     let mut out = BTreeMap::new();
     let mut problems = Vec::new();
     for path in paths {
         let mut best: Option<usize> = None;
         let mut groups: Vec<&str> = Vec::new();
-        for group in GROUPS {
+        for group in groups_given {
             let Some(close) = group
                 .items
                 .iter()
@@ -796,7 +989,7 @@ fn grouped<'a>(paths: &BTreeSet<&'a str>) -> Result<BTreeMap<&'a str, &'static s
             )),
         }
     }
-    for group in GROUPS {
+    for group in groups_given {
         for pattern in group.items {
             if !paths.iter().any(|path| matches(pattern, path)) {
                 problems.push(format!("{}: {pattern} matches no item", group.id));
@@ -804,7 +997,7 @@ fn grouped<'a>(paths: &BTreeSet<&'a str>) -> Result<BTreeMap<&'a str, &'static s
         }
     }
     let mut ids = BTreeSet::new();
-    for group in GROUPS {
+    for group in groups_given {
         if !ids.insert(group.id) {
             problems.push(format!("two groups are named {}", group.id));
         }
@@ -840,9 +1033,10 @@ fn document(items: &BTreeMap<Entry, BTreeSet<&str>>) -> Result<String, String> {
         .iter()
         .map(|group| {
             format!(
-                "    {{\"id\": {}, \"rust_only\": {}, \"summary\": {}}}",
+                "    {{\"id\": {}, \"rust_only\": {}, \"feature\": {}, \"summary\": {}}}",
                 text(group.id),
                 group.rust_only,
+                group.feature.map_or_else(|| "null".to_owned(), text),
                 text(group.summary)
             )
         })
@@ -873,7 +1067,7 @@ fn document(items: &BTreeMap<Entry, BTreeSet<&str>>) -> Result<String, String> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{grouped, matches, parse_view};
+    use super::{Group, grouped_by, is_kept_trait, is_rust_plumbing, matches, parse_view};
 
     #[test]
     fn a_pattern_with_a_star_matches_what_is_below_its_path_alone() {
@@ -887,16 +1081,61 @@ mod tests {
 
     #[test]
     fn the_closest_pattern_decides_the_group() {
+        let group = |id, items| Group {
+            id,
+            summary: "",
+            rust_only: false,
+            feature: None,
+            items,
+        };
+        let groups = [
+            group("streams", &["net::TcpStream", "net::TcpStream::*"]),
+            group("circuits", &["net::TcpStream::onion_circuit"]),
+            group("halves", &["net::tcp::*"]),
+        ];
         let paths = BTreeSet::from([
+            "net::TcpStream",
             "net::TcpStream::connect",
             "net::TcpStream::onion_circuit",
             "net::tcp::ReadHalf",
+            "net::tcp::ReadHalf::peek",
         ]);
-        let Err(problems) = grouped(&paths) else {
-            panic!("the groups' other patterns match nothing here");
-        };
-        assert!(!problems.contains("net::TcpStream::onion_circuit is in more than one group"));
-        assert!(!problems.contains("net::TcpStream::connect is in"));
+        let found = grouped_by(&groups, &paths).unwrap();
+        assert_eq!(found["net::TcpStream"], "streams");
+        assert_eq!(found["net::TcpStream::connect"], "streams");
+        assert_eq!(found["net::TcpStream::onion_circuit"], "circuits");
+        assert_eq!(found["net::tcp::ReadHalf::peek"], "halves");
+
+        let tied = [
+            group("one", &["net::TcpStream::*"]),
+            group("two", &["net::TcpStream::*"]),
+        ];
+        let problems = grouped_by(&tied, &BTreeSet::from(["net::TcpStream::connect"])).unwrap_err();
+        assert!(problems.contains("net::TcpStream::connect is in more than one group: one, two"));
+        let unmatched = [group("streams", &["net::TcpStream", "net::UdpSocket"])];
+        let problems = grouped_by(&unmatched, &BTreeSet::from(["net::TcpStream"])).unwrap_err();
+        assert!(problems.contains("streams: net::UdpSocket matches no item"));
+    }
+
+    #[test]
+    fn only_the_traits_a_binding_offers_are_kept() {
+        assert!(is_kept_trait(
+            "impl FromStr for Bridge { type Err = BridgeError }"
+        ));
+        assert!(is_kept_trait("impl Display for OnionAddr"));
+        assert!(is_kept_trait("impl ToSocketAddrs for OnionAddr"));
+        assert!(!is_kept_trait("impl Send for Session"));
+        assert!(!is_kept_trait("impl Clone for Bridge"));
+        assert!(!is_kept_trait("impl From<SocketAddr> for Endpoint"));
+        assert!(!is_kept_trait("impl DisplayLike for Thing"));
+    }
+
+    #[test]
+    fn rust_plumbing_is_told_apart_from_features() {
+        assert!(is_rust_plumbing("poll_read_ready"));
+        assert!(is_rust_plumbing("into_std"));
+        assert!(!is_rust_plumbing("connect"));
+        assert!(!is_rust_plumbing("try_read"));
     }
 
     #[test]

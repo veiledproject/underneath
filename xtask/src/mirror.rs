@@ -859,6 +859,13 @@ impl Types<'_> {
                     .collect();
                 format!("dyn {}", traits.join(" + "))
             }
+            // With no trait, the path is an associated type of the type
+            // itself, as in `Self::Iter`.
+            "qualified_path" if value["trait"].is_null() => format!(
+                "{}::{}",
+                self.render(&value["self_type"]),
+                value["name"].as_str().unwrap_or("?")
+            ),
             "qualified_path" => format!(
                 "<{} as {}>::{}",
                 self.render(&value["self_type"]),

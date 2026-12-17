@@ -17,20 +17,22 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Added
 
-- `interface.json`, in the package: the public interface, item by item,
-  with its kinds, signatures and systems, each item in a feature group.
-  Bindings to other languages check their coverage against it.
+- `interface.json`, in the package: Underneath's own features and
+  functions, item by item, with their kinds, signatures and systems, each
+  item in a feature group, and each group with the crate feature it
+  needs. Bindings to other languages check their coverage against it.
 - `OnionKey::without_clients`, which drops the clients a key admits, so
   that `with_clients` after it gives exactly the clients named.
-- `Session::is_onion_listened`, which says whether a listener on an onion
-  address still exists.
+- `Session::is_onion_listened`, which says whether an onion address still
+  runs with a listener on it.
 
 ### Changed
 
 - `Session::close` called while another call to it is sealing the state
   waits until that call has finished, instead of failing at once with
   `ResourceBusy`. A process can call it at exit to finish a close already
-  under way.
+  under way. While a start of the client is still ending, it fails with
+  `ResourceBusy` as before, and that start seals the state.
 
 ## [0.1.1] - 2026-12-17
 
