@@ -209,9 +209,9 @@ It publishes from the repository's `release` environment, which only `v*`
 tags may use, and only once a maintainer has approved the run there.
 crates.io trusts the workflow in that environment through trusted
 publishing, and issues it a token for each release that lasts thirty
-minutes. A crate's first release, which crates.io cannot yet trust the
-workflow for, takes a token the maintainers store in the environment for
-it, and delete afterwards.
+minutes, and accepts no other token for the three crates. A new crate
+needs one release with a token before crates.io can trust the workflow
+for it.
 
 A version on crates.io can never be replaced. If a check fails before
 publishing, fix it on `main`, delete the tag, and tag again. If publishing
