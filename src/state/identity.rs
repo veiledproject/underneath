@@ -186,18 +186,9 @@ fn assemble(identifiers: &[Source], more: &[Source]) -> Machine {
 }
 
 /// Returns the machine's identifier through the system's own interface,
-/// on macOS and Windows.
-#[cfg(any(target_os = "macos", windows))]
+/// on macOS and Windows: the same text as `ioreg` and `reg` print.
 fn system_identifier() -> Option<Vec<u8>> {
-    machine_uid::get()
-        .ok()
-        .map(|id| id.trim().as_bytes().to_vec())
-        .filter(|id| !id.is_empty())
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn system_identifier() -> Option<Vec<u8>> {
-    None
+    underneath_system::machine::identifier().map(String::into_bytes)
 }
 
 /// Returns the machine's identifier as a system program prints it: `ioreg`

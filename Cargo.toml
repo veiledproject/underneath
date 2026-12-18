@@ -56,6 +56,12 @@ private-network = []
 # that the two are built and checked together; the exact version is what
 # crates.io takes once both are published.
 underneath-macros = { version = "=0.1.2", path = "crates/underneath-macros", optional = true }
+# The system calls that need unsafe code, which this crate forbids in its
+# own: whether a folder's file system is in memory, the flags that keep an
+# open from following a link or waiting, and the machine's identifier. A
+# companion crate released with this one at the same version, found by its
+# path for the same reason.
+underneath-system = { version = "=0.1.2", path = "crates/underneath-system" }
 # Each Arti crate is pinned to exactly one release. The crate copies
 # private parts of that arti-client and relies on others, which a later
 # release in the same series may change without notice, and an
@@ -162,17 +168,6 @@ zeroize = { version = "1.9", default-features = false }
 # Arti links, since a build links one SQLite.
 rusqlite = { version = "0.42", default-features = false }
 
-# Unsafe system calls: statfs, which tells whether a folder's file
-# system keeps the working files in memory.
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
-
-# The machine's identifier through the system's own interface, which a
-# sandbox allows and which needs no program: `gethostuuid` on macOS and the
-# registry on Windows. Both are calls only unsafe code can make, which the
-# crate forbids in its own.
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-machine-uid = { version = "0.6", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -185,6 +180,11 @@ tracing = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 webpki-roots = "1"
+
+# Makes the FIFO a unit test puts in place of a hosts file; the crate
+# itself makes no FIFO.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 # The lab runs its sessions on a private Tor network.
 [[test]]
@@ -258,7 +258,7 @@ print_stderr = "warn"
 # part out of the package.
 [workspace]
 resolver = "3"
-members = ["crates/underneath-macros", "checks/standalone", "xtask"]
+members = ["crates/underneath-macros", "crates/underneath-system", "checks/standalone", "xtask"]
 
 [workspace.package]
 version = "0.0.0"

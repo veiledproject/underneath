@@ -288,6 +288,22 @@ const ALLOWED: &[Allowed] = &[
               one, on loopback, to compare what each observes",
     },
     Allowed {
+        file: "crates/underneath-system/src/open.rs",
+        names: &["libc::O_NOFOLLOW", "libc::O_NONBLOCK"],
+        why: "the flags of opening a file, which are plain values; `system.rs` holds the \
+              crate to every name it takes from the system",
+    },
+    Allowed {
+        file: "crates/underneath-system/src/file_system.rs",
+        names: &["libc::statfs"],
+        why: "asks what file system a folder is on, which reaches no network",
+    },
+    Allowed {
+        file: "crates/underneath-system/src/machine.rs",
+        names: &["libc::timespec", "libc::gethostuuid"],
+        why: "reads the machine's hardware UUID, which reaches no network",
+    },
+    Allowed {
         file: "src/state/identity.rs",
         names: &["std::process::Command", "std::process::Stdio"],
         why: "runs macOS's ioreg or Windows' reg by its full path for the machine's identifier, \

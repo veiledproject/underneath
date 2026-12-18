@@ -93,9 +93,9 @@ jobs:
       - name: A token from crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      # Cargo publishes the companion first and waits until crates.io has
-      # it, since the crate requires it at exactly its version.
-      - run: cargo publish --locked --package underneath-macros --package underneath
+      # Cargo publishes the companions first and waits until crates.io has
+      # them, since the crate requires each at exactly its version.
+      - run: cargo publish --locked --package underneath-system --package underneath-macros --package underneath
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 

@@ -2,25 +2,32 @@
 //! release must be before it is published, its notes, and the crates as
 //! crates.io receives them.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// The companion crate's folder, which is released with the crate at the
-/// same version.
-const MACROS: &str = "crates/underneath-macros";
+/// The companion crates, by their name and folder, released with the crate
+/// at the same version. Each is published before the crate.
+const COMPANIONS: &[(&str, &str)] = &[
+    ("underneath-system", crate::system::CRATE),
+    ("underneath-macros", "crates/underneath-macros"),
+];
 
 /// `cargo xtask release-check <tag>`: fails unless `tag` can be released.
 ///
-/// The tag must be `v` and the crate's version; the companion crate must
-/// have the same version, and the crate must require exactly it; neither
+/// The tag must be `v` and the crate's version; each companion crate must
+/// have the same version, and the crate must require exactly it; no
 /// manifest may forbid publishing; and the changelog must have a dated
 /// entry for the version.
 pub(crate) fn check(workspace: &Path, tag: &str) -> Result<(), String> {
     let manifest = read(workspace, "Cargo.toml")?;
-    let macros = read(workspace, &format!("{MACROS}/Cargo.toml"))?;
+    let mut companions = Vec::new();
+    for (name, folder) in COMPANIONS {
+        companions.push((*name, read(workspace, &format!("{folder}/Cargo.toml"))?));
+    }
     let changelog = read(workspace, "CHANGELOG.md")?;
-    let problems = problems(tag, &manifest, &macros, &changelog);
+    let problems = problems(tag, &manifest, &companions, &changelog);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -41,10 +48,10 @@ pub(crate) fn notes(workspace: &Path, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `cargo xtask package`: packages both crates as crates.io receives them,
-/// unpacks them outside the workspace's sources, and builds, tests and
-/// documents the unpacked crate against the unpacked companion, with a
-/// program that uses it as an application would.
+/// `cargo xtask package`: packages the crate and its companions as
+/// crates.io receives them, unpacks them outside the workspace's sources,
+/// and builds, tests and documents the unpacked crate against the unpacked
+/// companions, with a program that uses it as an application would.
 ///
 /// A file the package leaves out, or a dependency Cargo rewrites as it
 /// packages, fails here rather than on crates.io. The lock file's
@@ -60,21 +67,17 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
     let target = packaged.join("target");
     let lock = workspace.join("Cargo.lock");
 
-    // The crate is packaged without a lock file: the companion it requires
-    // is not on crates.io until it is released, and the rehearsal gives it
-    // the unpacked companion instead.
-    crate::run(
-        crate::cargo()
-            .args([
-                "package",
-                "--package",
-                "underneath-macros",
-                "--no-verify",
-                "--allow-dirty",
-            ])
-            .arg("--target-dir")
-            .arg(&packaged),
-    )?;
+    // The crate is packaged without a lock file: the companions it
+    // requires are not on crates.io until they are released, and the
+    // rehearsal gives it the unpacked companions instead.
+    for (name, _) in COMPANIONS {
+        crate::run(
+            crate::cargo()
+                .args(["package", "--package", name, "--no-verify", "--allow-dirty"])
+                .arg("--target-dir")
+                .arg(&packaged),
+        )?;
+    }
     crate::run(
         crate::cargo()
             .args([
@@ -92,7 +95,11 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
         .ok_or("Cargo.toml has no version in [package]")?;
     let unpacked = out.join("unpacked");
     fs::create_dir_all(&unpacked).map_err(|error| format!("{}: {error}", unpacked.display()))?;
-    for name in ["underneath-macros", "underneath"] {
+    for name in COMPANIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(["underneath"])
+    {
         let archive = packaged
             .join("package")
             .join(format!("{name}-{version}.crate"));
@@ -105,23 +112,28 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
         )?;
     }
     let crate_dir = unpacked.join(format!("underneath-{version}"));
-    let macros_dir = unpacked.join(format!("underneath-macros-{version}"));
-    let patch = format!(
-        "patch.crates-io.underneath-macros.path={}",
-        toml_string(&macros_dir.to_string_lossy())
-    );
+    let companion_dirs: Vec<(&str, String)> = COMPANIONS
+        .iter()
+        .map(|(name, _)| {
+            let dir = unpacked.join(format!("{name}-{version}"));
+            (*name, toml_string(&dir.to_string_lossy()))
+        })
+        .collect();
+    let patches: Vec<String> = companion_dirs
+        .iter()
+        .map(|(name, dir)| format!("patch.crates-io.{name}.path={dir}"))
+        .collect();
 
     // The unpacked crate on its own: its unit tests, documentation and
     // documentation examples.
     copy(&lock, &crate_dir.join("Cargo.lock"))?;
     let in_crate = |args: &[&str]| {
         let mut cargo = crate::cargo();
-        cargo
-            .current_dir(&crate_dir)
-            .args(args)
-            .arg("--config")
-            .arg(&patch)
-            .env("CARGO_TARGET_DIR", &target);
+        cargo.current_dir(&crate_dir).args(args);
+        for patch in &patches {
+            cargo.arg("--config").arg(patch);
+        }
+        cargo.env("CARGO_TARGET_DIR", &target);
         cargo
     };
     crate::run(&mut in_crate(&["test", "--lib"]))?;
@@ -136,9 +148,14 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
         &format!(
             "[package]\nname = \"rehearsal\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
              publish = false\n\n[dependencies]\nunderneath = {{ path = {} }}\n\n\
-             [patch.crates-io]\nunderneath-macros = {{ path = {} }}\n",
+             [patch.crates-io]\n{}",
             toml_string(&crate_dir.to_string_lossy()),
-            toml_string(&macros_dir.to_string_lossy()),
+            companion_dirs
+                .iter()
+                .fold(String::new(), |mut lines, (name, dir)| {
+                    let _ = writeln!(lines, "{name} = {{ path = {dir} }}");
+                    lines
+                }),
         ),
     )?;
     write(
@@ -160,13 +177,18 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
             .env("CARGO_TARGET_DIR", &target),
     )?;
     let _ = fs::remove_dir_all(&out);
-    eprintln!("package: both crates build, test and document as crates.io receives them");
+    eprintln!("package: the crates build, test and document as crates.io receives them");
     Ok(())
 }
 
 /// Returns what keeps `tag` from being released, given the crate's
-/// manifest, the companion's and the changelog.
-fn problems(tag: &str, manifest: &str, macros: &str, changelog: &str) -> Vec<String> {
+/// manifest, each companion's by its name, and the changelog.
+fn problems(
+    tag: &str,
+    manifest: &str,
+    companions: &[(&str, String)],
+    changelog: &str,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(version) = version_of(manifest) else {
         return vec!["Cargo.toml has no version in [package]".to_owned()];
@@ -174,29 +196,32 @@ fn problems(tag: &str, manifest: &str, macros: &str, changelog: &str) -> Vec<Str
     if tag != format!("v{version}") {
         problems.push(format!("the tag is not v{version}, the crate's version"));
     }
-    match version_of(macros) {
-        Some(companion) if companion == version => {}
-        Some(companion) => problems.push(format!(
-            "{MACROS} is at {companion}, not the crate's {version}"
-        )),
-        None => problems.push(format!("{MACROS}/Cargo.toml has no version in [package]")),
-    }
     let required = format!("version = \"={version}\"");
-    let requires_it = manifest
-        .lines()
-        .any(|line| line.trim_start().starts_with("underneath-macros") && line.contains(&required));
-    if !requires_it {
-        problems.push(format!(
-            "Cargo.toml does not require underneath-macros at exactly ={version}"
-        ));
-    }
-    for (name, text) in [
-        ("Cargo.toml", manifest),
-        ("the companion's Cargo.toml", macros),
-    ] {
-        if forbids_publishing(text) {
-            problems.push(format!("{name} still has publish = false"));
+    for (name, text) in companions {
+        match version_of(text) {
+            Some(companion) if companion == version => {}
+            Some(companion) => problems.push(format!(
+                "{name} is at {companion}, not the crate's {version}"
+            )),
+            None => problems.push(format!("{name}'s Cargo.toml has no version in [package]")),
         }
+        let requires_it = manifest.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+                && line.contains(&required)
+        });
+        if !requires_it {
+            problems.push(format!(
+                "Cargo.toml does not require {name} at exactly ={version}"
+            ));
+        }
+        if forbids_publishing(text) {
+            problems.push(format!("{name}'s Cargo.toml still has publish = false"));
+        }
+    }
+    if forbids_publishing(manifest) {
+        problems.push("Cargo.toml still has publish = false".to_owned());
     }
     if !has_dated_entry(changelog, &version) {
         problems.push(format!(
@@ -311,15 +336,25 @@ mod tests {
     use super::*;
 
     const MANIFEST: &str = "[package]\nname = \"underneath\"\nversion = \"0.1.0\"\n\n\
-        [dependencies]\nunderneath-macros = { version = \"=0.1.0\", path = \"crates/underneath-macros\", optional = true }\n";
+        [dependencies]\nunderneath-macros = { version = \"=0.1.0\", path = \"crates/underneath-macros\", optional = true }\n\
+        underneath-system = { version = \"=0.1.0\", path = \"crates/underneath-system\" }\n";
     const MACROS_MANIFEST: &str = "[package]\nname = \"underneath-macros\"\nversion = \"0.1.0\"\n";
+    const SYSTEM_MANIFEST: &str = "[package]\nname = \"underneath-system\"\nversion = \"0.1.0\"\n";
+
+    /// The companions, with `macros` as the macros' manifest.
+    fn companions(macros: &str) -> Vec<(&'static str, String)> {
+        vec![
+            ("underneath-system", SYSTEM_MANIFEST.to_owned()),
+            ("underneath-macros", macros.to_owned()),
+        ]
+    }
     const CHANGELOG: &str = "# Changelog\n\n## [0.1.0] - 2026-12-20\n\nThe first release.\n\n\
         ### Added\n\n- Everything.\n";
 
     #[test]
     fn a_release_that_is_ready_has_nothing_against_it() {
         assert_eq!(
-            problems("v0.1.0", MANIFEST, MACROS_MANIFEST, CHANGELOG),
+            problems("v0.1.0", MANIFEST, &companions(MACROS_MANIFEST), CHANGELOG),
             Vec::<String>::new()
         );
     }
@@ -327,7 +362,7 @@ mod tests {
     #[test]
     fn each_thing_a_release_needs_is_checked() {
         let all = |tag: &str, manifest: &str, macros: &str, changelog: &str| {
-            problems(tag, manifest, macros, changelog).len()
+            problems(tag, manifest, &companions(macros), changelog).len()
         };
         // Another tag than the version.
         assert_eq!(all("v0.1.1", MANIFEST, MACROS_MANIFEST, CHANGELOG), 1);
@@ -335,9 +370,11 @@ mod tests {
         // The companion at another version.
         let behind = MACROS_MANIFEST.replace("0.1.0", "0.0.9");
         assert_eq!(all("v0.1.0", MANIFEST, &behind, CHANGELOG), 1);
-        // The companion required by a range, not exactly.
-        let loose = MANIFEST.replace("\"=0.1.0\"", "\"0.1.0\"");
+        // A companion required by a range, not exactly, or not at all.
+        let loose = MANIFEST.replacen("\"=0.1.0\"", "\"0.1.0\"", 1);
         assert_eq!(all("v0.1.0", &loose, MACROS_MANIFEST, CHANGELOG), 1);
+        let without = MANIFEST.replace("underneath-system", "other");
+        assert_eq!(all("v0.1.0", &without, MACROS_MANIFEST, CHANGELOG), 1);
         // Publishing still forbidden, in either manifest.
         let held = MANIFEST.replace(
             "version = \"0.1.0\"\n\n",

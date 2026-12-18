@@ -472,7 +472,11 @@ const AUTOMATION: &str = "xtask";
 
 /// The manifests of the crates that are published, which take nothing from
 /// the workspace and so set their lints themselves.
-const OWN_LINTS: &[&str] = &["Cargo.toml", "crates/underneath-macros/Cargo.toml"];
+const OWN_LINTS: &[&str] = &[
+    "Cargo.toml",
+    "crates/underneath-macros/Cargo.toml",
+    crate::system::MANIFEST,
+];
 
 /// Runs the check on the workspace at `workspace` and reports what failed.
 pub(crate) fn run(workspace: &Path) -> Result<(), String> {
@@ -490,6 +494,8 @@ pub(crate) fn run(workspace: &Path) -> Result<(), String> {
     let mut listed = sockets::Used::new();
     let mut reviewed = Reviewed::default();
     let mut read = environment::Used::new();
+    let mut system_used = crate::system::Used::default();
+    let mut read_files: Vec<String> = Vec::new();
     for file in &files {
         let text = fs::read_to_string(file)
             .map_err(|error| format!("could not read {}: {error}", file.display()))?;
@@ -513,6 +519,8 @@ pub(crate) fn run(workspace: &Path) -> Result<(), String> {
             std::collections::BTreeSet::new()
         };
         problems.extend(sockets::problems(&shown, &text, &mut listed));
+        problems.extend(crate::system::problems(&shown, &text, &mut system_used));
+        read_files.push(shown.clone());
         if environment::SOURCES
             .iter()
             .any(|source| shown.starts_with(source))
@@ -610,6 +618,7 @@ pub(crate) fn run(workspace: &Path) -> Result<(), String> {
     problems.extend(sockets::unused(&listed));
     problems.extend(reviewed.unused());
     problems.extend(environment::unused(&read));
+    problems.extend(crate::system::unused(&system_used, &read_files));
 
     eprintln!("Arti boundary: {} files read", files.len());
     if problems.is_empty() {
@@ -1064,10 +1073,23 @@ fn outside_the_rust_files(workspace: &Path, members: &[String]) -> Result<Vec<St
     for manifest in &manifests {
         let text = read(manifest)?;
         let shown = shown_path(workspace, manifest);
+        let system = *manifest == workspace.join(crate::system::MANIFEST);
+        let sockets = socket_dependencies(&shown, &text)
+            .into_iter()
+            // libc's declarations, which only the system crate takes, are
+            // held to the reviewed list by name.
+            .filter(|problem| !(system && problem.starts_with("depends on libc,")));
+        if system {
+            problems.extend(
+                crate::system::manifest_problems(&text)
+                    .into_iter()
+                    .map(|problem| format!("{shown}: {problem}")),
+            );
+        }
         problems.extend(
             manifest_lints(&text)
                 .into_iter()
-                .chain(socket_dependencies(&shown, &text))
+                .chain(sockets)
                 .chain(renamed_dependencies(&text))
                 .map(|problem| format!("{shown}: {problem}")),
         );
@@ -1094,7 +1116,7 @@ fn outside_the_rust_files(workspace: &Path, members: &[String]) -> Result<Vec<St
         // both forbid it.
         let forbidding = [
             is_root.then_some("[workspace.lints.rust]"),
-            own_lints.then_some("[lints.rust]"),
+            (own_lints && !system).then_some("[lints.rust]"),
         ];
         for table in forbidding.into_iter().flatten() {
             if !forbids_unsafe(&text, table) {

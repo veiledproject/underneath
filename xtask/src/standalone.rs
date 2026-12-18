@@ -1,9 +1,9 @@
 //! Checks that the `underneath` crate stands on its own as a product:
 //!
 //! - its manifest takes nothing from the surrounding workspace, and finds
-//!   no crate by path or in a repository, except its companion crate of
-//!   macros, at its own exact version;
-//! - the companion crate's manifest takes nothing from the workspace and
+//!   no crate by path or in a repository, except its companion crates, of
+//!   macros and of system calls, each at its own exact version;
+//! - each companion crate's manifest takes nothing from the workspace and
 //!   finds no crate by path or in a repository at all;
 //! - its copies of arti-client's private parts match the arti-client it is
 //!   built with (see `arti_copies.rs`), and its manifest asks for exactly
@@ -25,6 +25,13 @@ const OTHER_MEMBERS: &[&str] = &["crates", "checks", "xtask"];
 /// relative to the workspace, and its name.
 const MACROS: &str = "crates/underneath-macros";
 const MACROS_NAME: &str = "underneath-macros";
+
+/// The companion crates, by their folder and name: the macros, and the
+/// system calls that need unsafe code.
+const COMPANIONS: &[(&str, &str)] = &[
+    (MACROS, MACROS_NAME),
+    (crate::system::CRATE, "underneath-system"),
+];
 
 /// The programs that use the crate as an application would, relative to
 /// the workspace, which must need no tokio of their own.
@@ -48,7 +55,9 @@ const CASTS: &[&str] = &[
 pub(crate) fn run(workspace: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     root_package_files(workspace, &mut files)?;
-    every_file(&workspace.join(MACROS), &mut files)?;
+    for (folder, _) in COMPANIONS {
+        every_file(&workspace.join(folder), &mut files)?;
+    }
     let mut problems = Vec::new();
     for path in &files {
         let shown = path.strip_prefix(workspace).unwrap_or(path).display();
@@ -67,24 +76,33 @@ pub(crate) fn run(workspace: &Path) -> Result<(), String> {
     let manifest = package_part(&manifest);
     let lock = fs::read_to_string(workspace.join("Cargo.lock"))
         .map_err(|error| format!("Cargo.lock: {error}"))?;
-    let macros = fs::read_to_string(workspace.join(MACROS).join("Cargo.toml"))
-        .map_err(|error| format!("{MACROS}/Cargo.toml: {error}"))?;
-    let companion = package_version(&macros).map(|version| Companion {
-        name: MACROS_NAME,
-        path: MACROS,
-        version,
-    });
+    let mut companions = Vec::new();
+    for (folder, name) in COMPANIONS {
+        let text = fs::read_to_string(workspace.join(folder).join("Cargo.toml"))
+            .map_err(|error| format!("{folder}/Cargo.toml: {error}"))?;
+        problems.extend(
+            manifest_problems(&text, &[])
+                .into_iter()
+                .map(|problem| format!("{folder}/Cargo.toml: {problem}")),
+        );
+        problems.extend(
+            companion_problems(&manifest, &text, name, folder)
+                .into_iter()
+                .map(|problem| format!("Cargo.toml: {problem}")),
+        );
+        if let Some(version) = package_version(&text) {
+            companions.push(Companion {
+                name,
+                path: folder,
+                version,
+            });
+        }
+    }
     problems.extend(
-        manifest_problems(&manifest, companion.as_ref())
+        manifest_problems(&manifest, &companions)
             .into_iter()
             .chain(pin_problems(&manifest, &lock))
-            .chain(companion_problems(&manifest, &macros, companion.as_ref()))
             .map(|problem| format!("Cargo.toml: {problem}")),
-    );
-    problems.extend(
-        manifest_problems(&macros, None)
-            .into_iter()
-            .map(|problem| format!("{MACROS}/Cargo.toml: {problem}")),
     );
     let default_build = crate::network_audit::dependencies(workspace, false)?;
     problems.extend(license_problems(
@@ -112,7 +130,7 @@ pub(crate) fn run(workspace: &Path) -> Result<(), String> {
     ))
 }
 
-/// The one dependency the crate may find by its path: its companion crate,
+/// A dependency the crate may find by its path: a companion crate,
 /// released with it at the same version.
 ///
 /// Both are built and checked together from this repository, and a path
@@ -173,33 +191,45 @@ fn package_version(manifest: &str) -> Option<String> {
     None
 }
 
-/// Returns how the crate and its companion disagree: the crate's version
-/// is the companion's, and the crate asks for the companion by its path and
-/// at exactly that version, so the companion checked here is the one an
-/// application's build takes from the registry.
-fn companion_problems(manifest: &str, macros: &str, companion: Option<&Companion>) -> Vec<String> {
+/// Returns how the crate and the companion `name` in `folder`, whose
+/// manifest is `theirs`, disagree: the crate's version is the companion's,
+/// and the crate asks for the companion by its path and at exactly that
+/// version, so the companion checked here is the one an application's
+/// build takes from the registry.
+fn companion_problems(
+    manifest: &str,
+    theirs: &str,
+    name: &'static str,
+    folder: &'static str,
+) -> Vec<String> {
     let mut problems = Vec::new();
-    let (ours, theirs) = (package_version(manifest), package_version(macros));
-    if ours.is_none() || ours != theirs {
+    let (ours, version) = (package_version(manifest), package_version(theirs));
+    if ours.is_none() || ours != version {
         problems.push(format!(
-            "is at version {}, and {MACROS_NAME} at {}: the two are released together, at one \
-             version",
+            "is at version {}, and {name} at {}: the two are released together, at one version",
             ours.as_deref().unwrap_or("none"),
-            theirs.as_deref().unwrap_or("none"),
+            version.as_deref().unwrap_or("none"),
         ));
     }
+    let companion = version.map(|version| Companion {
+        name,
+        path: folder,
+        version,
+    });
     if !requirements(manifest)
         .iter()
-        .any(|(name, _)| name == MACROS_NAME)
+        .any(|(required, _)| required == name)
     {
-        problems.push(format!("does not depend on {MACROS_NAME}"));
+        problems.push(format!("does not depend on {name}"));
     } else if !manifest.lines().any(|line| {
         let code = line.split('#').next().unwrap_or("");
         let spaceless: String = code.split_whitespace().collect();
-        companion.is_some_and(|companion| companion.is(&spaceless))
+        companion
+            .as_ref()
+            .is_some_and(|companion| companion.is(&spaceless))
     }) {
         problems.push(format!(
-            "does not depend on {MACROS_NAME} inline, by its path and at exactly its version"
+            "does not depend on {name} inline, by its path and at exactly its version"
         ));
     }
     problems
@@ -207,8 +237,8 @@ fn companion_problems(manifest: &str, macros: &str, companion: Option<&Companion
 
 /// Returns what in a manifest ties its crate to the workspace or to a
 /// source other than the registry: a key taken from the workspace, or a
-/// dependency found by path or in a repository, except `companion`.
-fn manifest_problems(text: &str, companion: Option<&Companion>) -> Vec<String> {
+/// dependency found by path or in a repository, except the `companions`.
+fn manifest_problems(text: &str, companions: &[Companion]) -> Vec<String> {
     let mut problems = Vec::new();
     for line in text.lines() {
         let code = line.split('#').next().unwrap_or("").trim();
@@ -224,7 +254,7 @@ fn manifest_problems(text: &str, companion: Option<&Companion>) -> Vec<String> {
             line.replace(&format!("\"{key}\"="), &format!("{key}="))
                 .replace(&format!("'{key}'="), &format!("{key}="))
         });
-        if companion.is_some_and(|companion| companion.is(&spaceless)) {
+        if companions.iter().any(|companion| companion.is(&spaceless)) {
             continue;
         }
         let keyed = |key: &str| {
@@ -709,7 +739,7 @@ mod tests {
             "underneath-macros={path=\"../underneath-macros\",version=\"=0.1.0\"}",
         ] {
             assert_eq!(
-                manifest_problems(&manifest(allowed), Some(&companion)),
+                manifest_problems(&manifest(allowed), std::slice::from_ref(&companion)),
                 Vec::<String>::new(),
                 "{allowed}"
             );
@@ -724,14 +754,14 @@ mod tests {
             "other = { version = \"=0.1.0\", path = \"../underneath-macros\" }",
         ] {
             assert!(
-                !manifest_problems(&manifest(refused), Some(&companion)).is_empty(),
+                !manifest_problems(&manifest(refused), std::slice::from_ref(&companion)).is_empty(),
                 "{refused}"
             );
         }
         let allowed = manifest(
             "underneath-macros = { version = \"=0.1.0\", path = \"../underneath-macros\" }",
         );
-        assert_eq!(manifest_problems(&allowed, None).len(), 1);
+        assert_eq!(manifest_problems(&allowed, &[]).len(), 1);
     }
 
     #[test]
@@ -749,12 +779,7 @@ mod tests {
             )
         };
         let macros = "[package]\nname = \"underneath-macros\"\nversion = \"0.1.0\"\n";
-        let companion = Companion {
-            name: MACROS_NAME,
-            path: MACROS,
-            version: "0.1.0".to_owned(),
-        };
-        let problems = |manifest: &str| companion_problems(manifest, macros, Some(&companion));
+        let problems = |manifest: &str| companion_problems(manifest, macros, MACROS_NAME, MACROS);
         assert_eq!(problems(&exact("0.1.0")), Vec::<String>::new());
         assert_eq!(problems(&exact("0.2.0")).len(), 2);
         assert_eq!(problems("[package]\nversion = \"0.1.0\"\n").len(), 1);
@@ -784,13 +809,13 @@ mod tests {
             "x = { 'git' = \"https://example.org/x\" }",
             "x.path = \"../x\"",
         ] {
-            assert_eq!(manifest_problems(tied, None).len(), 1, "{tied}");
+            assert_eq!(manifest_problems(tied, &[]).len(), 1, "{tied}");
         }
         assert_eq!(
             manifest_problems(
                 "ring = \"0.17\"\n# not the workspace's\nxpath = \"1\"\nlegit = \"1\"\n\
                  readme = \"README.md\" # its path = here",
-                None
+                &[]
             ),
             Vec::<String>::new()
         );

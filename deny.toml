@@ -131,7 +131,7 @@ deny = [
 [[bans.features]]
 crate = "rustix"
 deny = ["net", "all-apis", "io_uring", "runtime"]
-reason = "the system's socket calls, safe to call, its io_uring, which the proof cannot see into, and its calls that run a program; the crate takes rustix for one file-system call"
+reason = "the system's socket calls, safe to call, its io_uring, which the proof cannot see into, and its calls that run a program; a unit test takes rustix to make a FIFO, and nothing else in the build takes it"
 
 [[bans.features]]
 crate = "tokio"

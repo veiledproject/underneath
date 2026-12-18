@@ -1,0 +1,25 @@
+# underneath-system
+
+An internal part of [Underneath](https://crates.io/crates/underneath), the
+networking library for Rust in which every connection is anonymous by
+default. It is not meant to be used on its own: depend on `underneath`
+instead.
+
+This crate holds the few system calls Underneath makes that need unsafe
+code, so that Underneath itself can forbid it: whether a folder's file
+system keeps its files in memory, the flags that keep opening a file from
+following a link or waiting, and the identifier the system gives the
+machine.
+
+Every call treats both sides as untrusted. Its inputs are checked before
+the call, it writes only into fixed buffers of the crate's own, and its
+outputs are checked against the buffer, a sane range and an expected
+form before anything is returned. Each unsafe operation stands alone,
+with the reason it is sound.
+
+It is released with Underneath, at the same version, and its interface
+may change in any release.
+
+## Licence
+
+MIT or Apache-2.0, at your option.

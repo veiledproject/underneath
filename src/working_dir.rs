@@ -342,20 +342,11 @@ const ROOM: u64 = 32 * 1024 * 1024;
 /// limit.
 #[cfg(target_os = "linux")]
 fn in_memory_with_room(path: &Path) -> bool {
-    const TMPFS_MAGIC: i128 = 0x0102_1994;
-    const RAMFS_MAGIC: i128 = 0x8584_58f6;
-    let Ok(about) = rustix::fs::statfs(path) else {
-        return false;
-    };
-    // The field's type differs between architectures; all of them fit in
-    // an i128.
-    match i128::from(about.f_type) {
-        RAMFS_MAGIC => true,
-        TMPFS_MAGIC => u64::try_from(about.f_bsize)
-            .ok()
-            .and_then(|size| size.checked_mul(about.f_bavail))
-            .is_some_and(|free| free >= ROOM),
-        _ => false,
+    use underneath_system::file_system::Memory;
+    match underneath_system::file_system::in_memory(path) {
+        Some(Memory::Tmpfs { free }) => free >= ROOM,
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -365,19 +356,10 @@ fn in_memory_with_room(_path: &Path) -> bool {
 }
 
 /// Returns whether the file system of `path` keeps its files in memory,
-/// whatever room it has: what is removed from it is on no disk.
-#[cfg(target_os = "linux")]
+/// whatever room it has: what is removed from it is on no disk. Only Linux
+/// is known to have such a file system for an ordinary user.
 pub(crate) fn in_memory(path: &Path) -> bool {
-    const TMPFS_MAGIC: i128 = 0x0102_1994;
-    const RAMFS_MAGIC: i128 = 0x8584_58f6;
-    rustix::fs::statfs(path)
-        .is_ok_and(|about| matches!(i128::from(about.f_type), RAMFS_MAGIC | TMPFS_MAGIC))
-}
-
-/// Elsewhere no folder is known to be kept in memory.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn in_memory(_path: &Path) -> bool {
-    false
+    underneath_system::file_system::in_memory(path).is_some()
 }
 
 /// Overwrites the files of the working folder at `folder`, which is removed

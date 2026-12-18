@@ -10,21 +10,14 @@ use std::path::{Path, PathBuf};
 /// Makes `how` refuse to open a file through a link: the open fails if the
 /// last component of the path is a link.
 ///
-/// This is set on Linux, Apple's systems and Windows. On other systems it
-/// does nothing, and the checks made everywhere, of the path before the
-/// open and of the opened file after it, have to suffice.
+/// This is set on Linux, Android, Apple's systems, the BSDs and Windows.
+/// On other systems it does nothing, and the checks made everywhere, of
+/// the path before the open and of the opened file after it, have to
+/// suffice.
 pub(crate) fn no_follow(how: &mut std::fs::OpenOptions) {
-    #[cfg(target_os = "linux")]
-    {
-        // The flag's value differs between architectures.
-        let flag = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0);
+    #[cfg(unix)]
+    if let Some(flag) = underneath_system::open::NO_FOLLOW {
         std::os::unix::fs::OpenOptionsExt::custom_flags(how, flag);
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        /// `O_NOFOLLOW`, as the headers of every Apple system define it.
-        const NO_FOLLOW: i32 = 0x0100;
-        std::os::unix::fs::OpenOptionsExt::custom_flags(how, NO_FOLLOW);
     }
     #[cfg(windows)]
     {
@@ -33,7 +26,7 @@ pub(crate) fn no_follow(how: &mut std::fs::OpenOptions) {
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         std::os::windows::fs::OpenOptionsExt::custom_flags(how, OPEN_REPARSE_POINT);
     }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let _ = how;
 }
 

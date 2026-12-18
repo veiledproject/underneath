@@ -17,9 +17,13 @@ use std::collections::BTreeSet;
 
 use crate::source::{How, Lexed, Path, Token, paths, resolutions, test_code, tokens};
 
-/// The folders whose files are checked: the source of the two crates that
+/// The folders whose files are checked: the source of the three crates that
 /// are published.
-pub(crate) const SOURCES: [&str; 2] = ["src/", "crates/underneath-macros/src/"];
+pub(crate) const SOURCES: [&str; 3] = [
+    "src/",
+    "crates/underneath-macros/src/",
+    "crates/underneath-system/src/",
+];
 
 /// The module in which every item reads the environment, except its
 /// constants, which describe the build target.

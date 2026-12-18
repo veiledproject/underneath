@@ -422,53 +422,6 @@ fn unreadable(kind: std::io::ErrorKind, why: impl std::fmt::Display) -> std::io:
     std::io::Error::new(kind, format!("the hosts file could not be read: {why}"))
 }
 
-/// The flag that keeps opening a file from blocking, on systems where this
-/// crate knows its value.
-///
-/// A FIFO placed where a hosts file should be is then opened at once and
-/// found not to be a regular file, where opening it would otherwise wait
-/// for a writer forever.
-#[cfg(target_os = "linux")]
-fn no_waiting() -> Option<i32> {
-    i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).ok()
-}
-
-/// As on Linux: `O_NONBLOCK` is 4 on the systems descended from BSD.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the same call as where the flag is not known"
-)]
-fn no_waiting() -> Option<i32> {
-    Some(0x0004)
-}
-
-/// On other Unix systems the flag's value is not known here. The path is
-/// checked before it is opened, which leaves only a file swapped for a
-/// FIFO between the two.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-fn no_waiting() -> Option<i32> {
-    None
-}
-
 impl HostsFile {
     /// Returns the hosts file at `path`, with nothing read yet.
     pub(crate) fn at(path: PathBuf) -> Self {
@@ -566,7 +519,7 @@ impl HostsFile {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
-        if let Some(flag) = no_waiting() {
+        if let Some(flag) = underneath_system::open::NO_WAITING {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.custom_flags(flag);
         }

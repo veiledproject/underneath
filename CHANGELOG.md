@@ -5,13 +5,28 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Before 1.0, as Cargo reads versions, a release that changes the interface
 in a way that breaks code raises the minor version (0.1 to 0.2), and a
-patch release (0.1.0 to 0.1.1) breaks nothing. Underneath and
-`underneath-macros` are released together, at one version. Raising the
+patch release (0.1.0 to 0.1.1) breaks nothing. Underneath,
+`underneath-macros` and `underneath-system` are released together, at one
+version. Raising the
 oldest supported Rust is not counted as breaking. Moving to a new release
 of the Tor client is a patch release unless it changes Underneath's own
 interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
+
+## [Unreleased]
+
+### Changed
+
+- The system calls that need unsafe code are in a companion crate of
+  Underneath's own, `underneath-system`, released with it at the same
+  version, in place of `rustix` and `machine-uid`. Underneath itself still
+  forbids unsafe code. Every call checks its inputs before it and its
+  outputs after it, and the machine's identifier is the same as before,
+  so a kept state is found as it was. Files are also opened without
+  following a link on Android and the BSDs, and a hosts file without
+  waiting on Android; asking macOS for the machine's identifier waits at
+  most a second.
 
 ## [0.1.2] - 2026-12-17
 

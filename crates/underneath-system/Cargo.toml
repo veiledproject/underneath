@@ -1,0 +1,54 @@
+[package]
+name = "underneath-system"
+description = "Internal: the system calls of Underneath, a networking library for Rust in which every connection is anonymous by default. Not meant for use on its own."
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+keywords = ["networking"]
+categories = ["os"]
+readme = "README.md"
+repository = "https://github.com/veiledproject/underneath"
+homepage = "https://underneath.dev"
+documentation = "https://docs.rs/underneath-system"
+include = ["/src/**/*.rs", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+# Only the system's own declarations, each reviewed by name in Underneath's
+# boundary check. Both crates are already in every build of Underneath,
+# through tokio and Arti, at these versions.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[lints.rust]
+# Unsafe code is denied everywhere, and allowed only by an `expect` on the
+# one call it is for, with the reason.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+as_conversions = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+allow_attributes = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

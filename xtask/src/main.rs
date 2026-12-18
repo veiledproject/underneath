@@ -14,6 +14,7 @@ mod release;
 mod sockets;
 mod source;
 mod standalone;
+mod system;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
