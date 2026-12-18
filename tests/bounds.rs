@@ -187,9 +187,11 @@ fn a_hosts_file_that_lists_too_many_names_is_never_read_in_part() {
     assert!(found.is_some());
     // One over it fails as a file that cannot be read: the name is not
     // answered, and never goes to Tor.
-    let names: String = (0..=(1 << 20))
-        .map(|number| format!(" n{number}.example.com"))
-        .collect();
+    let names = (0..=(1 << 20)).fold(String::new(), |mut names, number| {
+        use std::fmt::Write as _;
+        let _ = write!(names, " n{number}.example.com");
+        names
+    });
     std::fs::write(&file, format!("10.0.0.1{names}\n")).unwrap();
     let found = underneath::names::lookup_known(&open(&file).net(), "n7.example.com");
     assert!(found.is_err(), "{found:?}");
