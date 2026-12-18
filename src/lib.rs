@@ -294,7 +294,7 @@
 //! let client = ClientKey::generate(key.address())?;
 //! client.write_file("/home/me/for-alice.auth_private")?;
 //! let addr = key.onion_addr(80);
-//! session.add_onion_key(key.with_client(client.public_key()));
+//! session.add_onion_key(key.with_client(client.public_key()))?;
 //!
 //! let net = session.net();
 //! let listener = TcpListener::bind(&net, &addr).await?;

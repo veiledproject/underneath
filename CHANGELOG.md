@@ -51,6 +51,18 @@ follows Underneath's pin, as the guide's Building section says.
 - `Event::Ready` says whether the client started from the kept state,
   `from_kept_state`, and how long the start took, `took`. Code that
   matches `Event::Ready` writes `Event::Ready { .. }`.
+- Every input of the interface has a limit Underneath checks itself,
+  before anything else reads it, and every table that calls add to has a
+  total limit, past which the call fails with `InvalidInput`: 4096 names
+  and 64 addresses a name in the address book; 1024 client keys and 1024
+  onion keys a session; 256 bridges and 16 transports, each program with
+  at most 64 arguments of 4096 bytes; 160 clients an address, of at most
+  1280 read from one call; 64 ports for `Net::exit_allowing`; 1024
+  addresses in a slice to connect to; host names of 254 bytes, key texts
+  of 512 and paths of 4096. A hosts file that lists more than 2^20 names
+  fails as one that cannot be read. An isolation key longer than 255
+  bytes is held as its SHA-256 digest. `Session::add_onion_key` returns
+  a `Result`.
 - `runtime::Builder` never panics on what it is given: a thread name with
   a NUL byte or longer than 1024 bytes, and 0 or more than 4096 worker
   threads, make `build` fail with `InvalidInput`, and the number of

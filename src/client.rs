@@ -42,6 +42,19 @@ pub(crate) fn key_isolation(key: &str) -> String {
     format!("k\0{key}")
 }
 
+/// Returns the isolation key for a handle whose key was longer than the
+/// crate holds, by the key's SHA-256 `digest`. It never equals another
+/// kind of key.
+pub(crate) fn digest_isolation(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    digest
+        .iter()
+        .fold(String::from("d\0"), |mut written, byte| {
+            let _ = write!(written, "{byte:02x}");
+            written
+        })
+}
+
 /// Returns the isolation key the crate gives the streams to `host`, and
 /// the lookups of it, on a handle the application gave no key. `host` is a
 /// lower-case host name or an address as written.
@@ -259,6 +272,9 @@ mod tests {
             host_isolation("example.com")
         );
         assert_eq!(key_isolation("a"), key_isolation("a"));
+        let digest = digest_isolation(&[0xab; 32]);
+        assert_eq!(digest.len(), 2 + 64);
+        assert!(digest.starts_with("d\0ab"));
         let (one, two) = (fresh_isolation(), fresh_isolation());
         assert_ne!(one, two);
         assert!(one.starts_with("f\0") && !one.starts_with("k\0"));

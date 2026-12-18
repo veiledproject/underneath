@@ -241,7 +241,7 @@ async fn onion(description: &Path, defences: Defences) {
     let key = OnionKey::generate().expect("a key").with_defences(defences);
     let addr = key.onion_addr(80);
     let address = key.address().to_owned();
-    session.add_onion_key(key);
+    session.add_onion_key(key).expect("the key");
     let net = session.net();
     assert!(!session.is_onion_listened(&address));
     let listener = TcpListener::bind(&net, &addr).await.expect("listening");
@@ -302,7 +302,7 @@ async fn circuits(description: &Path) {
     let session = Session::new(on_network(description)).expect("a session");
     let key = OnionKey::generate().expect("a key");
     let addr = key.onion_addr(80);
-    session.add_onion_key(key);
+    session.add_onion_key(key).expect("the key");
     let net = session.net();
     let listener = std::sync::Arc::new(TcpListener::bind(&net, &addr).await.expect("listening"));
     listener.set_circuit_addresses(true);
@@ -694,7 +694,9 @@ async fn unpublished(description: &Path) {
     let addr = key.onion_addr(80).to_string();
     let a = ClientKey::generate(&address).expect("a client key");
     let again = key.clone();
-    service.add_onion_key(key.with_client(a.public_key()));
+    service
+        .add_onion_key(key.with_client(a.public_key()))
+        .expect("the key");
     let listener = TcpListener::bind(&service.net(), &addr)
         .await
         .expect("listening");
@@ -759,7 +761,7 @@ async fn unpublished(description: &Path) {
     echoed(&mut held, "after\n").await;
     // The key given again with no clients waits for a new listener: the
     // running address keeps admitting A alone, published or not.
-    service.add_onion_key(again);
+    service.add_onion_key(again).expect("the key");
     for published in [false, true] {
         service
             .set_onion_published(&address, published)
@@ -797,7 +799,9 @@ async fn clients(description: &Path) {
     let address = key.address().to_owned();
     let addr = key.onion_addr(80).to_string();
     let [a, b, c] = [(); 3].map(|()| ClientKey::generate(&address).expect("a client key"));
-    service.add_onion_key(key.with_clients([a.public_key(), b.public_key()]));
+    service
+        .add_onion_key(key.with_clients([a.public_key(), b.public_key()]))
+        .expect("the key");
     let listener = TcpListener::bind(&service.net(), &addr)
         .await
         .expect("listening");

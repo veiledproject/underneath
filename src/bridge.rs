@@ -64,6 +64,11 @@ impl FromStr for Bridge {
     type Err = BridgeError;
 
     fn from_str(text: &str) -> Result<Self, BridgeError> {
+        // Judged here, before Arti's parser reads it: a bridge line is one
+        // line of text, and none is longer.
+        if text.len() > LONGEST_LINE || text.contains(['\0', '\n', '\r']) {
+            return Err(BridgeError::Malformed);
+        }
         let (addr, transport, line) = crate::arti::read_bridge(text)?;
         Ok(Self {
             addr,
@@ -90,7 +95,8 @@ impl std::fmt::Debug for Bridge {
 pub enum BridgeError {
     /// The line is not a bridge line: it lacks an address and port, or has
     /// an invalid fingerprint, an invalid transport name, or options that a
-    /// bridge without a transport cannot take.
+    /// bridge without a transport cannot take; or it is longer than 4096
+    /// bytes, or holds a NUL byte or a line break.
     Malformed,
 }
 
@@ -159,7 +165,29 @@ pub struct Transport {
     program: PathBuf,
     names: Vec<String>,
     arguments: Vec<String>,
+    /// Whether an argument was refused: more than [`MOST_ARGUMENTS`], one
+    /// longer than [`LONGEST_ARGUMENT`], or one with a NUL byte. A session
+    /// given the transport then fails to start, and says why.
+    refused: bool,
 }
+
+/// The longest bridge line read, in bytes.
+const LONGEST_LINE: usize = 4096;
+
+/// The longest path of a transport's program, in bytes.
+const LONGEST_PROGRAM: usize = 4096;
+
+/// The most transports one program serves.
+const MOST_NAMES: usize = 16;
+
+/// The longest name of a transport, in bytes.
+const LONGEST_NAME: usize = 64;
+
+/// The most arguments a transport's program is started with.
+const MOST_ARGUMENTS: usize = 64;
+
+/// The longest argument of a transport's program, in bytes.
+const LONGEST_ARGUMENT: usize = 4096;
 
 impl Transport {
     /// Creates the transport for the program at `program`, serving the
@@ -171,46 +199,83 @@ impl Transport {
     /// # Errors
     ///
     /// Returns [`TransportError::RelativePath`] if the path is not
-    /// absolute, [`TransportError::NoName`] if no names are given, and
-    /// [`TransportError::InvalidName`] if a name is not a valid transport name
-    /// in Tor's terms: a letter or `_`, followed by letters, digits and `_`.
+    /// absolute, or longer than 4096 bytes, or holds a NUL byte;
+    /// [`TransportError::NoName`] if no names are given; and
+    /// [`TransportError::InvalidName`] if a name is not a valid transport
+    /// name in Tor's terms, a letter or `_` followed by letters, digits and
+    /// `_`, at most 64 bytes, or if more than 16 are given.
     pub fn new(
         program: impl Into<PathBuf>,
         names: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<Self, TransportError> {
         let program = program.into();
-        if !program.is_absolute() {
+        let path = program.as_os_str();
+        if !program.is_absolute()
+            || path.len() > LONGEST_PROGRAM
+            || path.as_encoded_bytes().contains(&0)
+        {
             return Err(TransportError::RelativePath);
         }
-        let names: Vec<String> = names.into_iter().map(Into::into).collect();
+        // One more than the most is enough to refuse too many.
+        let names: Vec<String> = names
+            .into_iter()
+            .take(MOST_NAMES + 1)
+            .map(Into::into)
+            .collect();
         if names.is_empty() {
             return Err(TransportError::NoName);
         }
-        if !names
-            .iter()
-            .all(|name| crate::arti::is_transport_name(name))
-        {
+        let named = |name: &String| {
+            let mut bytes = name.bytes();
+            (1..=LONGEST_NAME).contains(&name.len())
+                && bytes
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && crate::arti::is_transport_name(name)
+        };
+        if names.len() > MOST_NAMES || !names.iter().all(named) {
             return Err(TransportError::InvalidName);
         }
         Ok(Self {
             program,
             names,
             arguments: Vec::new(),
+            refused: false,
         })
     }
 
     /// Adds `argument` to the arguments the program is started with.
+    ///
+    /// A session given the transport fails to start, and says why, if it
+    /// has more than 64 arguments, or one longer than 4096 bytes or with a
+    /// NUL byte; such an argument is not kept.
     #[must_use]
-    pub fn arg(mut self, argument: impl Into<String>) -> Self {
-        self.arguments.push(argument.into());
+    pub fn arg(self, argument: impl Into<String>) -> Self {
+        self.args(std::iter::once(argument))
+    }
+
+    /// Adds each of `arguments`, as [`Transport::arg`] does. At most one
+    /// past the most it holds is taken from `arguments`.
+    #[must_use]
+    pub fn args(mut self, arguments: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        for argument in arguments.into_iter().map(Into::into) {
+            if self.arguments.len() >= MOST_ARGUMENTS
+                || argument.len() > LONGEST_ARGUMENT
+                || argument.contains('\0')
+            {
+                self.refused = true;
+                break;
+            }
+            self.arguments.push(argument);
+        }
         self
     }
 
-    /// Adds each of `arguments`, as [`Transport::arg`] does.
-    #[must_use]
-    pub fn args(mut self, arguments: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.arguments.extend(arguments.into_iter().map(Into::into));
-        self
+    /// Returns whether an argument given was refused, which keeps a session
+    /// from starting with the transport.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Returns the program.

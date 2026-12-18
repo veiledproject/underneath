@@ -27,6 +27,15 @@ const LONGEST_KEY_FILE: usize = 4096;
 /// sort.
 const MOST_KEY_FILES: usize = 16 * 1024;
 
+/// The longest text a key is parsed from, in bytes: far more than the
+/// longest form, an address and a key with their labels and whitespace.
+const LONGEST_KEY_TEXT: usize = 512;
+
+/// The most clients read from one call that gives an address's clients,
+/// repeats included, so an endless supply of the same client cannot keep
+/// the call running.
+pub(crate) const MOST_GIVEN_CLIENTS: usize = 8 * MAX_CLIENTS;
+
 /// The most clients one onion address can admit.
 ///
 /// The address's descriptor holds a copy of what it tells its clients for
@@ -246,7 +255,11 @@ impl ClientPublicKey {
     ///
     /// Returns what is wrong with anything that is not such a key.
     pub fn parse(text: impl AsRef<[u8]>) -> Result<Self, KeyError> {
-        let text = std::str::from_utf8(text.as_ref())
+        let text = text.as_ref();
+        if text.len() > LONGEST_KEY_TEXT {
+            return Err(KeyError::PartCount);
+        }
+        let text = std::str::from_utf8(text)
             .map_err(|_| KeyError::NotText)?
             .trim();
         let mut parts = text.split(':');
@@ -577,7 +590,11 @@ impl ClientKey {
     /// Returns what is wrong with anything that is not such a key for a
     /// valid onion address.
     pub fn parse(text: impl AsRef<[u8]>) -> Result<Self, KeyError> {
-        let text = std::str::from_utf8(text.as_ref())
+        let text = text.as_ref();
+        if text.len() > LONGEST_KEY_TEXT {
+            return Err(KeyError::PartCount);
+        }
+        let text = std::str::from_utf8(text)
             .map_err(|_| KeyError::NotText)?
             .trim();
         let mut parts = text.split(':');
@@ -613,16 +630,34 @@ impl ClientKey {
 /// the crate holds it: lower case, with `.onion`. Returns `None` for
 /// anything else, a name under an onion address included.
 fn onion_host(host: &str) -> Option<String> {
+    if host.len() > 56 + ".onion".len() {
+        return None;
+    }
     let host = host.to_ascii_lowercase();
     let service = host.strip_suffix(".onion").unwrap_or(&host);
     (service.len() == 56 && is_onion_address(&format!("{service}.onion")))
         .then(|| format!("{service}.onion"))
 }
 
+/// Returns `address`, an onion address with or without `.onion`, in lower
+/// case, for looking it up, or an empty text, which no address matches, if
+/// it is longer than any onion address. Its length is judged before it is
+/// copied.
+pub(crate) fn address_key(address: &str) -> String {
+    const LONGEST: usize = 56 + ".onion".len();
+    if address.len() > LONGEST {
+        return String::new();
+    }
+    address.to_ascii_lowercase()
+}
+
 /// Returns the service a host name under `.onion` names, as the Tor client
 /// files its keys: the label before `.onion`, in lower case. `None` for
 /// any other name.
 pub(crate) fn service_of_host(host: &str) -> Option<String> {
+    if host.len() > 254 {
+        return None;
+    }
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let rest = host.strip_suffix(".onion")?;
     let service = rest.rsplit('.').next().unwrap_or(rest);
@@ -831,6 +866,10 @@ impl std::str::FromStr for OnionAddr {
 
     /// Parses `xyz….onion:80`.
     fn from_str(text: &str) -> Result<Self, OnionAddrError> {
+        // An onion address with its final dot, a colon and a port.
+        if text.len() > 56 + ".onion.".len() + 6 {
+            return Err(OnionAddrError::Host);
+        }
         let (host, port) = text.rsplit_once(':').ok_or(OnionAddrError::Port)?;
         let port = port.parse().map_err(|_| OnionAddrError::Port)?;
         Self::new(host, port)
@@ -989,6 +1028,8 @@ pub struct OnionKey {
     address: String,
     /// The clients the address admits; any client if none is named.
     clients: Vec<ClientPublicKey>,
+    /// Whether more clients were given than are read.
+    too_many_clients: bool,
     /// How the address holds up under a flood of clients.
     defences: Defences,
     /// How many clients the address's descriptor lists at least, set by
@@ -1098,6 +1139,7 @@ impl OnionKey {
             secret: *secret,
             address: format!("{service}.onion"),
             clients: Vec::new(),
+            too_many_clients: false,
             defences: Defences::default(),
             client_padding: None,
             published: true,
@@ -1200,7 +1242,9 @@ impl OnionKey {
     /// Binding a listener fails if more than [`MAX_CLIENTS`] are named.
     #[must_use]
     pub fn with_client(mut self, client: ClientPublicKey) -> Self {
-        if !self.clients.contains(&client) {
+        // One more than may be admitted is kept, so binding fails, and no
+        // more: a caller that adds clients in a loop does not fill memory.
+        if self.clients.len() <= MAX_CLIENTS && !self.clients.contains(&client) {
             self.clients.push(client);
         }
         self
@@ -1208,9 +1252,24 @@ impl OnionKey {
 
     /// Returns the same key, with its address also admitting each of
     /// `clients`, as [`OnionKey::with_client`] does.
+    ///
+    /// At most 1280 are read from `clients`, repeats included; given more,
+    /// binding a listener fails as for too many clients.
     #[must_use]
-    pub fn with_clients(self, clients: impl IntoIterator<Item = ClientPublicKey>) -> Self {
-        clients.into_iter().fold(self, Self::with_client)
+    pub fn with_clients(mut self, clients: impl IntoIterator<Item = ClientPublicKey>) -> Self {
+        let mut clients = clients.into_iter();
+        for client in clients.by_ref().take(MOST_GIVEN_CLIENTS) {
+            self = self.with_client(client);
+        }
+        if clients.next().is_some() {
+            self.too_many_clients = true;
+        }
+        self
+    }
+
+    /// Returns whether more clients were given than the address can admit.
+    pub(crate) fn has_too_many_clients(&self) -> bool {
+        self.too_many_clients || self.clients.len() > MAX_CLIENTS
     }
 
     /// Returns the same key, with its address admitting any client: the

@@ -31,6 +31,11 @@ const DEVICE: &str = r"\\.\";
     )
 )]
 pub(crate) fn local(name: &OsStr) -> std::io::Result<String> {
+    // Windows takes a pipe's name of at most 256 characters, so any longer
+    // is refused before it is read, or written into an error.
+    if name.len() > 1024 {
+        return Err(malformed("a pipe's name longer than Windows takes"));
+    }
     let Some(name) = name.to_str() else {
         return Err(malformed("a pipe's name that is not Unicode"));
     };

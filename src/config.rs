@@ -68,6 +68,34 @@ pub enum Keep {
     Nothing,
 }
 
+/// The most client keys a session holds, given in its configuration or
+/// later, so a caller that adds keys in a loop fails rather than filling
+/// memory.
+pub(crate) const MOST_CLIENT_KEYS: usize = 1024;
+
+/// The most onion keys a session holds.
+pub(crate) const MOST_ONION_KEYS: usize = 1024;
+
+/// The most bridges a configuration names.
+const MOST_BRIDGES: usize = 256;
+
+/// The most pluggable transports a configuration names.
+const MOST_TRANSPORTS: usize = 16;
+
+/// Extends `list` with `items` up to `most` in all, and returns whether
+/// more were given. At most one item past the limit is taken from `items`,
+/// so an endless iterator is never drained.
+fn bounded_extend<T>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>, most: usize) -> bool {
+    let mut items = items.into_iter();
+    while list.len() < most {
+        match items.next() {
+            Some(item) => list.push(item),
+            None => return false,
+        }
+    }
+    items.next().is_some()
+}
+
 /// The configuration a [`Session`](crate::Session) starts with.
 #[derive(Clone)]
 pub struct Config {
@@ -183,6 +211,16 @@ impl Config {
         {
             return Err(Error::invalid_config(
                 "the identity given is shorter than 16 bytes or longer than 1 KiB",
+            ));
+        }
+        if self
+            .transports
+            .iter()
+            .any(crate::bridge::Transport::refused)
+        {
+            return Err(Error::invalid_config(
+                "a pluggable transport is given more than 64 arguments, or one longer than \
+                 4096 bytes or with a NUL byte",
             ));
         }
         if self.is_sandboxed() && !self.transports.is_empty() {
@@ -311,15 +349,17 @@ impl Config {
     /// Gives the session `key`, so a listener can be bound to the onion
     /// address it owns like any other address of the session.
     #[must_use]
-    pub fn onion_key(mut self, key: crate::onion::OnionKey) -> Self {
-        self.onion_keys.push(key);
-        self
+    pub fn onion_key(self, key: crate::onion::OnionKey) -> Self {
+        self.onion_keys(std::iter::once(key))
     }
 
     /// Gives the session each of `keys`, as [`Config::onion_key`] does.
     #[must_use]
     pub fn onion_keys(mut self, keys: impl IntoIterator<Item = crate::onion::OnionKey>) -> Self {
-        self.onion_keys.extend(keys);
+        let full = bounded_extend(&mut self.onion_keys, keys, MOST_ONION_KEYS);
+        if full {
+            self.names.fail("more than 1024 onion keys are given");
+        }
         self
     }
 
@@ -341,13 +381,22 @@ impl Config {
     /// and an onion address, which Tor reaches by name. With such a name
     /// [`Session::new`](crate::Session::new) fails, and says why, so a slip
     /// in the configuration never sends the intended name to an exit relay.
+    /// It fails the same way for more than 64 addresses for a name, of
+    /// which at most 65 are taken from `addresses`, and for more than 4096
+    /// names.
     #[must_use]
     pub fn resolve(
         mut self,
         name: &str,
         addresses: impl IntoIterator<Item = std::net::IpAddr>,
     ) -> Self {
-        if let Err(why) = self.names.add(name, addresses.into_iter().collect()) {
+        // One more than the book holds is enough to refuse too many; an
+        // endless iterator is never drained.
+        let addresses = addresses
+            .into_iter()
+            .take(crate::names::MOST_ADDRESSES + 1)
+            .collect();
+        if let Err(why) = self.names.add(name, addresses) {
             self.names.fail(why);
         }
         self
@@ -434,16 +483,17 @@ impl Config {
     /// address the application connects from, as a first relay's operator
     /// does.
     #[must_use]
-    pub fn bridge(mut self, bridge: crate::bridge::Bridge) -> Self {
-        self.bridges.push(bridge);
-        self
+    pub fn bridge(self, bridge: crate::bridge::Bridge) -> Self {
+        self.bridges(std::iter::once(bridge))
     }
 
     /// Reaches the Tor network through each of `bridges`, as
     /// [`Config::bridge`] does.
     #[must_use]
     pub fn bridges(mut self, bridges: impl IntoIterator<Item = crate::bridge::Bridge>) -> Self {
-        self.bridges.extend(bridges);
+        if bounded_extend(&mut self.bridges, bridges, MOST_BRIDGES) {
+            self.names.fail("more than 256 bridges are given");
+        }
         self
     }
 
@@ -500,9 +550,8 @@ impl Config {
     /// error, and is not ended with the session, as
     /// [`Transport`](crate::bridge::Transport) explains.
     #[must_use]
-    pub fn transport(mut self, transport: crate::bridge::Transport) -> Self {
-        self.transports.push(transport);
-        self
+    pub fn transport(self, transport: crate::bridge::Transport) -> Self {
+        self.transports(std::iter::once(transport))
     }
 
     /// Gives the session each of `transports`, as [`Config::transport`]
@@ -512,7 +561,10 @@ impl Config {
         mut self,
         transports: impl IntoIterator<Item = crate::bridge::Transport>,
     ) -> Self {
-        self.transports.extend(transports);
+        if bounded_extend(&mut self.transports, transports, MOST_TRANSPORTS) {
+            self.names
+                .fail("more than 16 pluggable transports are given");
+        }
         self
     }
 
@@ -729,16 +781,17 @@ impl Config {
     /// authorization. If two keys are added for one service, the last is
     /// used. Keys are held in memory only.
     #[must_use]
-    pub fn client_key(mut self, key: ClientKey) -> Self {
-        self.client_keys.push(key);
-        self
+    pub fn client_key(self, key: ClientKey) -> Self {
+        self.client_keys(std::iter::once(key))
     }
 
     /// Adds each of `keys`, as [`Config::client_key`] does: for example,
     /// those that [`ClientKey::read_dir`] read from a `ClientOnionAuthDir`.
     #[must_use]
     pub fn client_keys(mut self, keys: impl IntoIterator<Item = ClientKey>) -> Self {
-        self.client_keys.extend(keys);
+        if bounded_extend(&mut self.client_keys, keys, MOST_CLIENT_KEYS) {
+            self.names.fail("more than 1024 client keys are given");
+        }
         self
     }
 }

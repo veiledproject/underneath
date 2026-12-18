@@ -203,6 +203,11 @@ impl Targets for (String, u16) {
 impl ToSocketAddrs for str {}
 impl Targets for str {
     fn targets(&self) -> std::io::Result<Vec<Target>> {
+        // No host name with its port, and no address with its port, is
+        // longer: judged before anything parses it.
+        if self.len() > LONGEST_HOST + ":65535".len() {
+            return Err(invalid("invalid socket address"));
+        }
         if let Ok(address) = self.parse::<SocketAddr>() {
             return Ok(vec![Target::Address(address)]);
         }
@@ -224,12 +229,26 @@ impl Targets for String {
 impl ToSocketAddrs for [SocketAddr] {}
 impl Targets for [SocketAddr] {
     fn targets(&self) -> std::io::Result<Vec<Target>> {
+        // Each is a connection attempt in turn.
+        if self.len() > MOST_TARGETS {
+            return Err(invalid("more than 1024 socket addresses"));
+        }
         Ok(self.iter().copied().map(Target::Address).collect())
     }
 }
 
+/// The longest host name with its final dot, in bytes; every address in
+/// its written form is shorter.
+const LONGEST_HOST: usize = 254;
+
+/// The most addresses one call takes from a slice.
+const MOST_TARGETS: usize = 1024;
+
 /// Returns the target for `host`, an address or a name, at `port`.
 fn host_and_port(host: &str, port: u16) -> std::io::Result<Vec<Target>> {
+    if host.len() > LONGEST_HOST {
+        return Err(invalid("invalid host name"));
+    }
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![Target::Address(SocketAddr::new(address, port))]);
     }

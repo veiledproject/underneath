@@ -345,7 +345,7 @@ async fn run(name: &str) {
             let net = session.net();
             let key = underneath::onion::OnionKey::generate().expect("a key");
             let addr = key.onion_addr(80);
-            session.add_onion_key(key);
+            session.add_onion_key(key).expect("the key");
             let listener = TcpListener::bind(&net, &addr).await.expect("listening");
             assert_eq!(listener.onion_addr().expect("its address"), addr);
             tokio::time::timeout(std::time::Duration::from_secs(300), listener.reachable())
@@ -391,7 +391,9 @@ async fn run(name: &str) {
             let client = ClientKey::generate(key.address()).expect("a client key");
             let public = client.public_key();
             let addr = key.onion_addr(80);
-            session.add_onion_key(key.with_client(public));
+            session
+                .add_onion_key(key.with_client(public))
+                .expect("the key");
             let net = session.net();
             let listener = TcpListener::bind(&net, &addr).await.expect("listening");
             tokio::time::timeout(std::time::Duration::from_secs(300), listener.reachable())

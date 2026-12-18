@@ -32,7 +32,7 @@ async fn main() -> io::Result<()> {
     // every run the same key, and so the same address.
     let key = session.keep_onion_key("onion-server")?;
     let addr = key.onion_addr(PORT);
-    session.add_onion_key(key);
+    session.add_onion_key(key)?;
 
     // No port opens on this machine. Clients reach the address only
     // through the Tor network, and neither side learns where the other runs.

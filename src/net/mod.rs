@@ -111,6 +111,15 @@ impl TorTarget {
         net: &Net,
         isolation: &str,
     ) -> std::io::Result<crate::Stream> {
+        // Refused before the client is started for it.
+        if let Circuit::WithPorts(ports) = &net.circuit
+            && ports.len() > handle::MOST_PORTS
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an exit relay is asked to allow more than 64 ports",
+            ));
+        }
         let client = net.client().await?;
         // A handle's key is held only while a connection to its service is
         // being made.

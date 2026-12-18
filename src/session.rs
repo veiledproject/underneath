@@ -886,15 +886,21 @@ impl Session {
     /// [`ErrorKind::InvalidConfig`], for a name the address book cannot
     /// hold, because no connection or lookup would ever find it there:
     /// anything that is not a host name, an address, `localhost`, or an
-    /// onion address. Nothing is changed in that case.
+    /// onion address; for more than 64 addresses; and for a new name once
+    /// the book holds 4096, the most it holds. Nothing is changed in that
+    /// case. At most 65 addresses are taken from `addresses`.
     pub fn resolve(
         &self,
         name: &str,
         addresses: impl IntoIterator<Item = IpAddr>,
     ) -> std::io::Result<()> {
         // Collected before the names are locked: the iterator may call
-        // this session itself.
-        let addresses = addresses.into_iter().collect();
+        // this session itself. One more than the book holds is enough to
+        // refuse too many; an endless iterator is never drained.
+        let addresses = addresses
+            .into_iter()
+            .take(crate::names::MOST_ADDRESSES + 1)
+            .collect();
         self.shared
             .names()
             .add(name, addresses)
@@ -994,13 +1000,14 @@ impl Session {
     /// starts. It is held in memory only. Adding the same key again does
     /// nothing, so a caller may add its key before each connection.
     ///
-    /// This returns a `Result`, unlike [`Session::add_onion_key`], because
-    /// a client key goes into the running client's key store at once.
-    ///
     /// # Errors
     ///
-    /// Fails if the running client's key store rejects it. The error holds
-    /// the crate's [`Error`].
+    /// Fails if the running client's key store rejects it; with
+    /// [`ErrorKind::OnionKeyInUse`] while a handle of
+    /// [`Net::with_client_key`] holds another key for the service; and with
+    /// [`ErrorKind::InvalidConfig`] for a key of a new service once the
+    /// session holds 1024, the most it holds. The error holds the crate's
+    /// [`Error`].
     pub fn add_client_key(&self, key: crate::onion::ClientKey) -> std::io::Result<()> {
         self.shared.add_client_key(key).map_err(Into::into)
     }
@@ -1023,21 +1030,26 @@ impl Session {
     /// can be bound to the onion address it owns, as
     /// [`Config::onion_key`](crate::Config::onion_key) does.
     ///
-    /// This cannot fail, unlike [`Session::add_client_key`], because an
-    /// onion key reaches the client only when a listener is bound to its
-    /// address. For the same reason, a key given again with other clients
-    /// or defences, while its address is listened on, takes effect only
-    /// once every listener on the address has been dropped and a new one is
-    /// bound. [`Session::set_onion_clients`] replaces the clients of an
-    /// address while it is listened on.
-    pub fn add_onion_key(&self, key: crate::onion::OnionKey) {
-        self.shared.add_onion_key(key);
+    /// An onion key reaches the client only when a listener is bound to its
+    /// address. So a key given again with other clients or defences, while
+    /// its address is listened on, takes effect only once every listener on
+    /// the address has been dropped and a new one is bound.
+    /// [`Session::set_onion_clients`] replaces the clients of an address
+    /// while it is listened on.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput`, holding an
+    /// [`ErrorKind::InvalidConfig`], for a key of a new address once the
+    /// session holds 1024, the most it holds. Nothing is changed then.
+    pub fn add_onion_key(&self, key: crate::onion::OnionKey) -> std::io::Result<()> {
+        self.shared.add_onion_key(key).map_err(Into::into)
     }
 
     /// Takes back the key of the onion address `address`: no new listener
     /// can be bound there. Existing listeners continue until dropped.
     ///
-    /// This cannot fail, as [`Session::add_onion_key`] explains.
+    /// This cannot fail: taking a key back frees room.
     pub fn remove_onion_key(&self, address: &str) {
         self.shared.remove_onion_key(address);
     }
@@ -1073,7 +1085,9 @@ impl Session {
     /// turns one that admits named clients into one that admits any: for
     /// that, give the key again without clients and bind its listeners
     /// anew. Fails with [`ErrorKind::Failed`] if the Tor client refuses the
-    /// new clients; the address then admits the clients it did before.
+    /// new clients; the address then admits the clients it did before. At
+    /// most 1280 are read from `clients`, repeats included; given more, it
+    /// fails with [`ErrorKind::InvalidClients`].
     pub fn set_onion_clients(
         &self,
         address: &str,
@@ -1081,7 +1095,9 @@ impl Session {
     ) -> std::io::Result<()> {
         let mut unique = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for client in clients {
+        let mut clients = clients.into_iter();
+        // Repeats count too, so an endless supply of one client ends.
+        for client in clients.by_ref().take(crate::onion::MOST_GIVEN_CLIENTS) {
             if seen.insert(client.public) {
                 // One more than may be admitted is enough to refuse them.
                 if unique.len() > crate::onion::MAX_CLIENTS {
@@ -1089,6 +1105,9 @@ impl Session {
                 }
                 unique.push(client);
             }
+        }
+        if unique.len() <= crate::onion::MAX_CLIENTS && clients.next().is_some() {
+            return Err(Error::new(ErrorKind::InvalidClients).into());
         }
         self.shared.set_onion_clients(address, unique)
     }
@@ -1483,14 +1502,21 @@ impl Shared {
 
     /// Gives the session `key`, so a listener can be bound to its onion
     /// address.
-    pub(crate) fn add_onion_key(&self, key: crate::onion::OnionKey) {
-        crate::locked(&self.onion_keys).insert(key.service().to_owned(), key);
+    pub(crate) fn add_onion_key(&self, key: crate::onion::OnionKey) -> Result<(), Error> {
+        let mut keys = crate::locked(&self.onion_keys);
+        if keys.len() >= crate::config::MOST_ONION_KEYS && !keys.contains_key(key.service()) {
+            return Err(Error::invalid_config(
+                "the session holds 1024 onion keys, the most it holds",
+            ));
+        }
+        keys.insert(key.service().to_owned(), key);
+        Ok(())
     }
 
     /// Takes back the key of an onion address: no new listener can be bound
     /// there. Existing listeners continue.
     pub(crate) fn remove_onion_key(&self, address: &str) {
-        let address = address.to_ascii_lowercase();
+        let address = crate::onion::address_key(address);
         crate::locked(&self.onion_keys).remove(address.trim_end_matches(".onion"));
     }
 
@@ -1501,7 +1527,7 @@ impl Shared {
         address: &str,
         clients: Vec<crate::onion::ClientPublicKey>,
     ) -> std::io::Result<()> {
-        let address = address.to_ascii_lowercase();
+        let address = crate::onion::address_key(address);
         let service = address.trim_end_matches(".onion");
         if clients.is_empty() || clients.len() > crate::onion::MAX_CLIENTS {
             return Err(Error::new(ErrorKind::InvalidClients).into());
@@ -1533,7 +1559,7 @@ impl Shared {
         address: &str,
         published: bool,
     ) -> std::io::Result<()> {
-        let address = address.to_ascii_lowercase();
+        let address = crate::onion::address_key(address);
         let service = address.trim_end_matches(".onion");
         // Held in the same order as in `set_onion_clients`, for the same
         // reason.
@@ -1560,7 +1586,7 @@ impl Shared {
 
     /// Returns whether a listener on an onion address exists.
     pub(crate) fn is_onion_listened(&self, address: &str) -> bool {
-        let address = address.to_ascii_lowercase();
+        let address = crate::onion::address_key(address);
         let service = address.trim_end_matches(".onion");
         crate::locked(&self.listening)
             .running
@@ -1577,7 +1603,7 @@ impl Shared {
         &self,
         address: &str,
     ) -> Option<Vec<crate::onion::ClientPublicKey>> {
-        let address = address.to_ascii_lowercase();
+        let address = crate::onion::address_key(address);
         let service = address.trim_end_matches(".onion");
         let listened = crate::locked(&self.listening);
         let keys = crate::locked(&self.onion_keys);
@@ -1680,7 +1706,7 @@ impl Shared {
                 .get(service)
                 .cloned()
                 .unwrap_or(key);
-            if key.clients().len() > crate::onion::MAX_CLIENTS {
+            if key.has_too_many_clients() {
                 return Err(Error::new(ErrorKind::InvalidClients));
             }
             let listening = Arc::new(client.tor.listen(&name, &key, reached)?);
@@ -1696,6 +1722,11 @@ impl Shared {
         // the meantime is put in place with the keys locked, so it either
         // takes this key from them or is found here.
         let mut keys = crate::locked(&self.keys);
+        if keys.len() >= crate::config::MOST_CLIENT_KEYS && !keys.contains_key(key.service()) {
+            return Err(Error::invalid_config(
+                "the session holds 1024 client keys, the most it holds",
+            ));
+        }
         // The client holds one key per service: one a handle holds for its
         // connections is not replaced under them.
         if crate::locked(&self.leases)
@@ -1712,7 +1743,7 @@ impl Shared {
     }
 
     pub(crate) fn remove_client_key(&self, service: &str) -> Result<(), Error> {
-        let service = service.to_ascii_lowercase();
+        let service = crate::onion::address_key(service);
         let service = service.trim_end_matches(".onion");
         let mut keys = crate::locked(&self.keys);
         keys.remove(service);
@@ -1749,12 +1780,18 @@ impl Shared {
             };
         }
         let mut leases = crate::locked(&self.leases);
+        let full = leases.len() >= crate::config::MOST_CLIENT_KEYS;
         match leases.get_mut(&service) {
             Some(lease) if lease.secret == key.secret => {
                 // Fewer connections than this can be made at once.
                 lease.count = lease.count.saturating_add(1);
             }
             Some(_) => return Err(Error::new(ErrorKind::OnionKeyInUse)),
+            None if full => {
+                return Err(Error::invalid_config(
+                    "1024 client keys are held for connections being made, the most held",
+                ));
+            }
             None => {
                 client.tor.insert_key(key)?;
                 leases.insert(
@@ -2556,7 +2593,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
         assert_eq!(session.onion_clients(&address), None);
 
-        session.add_onion_key(key);
+        session.add_onion_key(key).unwrap();
         assert_eq!(session.onion_clients(&address), Some(vec![client(1)]));
         let refused = |clients: Vec<ClientPublicKey>| {
             let error = session.set_onion_clients(&address, clients).unwrap_err();
@@ -2608,7 +2645,7 @@ mod tests {
         let error = session.set_onion_published(&address, false).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
 
-        session.add_onion_key(key.clone());
+        session.add_onion_key(key.clone()).unwrap();
         assert_eq!(published(), Some(true));
         let upper = address.trim_end_matches(".onion").to_ascii_uppercase();
         session.set_onion_published(&upper, false).unwrap();
@@ -2616,7 +2653,7 @@ mod tests {
         session.set_onion_published(&address, true).unwrap();
         assert_eq!(published(), Some(true));
         session.set_onion_published(&address, false).unwrap();
-        session.add_onion_key(key);
+        session.add_onion_key(key).unwrap();
         assert_eq!(published(), Some(true));
     }
 
@@ -2625,7 +2662,7 @@ mod tests {
         let session = session();
         let key = crate::onion::OnionKey::generate().unwrap();
         let address = key.address().to_owned();
-        session.add_onion_key(key);
+        session.add_onion_key(key).unwrap();
         assert!(!session.is_onion_listened(&address));
         crate::locked(&session.shared.listening)
             .running

@@ -133,6 +133,11 @@ fn windows_local(path: &str) -> bool {
 /// file depending on where the process runs, and on Windows a path on
 /// another machine is fetched over the network, outside Tor.
 pub(crate) fn names_a_local_file(path: &Path) -> bool {
+    // No system takes a longer path, nor one with a NUL byte.
+    let written = path.as_os_str().as_encoded_bytes();
+    if written.len() > 4096 || written.contains(&0) {
+        return false;
+    }
     if cfg!(windows) {
         path.to_str().is_some_and(windows_local)
     } else {
@@ -212,6 +217,13 @@ pub(crate) fn is_local_name(name: &str) -> bool {
         })
 }
 
+/// The most names the address book holds, so a caller that adds names in
+/// a loop fails rather than filling memory.
+pub(crate) const MOST_NAMES: usize = 4096;
+
+/// The most addresses the address book holds for one name.
+pub(crate) const MOST_ADDRESSES: usize = 64;
+
 /// The names the application gives addresses for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Names {
@@ -253,6 +265,14 @@ impl Names {
     /// `localhost` or a name under it, which is always loopback; and an
     /// onion address, which Tor reaches by name.
     pub(crate) fn add(&mut self, name: &str, addresses: Vec<IpAddr>) -> Result<(), &'static str> {
+        // Judged by length before anything else reads it: no host name is
+        // longer, with its final dot.
+        if name.len() > 254 {
+            return Err("the address book is given what is no host name");
+        }
+        if addresses.len() > MOST_ADDRESSES {
+            return Err("the address book is given more than 64 addresses for one name");
+        }
         if name.parse::<IpAddr>().is_ok() {
             return Err(
                 "the address book is given an address for a name, which is never looked up",
@@ -269,7 +289,11 @@ impl Names {
         if is_localhost(name) {
             return Err("the address book is given `localhost`, which is always loopback");
         }
-        self.book.insert(key(name), addresses);
+        let key = key(name);
+        if self.book.len() >= MOST_NAMES && !self.book.contains_key(&key) {
+            return Err("the address book holds 4096 names, the most it holds");
+        }
+        self.book.insert(key, addresses);
         Ok(())
     }
 
@@ -586,6 +610,9 @@ struct Entry {
     address: u32,
 }
 
+/// The most names a hosts file lists, counted on every line.
+const MOST_ENTRIES: usize = 1 << 20;
+
 /// The address index of a line whose first word cannot be read as an
 /// address, such as one with a zone (`fe80::1%eth0`). Its names are still
 /// listed.
@@ -595,7 +622,9 @@ impl Table {
     /// Returns what `text`, in hosts file format, lists: an address and its
     /// names on each line, separated by whitespace, with `#` starting a
     /// comment, after any byte-order mark an editor left. Returns `None` if
-    /// it holds more than the table can count.
+    /// it lists more than [`MOST_ENTRIES`] names, or more than the table
+    /// can count: the file then fails as one that cannot be read, never
+    /// read in part, so no name it lists goes to Tor.
     fn of(text: &str) -> Option<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut table = Self::default();
@@ -620,6 +649,9 @@ impl Table {
                 Err(_) => NO_ADDRESS,
             };
             for name in words {
+                if table.entries.len() >= MOST_ENTRIES {
+                    return None;
+                }
                 let name = key(name);
                 table.entries.push(Entry {
                     start: u32::try_from(table.names.len()).ok()?,

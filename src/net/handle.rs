@@ -44,14 +44,30 @@ pub struct Net {
     pub(crate) client_key: Option<Arc<crate::onion::ClientKey>>,
 }
 
+/// The most ports a handle of [`Net::exit_allowing`] asks an exit relay to
+/// allow besides a connection's own.
+pub(crate) const MOST_PORTS: usize = 64;
+
+/// The longest path or name of an endpoint on this machine, in bytes:
+/// `PATH_MAX` on Linux.
+const LONGEST_PATH: usize = 4096;
+
+/// The longest isolation key held as it is given, in bytes. A longer one
+/// is held as its digest, so no key of any length is copied or passed on
+/// whole.
+const LONGEST_KEY: usize = 255;
+
 /// Which streams and lookups through Tor share a circuit.
 #[derive(Clone, Default)]
 pub(crate) enum Isolation {
     /// Those to one host, as the crate keys them.
     #[default]
     Host,
-    /// Those under the application's key.
+    /// Those under the application's key, of at most [`LONGEST_KEY`] bytes.
     Key(Arc<str>),
+    /// Those under the application's key longer than [`LONGEST_KEY`], held
+    /// as its SHA-256 digest.
+    Digest([u8; 32]),
     /// None: each takes a circuit of its own.
     Fresh,
 }
@@ -63,6 +79,7 @@ impl Isolation {
         match self {
             Self::Host => crate::client::host_isolation(&host()),
             Self::Key(key) => crate::client::key_isolation(key),
+            Self::Digest(digest) => crate::client::digest_isolation(digest),
             Self::Fresh => crate::client::fresh_isolation(),
         }
     }
@@ -234,7 +251,8 @@ impl Net {
     /// share a path, so the relay that connects to the destination (the
     /// exit relay) cannot tell from the path that traffic sent under one key
     /// and traffic sent under another come from the same client. Two paths
-    /// may still pass through the same relays. Keys are compared exactly.
+    /// may still pass through the same relays. Keys are compared exactly; a
+    /// key longer than 255 bytes is held as its SHA-256 digest, never whole.
     /// Direct connections have no path through Tor.
     ///
     /// # Examples
@@ -257,8 +275,17 @@ impl Net {
     /// ```
     #[must_use]
     pub fn isolated(&self, isolation: &str) -> Self {
+        let isolation = if isolation.len() > LONGEST_KEY {
+            let digest =
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, isolation.as_bytes());
+            let mut bytes = [0; 32];
+            bytes.copy_from_slice(digest.as_ref());
+            Isolation::Digest(bytes)
+        } else {
+            Isolation::Key(Arc::from(isolation))
+        };
         Self {
-            isolation: Isolation::Key(Arc::from(isolation)),
+            isolation,
             ..self.clone()
         }
     }
@@ -360,11 +387,23 @@ impl Net {
     /// connections, which the server may accept only from the address the
     /// first came from. If no such exit relay is available, the connection
     /// uses the path it would otherwise take. Connections to names use
-    /// their own path.
+    /// their own path. Each port counts once; with more than 64, a
+    /// connection through the handle fails with `io::ErrorKind::InvalidInput`.
     #[must_use]
     pub fn exit_allowing(&self, ports: &[u16]) -> Self {
+        // Each port once, and at most one past the limit, so a connection
+        // can refuse too many without holding them all.
+        let mut unique: Vec<u16> = Vec::new();
+        for port in ports {
+            if !unique.contains(port) {
+                unique.push(*port);
+                if unique.len() > MOST_PORTS {
+                    break;
+                }
+            }
+        }
         Self {
-            circuit: Circuit::WithPorts(Arc::from(ports)),
+            circuit: Circuit::WithPorts(Arc::from(unique)),
             ..self.clone()
         }
     }
@@ -624,6 +663,24 @@ impl Net {
         to: impl Into<crate::gate::Endpoint>,
     ) -> std::io::Result<()> {
         let to = to.into();
+        // Every path and name the system is asked for is held to the
+        // longest any system takes, whatever the system would answer.
+        let length = match &to {
+            crate::gate::Endpoint::Unix(path)
+            | crate::gate::Endpoint::Fifo(path)
+            | crate::gate::Endpoint::Program(path) => path.as_os_str().len(),
+            crate::gate::Endpoint::Abstract(name) => name.len(),
+            crate::gate::Endpoint::Name(name) | crate::gate::Endpoint::NamedPipe(name) => {
+                name.len()
+            }
+            _ => 0,
+        };
+        if length > LONGEST_PATH {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a path or name longer than 4096 bytes",
+            ));
+        }
         if self.refused.refuses(exposure) {
             return Err(crate::gate::refusal(exposure, &to));
         }

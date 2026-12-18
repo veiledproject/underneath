@@ -863,7 +863,7 @@ async fn serve() -> io::Result<()> {
     // An onion address of this session's own, its key held in memory.
     let key = OnionKey::generate()?;
     let addr = key.onion_addr(80);
-    session.add_onion_key(key);
+    session.add_onion_key(key)?;
 
     let listener = TcpListener::bind(&net, &addr).await?;
     listener.reachable().await?;
@@ -924,7 +924,7 @@ fn web(session: &Session) -> std::io::Result<OnionKey> {
     // Made the first time, the same key every run after; given to the
     // session, so that a listener can be bound to its address.
     let key = session.keep_onion_key("web")?;
-    session.add_onion_key(key.clone());
+    session.add_onion_key(key.clone())?;
     Ok(key)
 }
 ```
@@ -966,7 +966,7 @@ fn admit(session: &Session, key: OnionKey) -> std::io::Result<()> {
     // half is what the address admits.
     let client = ClientKey::generate(key.address())?;
     client.write_file("/home/me/for-alice.auth_private")?;
-    session.add_onion_key(key.with_client(client.public_key()));
+    session.add_onion_key(key.with_client(client.public_key()))?;
     Ok(())
 }
 ```
