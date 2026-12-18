@@ -405,7 +405,12 @@ transports, and, behind a feature, `private_network`. Behind these types:
   learn its identity and nothing more, unless configured otherwise. The
   calls that take a raw handle or raw security attributes are not
   provided, because they need unsafe code; both ends lend their own handle
-  through `AsHandle` and `AsRawHandle`.
+  through `AsHandle` and `AsRawHandle`. In their place,
+  `ServerOptions::admit` names the accounts that may open a pipe, by their
+  SIDs: only they, the pipe's owner and the system can, and no one logged
+  on over the network. `NamedPipeServer::client_account` says which
+  account connected, and with accounts named, `connect` disconnects a
+  client of any other.
 
 - **A stream through Tor cannot close one direction only.** `shutdown`
   sends what was written and refuses later writes with
@@ -1282,8 +1287,8 @@ only what C Tor is built to provide.
   its folder's permissions. A transport's program is only checked to be a
   file. A replaced file of kept onion keys is not overwritten. A named
   pipe is created with Windows' default security, which lets every user
-  on the machine read from and connect to it, and which the crate cannot
-  narrow.
+  on the machine read from and connect to it, unless
+  `ServerOptions::admit` names the accounts that may.
 
 - It does not control who may connect to a Unix socket it binds. The
   system creates the socket's file with every permission the process's

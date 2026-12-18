@@ -5,14 +5,20 @@
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "the stand-in cuts random numbers to the width of each answer on purpose"
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "the stand-in cuts random numbers to the width of each answer on purpose, \
+              and builds its answers by index, failing the test on a fault"
 )]
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::path::Path;
 
-use crate::calls::{ALIAS_UNITS, AliasIndex, Calls, GUID_UNITS, HostUuid, MachineGuid, Statfs};
+use crate::calls::{
+    ALIAS_UNITS, AliasIndex, Calls, GUID_UNITS, HostUuid, MachineGuid, Secured, Statfs,
+    TOKEN_WORDS, TokenUser,
+};
 
 /// Rounds of each test: enough for every branch of every check to be hit
 /// many times over, in well under a second.
@@ -167,6 +173,60 @@ impl Calls for Fuzzing {
             index: self.wide() as u32,
         }
     }
+
+    fn secure_pipe(&self, _pipe: usize, sddl: &[u16]) -> Secured {
+        self.aliases.borrow_mut().push(sddl.to_vec());
+        Secured {
+            built: self.next().is_multiple_of(2),
+            set: self.next().is_multiple_of(2),
+        }
+    }
+
+    fn pipe_client_user(&self, _pipe: usize) -> TokenUser {
+        self.token_user()
+    }
+
+    fn own_user(&self) -> TokenUser {
+        self.token_user()
+    }
+}
+
+impl Fuzzing {
+    /// A token's user: now a whole one, now one with a field damaged, now
+    /// noise, each with any size written and any address.
+    fn token_user(&self) -> TokenUser {
+        let base = (self.next() as usize) & !7;
+        let mut buffer = [0_u64; TOKEN_WORDS];
+        let mut sid = vec![1_u8, 5, 0, 0, 0, 0, 0, 5];
+        for value in [21_u32, 1, 2, 3, 1001] {
+            sid.extend(value.to_le_bytes());
+        }
+        let mut bytes = vec![0_u8; TOKEN_WORDS * 8];
+        match self.next() % 3 {
+            0 | 1 => {
+                bytes[..8].copy_from_slice(&(base.wrapping_add(16) as u64).to_ne_bytes());
+                bytes[16..16 + sid.len()].copy_from_slice(&sid);
+                if self.next() % 3 == 1 {
+                    let at = (self.next() % 64) as usize;
+                    bytes[at] = self.next() as u8;
+                }
+            }
+            _ => bytes.iter_mut().for_each(|byte| *byte = self.next() as u8),
+        }
+        for (word, chunk) in buffer.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_ne_bytes(*chunk);
+        }
+        TokenUser {
+            found: !self.next().is_multiple_of(4),
+            buffer,
+            written: match self.next() % 3 {
+                0 => 16 + sid.len() as u32,
+                1 => (self.next() % 512) as u32,
+                _ => self.wide() as u32,
+            },
+            base,
+        }
+    }
 }
 
 #[test]
@@ -314,6 +374,18 @@ fn a_system_that_fails_every_call_gives_nothing() {
                 index: 7,
             }
         }
+        fn secure_pipe(&self, _: usize, _: &[u16]) -> Secured {
+            Secured {
+                built: true,
+                set: false,
+            }
+        }
+        fn pipe_client_user(&self, _: usize) -> TokenUser {
+            TokenUser::none()
+        }
+        fn own_user(&self) -> TokenUser {
+            TokenUser::none()
+        }
     }
     assert_eq!(
         crate::file_system::in_memory_with(&Failing, Path::new("/x")),
@@ -321,6 +393,8 @@ fn a_system_that_fails_every_call_gives_nothing() {
     );
     assert_eq!(crate::interface::from_name(&Failing, "en0"), None);
     assert_eq!(crate::interface::from_alias(&Failing, "Ethernet"), None);
+    assert!(!crate::pipe::admit_only_with(&Failing, 4, &["S-1-5-18"]));
+    assert_eq!(crate::pipe::sid_of(&Failing.own_user()), None);
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
 }
@@ -379,5 +453,50 @@ fn an_interface_index_is_given_only_from_a_whole_answer() {
         assert_eq!(alias.last(), Some(&0));
         let (_, units) = alias.split_last().unwrap_or((&0, &[]));
         assert!(!units.contains(&0));
+    }
+}
+
+#[test]
+fn a_pipes_client_is_named_only_from_a_whole_answer() {
+    let system = Fuzzing::new(6);
+    let mut named = 0;
+    for _ in 0..ROUNDS {
+        if let Some(sid) = crate::pipe::sid_of(&system.pipe_client_user(4)) {
+            named += 1;
+            assert_eq!(crate::pipe::checked_sid(&sid), Some(sid.as_str()));
+        }
+    }
+    assert!(named > 0);
+}
+
+#[test]
+fn a_pipe_is_secured_only_by_a_checked_list_and_a_whole_answer() {
+    let system = Fuzzing::new(7);
+    for round in 0..ROUNDS {
+        let accounts: &[&str] = match round % 4 {
+            0 => &["S-1-5-21-1-2-3-1001"],
+            1 => &["S-1-5-18)(A;;GA;;;WD"],
+            2 => &[],
+            _ => &["S-1-5-18", "S-1-5-19"],
+        };
+        let before = system.aliases.borrow().len();
+        let secured = crate::pipe::admit_only_with(&system, 4, accounts);
+        let asked = system.aliases.borrow().len() > before;
+        // A list that fails the checks is never passed on.
+        if round % 4 == 1 || round % 4 == 2 {
+            assert!(!asked && !secured);
+        }
+    }
+    for sddl in system.aliases.borrow().iter() {
+        let (last, text) = sddl.split_last().unwrap_or((&1, &[]));
+        assert_eq!(*last, 0);
+        let text = String::from_utf16(text).unwrap_or_default();
+        if text.starts_with("D:") {
+            assert!(
+                text.starts_with("D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)"),
+                "{text}"
+            );
+            assert!(!text.contains(";WD)"), "{text}");
+        }
     }
 }

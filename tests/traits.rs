@@ -109,6 +109,7 @@ fn every_public_type_can_cross_threads() {
         shared::<named_pipe::NamedPipeClient>();
         shared::<named_pipe::ServerOptions>();
         shared::<named_pipe::ClientOptions>();
+        shared::<named_pipe::Account>();
     }
 }
 

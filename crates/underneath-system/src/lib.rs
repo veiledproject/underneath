@@ -13,7 +13,9 @@
 //!   files in memory, and how much room it has;
 //! - [`machine::identifier`]: the identifier the system gives the machine;
 //! - [`interface::index`]: the index of a network interface, from its
-//!   name, opening no socket.
+//!   name, opening no socket;
+//! - [`pipe`]: on Windows, which accounts may open a named pipe, and which
+//!   account has.
 //!
 //! # How unsafe code is kept safe
 //!
@@ -61,6 +63,12 @@
 //! - **No answer makes it panic**, however malformed (`stand_in.rs`).
 //! - **A failed call gives nothing**, whatever it wrote
 //!   (`a_system_that_fails_every_call_gives_nothing`).
+//! - **A pipe admits only the accounts named**, by a protected access list
+//!   built from checked SIDs alone, so no name or text can add to it
+//!   (`only_a_canonical_sid_is_taken`); a client's account is read only
+//!   from within the bytes the system wrote
+//!   (`a_tokens_user_is_read_only_from_within_what_was_written`, and
+//!   `stand_in.rs`).
 //! - **The machine's identifier is the system's**, the same text as
 //!   `ioreg` prints on macOS and `reg` on Windows, so a value kept under it
 //!   is found again (`tests/promises.rs`).
@@ -76,6 +84,7 @@ pub mod file_system;
 pub mod interface;
 pub mod machine;
 pub mod open;
+pub mod pipe;
 #[cfg(test)]
 mod stand_in;
 

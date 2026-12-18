@@ -13,10 +13,11 @@
 //! out.
 //!
 //! Which users on this machine may use a pipe is for Windows to decide; the
-//! gate does not check it. A pipe is created with Windows' default
-//! security, which lets every user of the machine read from it and take
-//! one of its instances by connecting. This module cannot narrow that,
-//! because the security attributes that would do so are left out.
+//! gate does not check it. By default a pipe is created with Windows'
+//! default security, which lets every user of the machine read from it and
+//! take one of its instances by connecting. [`ServerOptions::admit`] narrows
+//! that to the accounts it names, the system and the pipe's owner, and
+//! [`NamedPipeServer::client_account`] says which account connected.
 //!
 //! By default a server asks to be the pipe's first instance, so it fails if
 //! another process created a pipe of that name first, and cannot be tricked
@@ -36,6 +37,93 @@ pub use tokio::net::windows::named_pipe::{PipeEnd, PipeInfo, PipeMode};
 
 use crate::Net;
 use crate::gate::{Endpoint, Exposure};
+
+/// The account of the system itself, which every pipe admits.
+const SYSTEM_ACCOUNT: &str = "S-1-5-18";
+
+/// An account on Windows, named by its security identifier (SID), such as
+/// `S-1-5-21-3623811015-3361044348-30300820-1013`.
+///
+/// Accounts are named by their SIDs alone, never by their names: finding a
+/// domain account by its name can ask a domain controller over the network,
+/// outside Tor. Windows prints a user's SID with `whoami /user`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Account(String);
+
+impl Account {
+    /// Returns the account whose SID is `sid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::InvalidInput` unless `sid` is a SID in its
+    /// canonical text form: `S-1-`, an identifier authority, and one to
+    /// fifteen subauthorities, each a decimal number within its range and
+    /// without leading zeros, at most 187 characters in all.
+    pub fn parse(sid: &str) -> std::io::Result<Self> {
+        underneath_system::pipe::checked_sid(sid)
+            .map(|sid| Self(sid.to_owned()))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a security identifier (SID) in its canonical form",
+                )
+            })
+    }
+
+    /// Returns the account this process runs as.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::NotFound` if Windows does not say.
+    pub fn of_this_process() -> std::io::Result<Self> {
+        underneath_system::pipe::own_account()
+            .map(Self)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the account of this process cannot be read",
+                )
+            })
+    }
+
+    /// Returns the account's SID, as `S-1-…`.
+    pub fn sid(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Account {
+    /// Writes the account's SID.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for Account {
+    type Err = std::io::Error;
+
+    /// Parses a SID, as [`Account::parse`] does.
+    fn from_str(sid: &str) -> std::io::Result<Self> {
+        Self::parse(sid)
+    }
+}
+
+/// The accounts an instance of a pipe admits: those its options named, the
+/// pipe's owner, which is this process's account, and the system.
+#[derive(Debug)]
+struct Admitted {
+    accounts: Vec<Account>,
+    own: Option<String>,
+}
+
+impl Admitted {
+    /// Returns whether `account` may stay connected.
+    fn admits(&self, account: &str) -> bool {
+        account == SYSTEM_ACCOUNT
+            || self.own.as_deref() == Some(account)
+            || self.accounts.iter().any(|admitted| admitted.0 == account)
+    }
+}
 
 /// Returns the name in `addr` if it names a pipe on this machine and `net`'s
 /// gate admits it.
@@ -246,18 +334,59 @@ macro_rules! pipe_end {
 #[derive(Debug)]
 pub struct NamedPipeServer {
     inner: tokio::net::windows::named_pipe::NamedPipeServer,
+    /// The accounts it admits, if [`ServerOptions::admit`] named any.
+    admitted: Option<std::sync::Arc<Admitted>>,
 }
 
 impl NamedPipeServer {
     /// Waits for a client to connect to this instance of the pipe.
     ///
-    /// Returns at once if a client is already connected.
+    /// Returns at once if a client is already connected. If the options it
+    /// was created with admit named accounts, a client of any other
+    /// account, which can connect only in the moment between the pipe's
+    /// creation and its access list being set, is disconnected, and this
+    /// fails; so is a client whose account cannot be read.
     ///
     /// # Errors
     ///
-    /// Returns any error from the system.
+    /// Returns `io::ErrorKind::PermissionDenied` for a client the pipe does
+    /// not admit, which has been disconnected, and any error from the
+    /// system.
     pub async fn connect(&self) -> std::io::Result<()> {
-        self.inner.connect().await
+        self.inner.connect().await?;
+        let Some(admitted) = &self.admitted else {
+            return Ok(());
+        };
+        let account = underneath_system::pipe::client_account(self.inner.as_raw_handle().addr());
+        if account
+            .as_deref()
+            .is_some_and(|account| admitted.admits(account))
+        {
+            return Ok(());
+        }
+        self.inner.disconnect()?;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a client of an account the pipe does not admit connected, and was disconnected",
+        ))
+    }
+
+    /// Returns the account of the client connected to this instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::NotFound` if no client is connected or its
+    /// account cannot be read, as when the client's process runs with more
+    /// rights than this one.
+    pub fn client_account(&self) -> std::io::Result<Account> {
+        underneath_system::pipe::client_account(self.inner.as_raw_handle().addr())
+            .map(Account)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the account of the pipe's client cannot be read",
+                )
+            })
     }
 
     /// Disconnects the client of this instance, so another client can
@@ -297,6 +426,9 @@ pub struct ServerOptions {
     /// pipe: a remote client would reach this machine over the network,
     /// outside Tor.
     reject_remote: bool,
+    /// The accounts the pipe admits besides its owner and the system, if
+    /// any are named; otherwise Windows' default security.
+    admitted: Vec<Account>,
 }
 
 impl Default for ServerOptions {
@@ -308,6 +440,7 @@ impl Default for ServerOptions {
         Self {
             inner,
             reject_remote: true,
+            admitted: Vec::new(),
         }
     }
 }
@@ -405,6 +538,28 @@ impl ServerOptions {
         self
     }
 
+    /// Admits `account` to the pipe: once any account is named, only the
+    /// accounts named, the pipe's owner (this process's account) and the
+    /// system may open it, and no one logged on over the network.
+    ///
+    /// An admitted account may read and write, but not create instances of
+    /// the pipe, so it cannot take the pipe's name. Naming the same account
+    /// again changes nothing. At most 64 accounts can be named;
+    /// [`ServerOptions::create`] fails with more. See
+    /// [`NamedPipeServer::connect`] for a client that connects before the
+    /// list is set.
+    ///
+    /// # Additions
+    ///
+    /// tokio's options take raw security attributes, which only unsafe code
+    /// can supply; this takes the accounts themselves.
+    pub fn admit(&mut self, account: Account) -> &mut Self {
+        if !self.admitted.contains(&account) {
+            self.admitted.push(account);
+        }
+        self
+    }
+
     /// Creates an instance of the pipe on this machine named by `addr`,
     /// once `net`'s gate admits it.
     ///
@@ -418,18 +573,51 @@ impl ServerOptions {
     /// `io::ErrorKind::PermissionDenied` if the gate refuses the pipe, or
     /// if a pipe of that name already exists and this must be its first
     /// instance. Returns `io::ErrorKind::Unsupported` after
-    /// [`ServerOptions::reject_remote_clients`] with `false`. System errors
-    /// are passed on.
+    /// [`ServerOptions::reject_remote_clients`] with `false`. Returns
+    /// `io::ErrorKind::InvalidInput` if more accounts are admitted than a
+    /// pipe can name, and `io::ErrorKind::PermissionDenied` if the pipe's
+    /// access list cannot be set, in which case no instance is left. System
+    /// errors are passed on.
     pub fn create(&self, net: &Net, addr: impl AsRef<OsStr>) -> std::io::Result<NamedPipeServer> {
         if !self.reject_remote {
             return Err(crate::net::unsupported(
                 "a named pipe that accepts clients on other machines, which reach it outside Tor",
             ));
         }
+        if self.admitted.len() > underneath_system::pipe::MOST_ACCOUNTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "more accounts are admitted than a pipe can name",
+            ));
+        }
         let name = admitted(net, addr.as_ref())?;
         let mut options = self.inner.clone();
         options.reject_remote_clients(true);
-        crate::direct::pipe_create(&options, &name).map(|inner| NamedPipeServer { inner })
+        if self.admitted.is_empty() {
+            return crate::direct::pipe_create(&options, &name).map(|inner| NamedPipeServer {
+                inner,
+                admitted: None,
+            });
+        }
+        // The right to change the access list, which is set at once.
+        options.write_dac(true);
+        let inner = crate::direct::pipe_create(&options, &name)?;
+        let sids: Vec<&str> = self.admitted.iter().map(Account::sid).collect();
+        if !underneath_system::pipe::admit_only(inner.as_raw_handle().addr(), &sids) {
+            // Dropped, so no instance with the default access list remains.
+            drop(inner);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the pipe's access list could not be set",
+            ));
+        }
+        Ok(NamedPipeServer {
+            inner,
+            admitted: Some(std::sync::Arc::new(Admitted {
+                accounts: self.admitted.clone(),
+                own: underneath_system::pipe::own_account(),
+            })),
+        })
     }
 }
 

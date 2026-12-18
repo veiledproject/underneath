@@ -33,6 +33,7 @@ const MACHINE: &str = "crates/underneath-system/src/machine.rs";
 const CALLS: &str = "crates/underneath-system/src/calls.rs";
 const STAND_IN: &str = "crates/underneath-system/src/stand_in.rs";
 const INTERFACE: &str = "crates/underneath-system/src/interface.rs";
+const PIPE: &str = "crates/underneath-system/src/pipe.rs";
 
 /// Every item of the system's declarations the crate names, by the file
 /// that names it. None opens a socket, looks a name up or starts a
@@ -49,6 +50,22 @@ const REVIEWED: &[(&str, &[&str])] = &[
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid",
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex",
             "windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH",
+            "windows_sys::Win32::Foundation::CloseHandle",
+            "windows_sys::Win32::Foundation::HANDLE",
+            "windows_sys::Win32::Foundation::LocalFree",
+            "windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            "windows_sys::Win32::Security::Authorization::SDDL_REVISION_1",
+            "windows_sys::Win32::Security::DACL_SECURITY_INFORMATION",
+            "windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION",
+            "windows_sys::Win32::Security::SetKernelObjectSecurity",
+            "windows_sys::Win32::Security::GetTokenInformation",
+            "windows_sys::Win32::Security::TOKEN_QUERY",
+            "windows_sys::Win32::Security::TokenUser",
+            "windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId",
+            "windows_sys::Win32::System::Threading::GetCurrentProcess",
+            "windows_sys::Win32::System::Threading::OpenProcess",
+            "windows_sys::Win32::System::Threading::OpenProcessToken",
+            "windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION",
             "windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE",
             "windows_sys::Win32::System::Registry::RRF_RT_REG_SZ",
             "windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY",
@@ -61,10 +78,15 @@ const REVIEWED: &[(&str, &[&str])] = &[
 /// read of what it filled, `gethostuuid` on macOS, `RegGetValueW` on
 /// Windows, `if_nametoindex` on macOS and the BSDs, and
 /// `ConvertInterfaceAliasToLuid` and `ConvertInterfaceLuidToIndex` on
-/// Windows. Every other file holds none.
+/// Windows; and on Windows, for a pipe, building its security descriptor
+/// from checked text, setting it and freeing it, the client's process id,
+/// opening and closing that process, this process's own pseudo-handle,
+/// and opening, reading and closing a process's token. Every other file
+/// holds none.
 const UNSAFE_BLOCKS: &[(&str, usize)] = &[
-    (CALLS, 7),
+    (CALLS, 17),
     (INTERFACE, 0),
+    (PIPE, 0),
     (OPEN, 0),
     (FILE_SYSTEM, 0),
     (MACHINE, 0),
@@ -322,9 +344,12 @@ mod tests {
 
     #[test]
     fn unsafe_is_a_counted_block_and_nothing_else() {
-        let text = "fn f() { unsafe { a() }; unsafe { b() }; unsafe { c() }; unsafe { d() }; \
-                    unsafe { e() }; unsafe { f() }; unsafe { g() } }";
-        assert!(found(CALLS, text).is_empty(), "{:?}", found(CALLS, text));
+        let reviewed = UNSAFE_BLOCKS
+            .iter()
+            .find(|(file, _)| *file == CALLS)
+            .map_or(0, |(_, count)| *count);
+        let text = format!("fn f() {{ {} }}", "unsafe { a() }; ".repeat(reviewed));
+        assert!(found(CALLS, &text).is_empty(), "{:?}", found(CALLS, &text));
         assert_ne!(
             found(MACHINE, "fn f() { unsafe { a() } }"),
             Vec::<String>::new()

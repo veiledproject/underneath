@@ -31,6 +31,11 @@ follows Underneath's pin, as the guide's Building section says.
   on the path a stream through an exit relay was opened on, so it leaves
   through the same exit; it fails with `ExitRefused` where that exit
   refuses the port, and chooses nothing anew.
+- `named_pipe::Account`, `ServerOptions::admit` and
+  `NamedPipeServer::client_account` on Windows: a pipe that admits only
+  the accounts it names, by their SIDs, with its owner and the system, and
+  refuses a network logon; who connected; and `connect` disconnecting a
+  client of any other account.
 - `OnionKey::with_client_padding`: an address that admits named clients
   lists at least that many in its descriptor, so the descriptor does not
   show how many it admits.

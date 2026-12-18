@@ -52,6 +52,31 @@ pub(crate) struct AliasIndex {
     pub(crate) index: u32,
 }
 
+/// How many 8-byte words the buffer for a token's user holds: room for
+/// `TOKEN_USER` and the longest SID, and more.
+pub(crate) const TOKEN_WORDS: usize = 32;
+
+/// What Windows answered for a token's user: whether each step worked (a
+/// nonzero `BOOL`), the buffer `GetTokenInformation` wrote, how many bytes
+/// it says it wrote, and the buffer's address during the call, which the
+/// SID's pointer inside it is read against. The address is never used to
+/// reach memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TokenUser {
+    pub(crate) found: bool,
+    pub(crate) buffer: [u64; TOKEN_WORDS],
+    pub(crate) written: u32,
+    pub(crate) base: usize,
+}
+
+/// What Windows answered when a pipe's security was replaced: whether the
+/// descriptor was built from its text, and whether it was set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Secured {
+    pub(crate) built: bool,
+    pub(crate) set: bool,
+}
+
 /// The calls the crate makes, each answering as the system did, unchecked.
 pub(crate) trait Calls {
     /// Asks for the file system of `path`, a checked, NUL-terminated path.
@@ -68,6 +93,14 @@ pub(crate) trait Calls {
     /// Asks Windows for the index of the interface whose alias is `alias`,
     /// checked, NUL-terminated UTF-16.
     fn alias_to_index(&self, alias: &[u16]) -> AliasIndex;
+    /// Replaces the security of the pipe whose handle is `pipe` with the
+    /// descriptor written in `sddl`, checked, NUL-terminated UTF-16.
+    fn secure_pipe(&self, pipe: usize, sddl: &[u16]) -> Secured;
+    /// Asks for the user of the process that is the client of the pipe
+    /// whose handle is `pipe`.
+    fn pipe_client_user(&self, pipe: usize) -> TokenUser;
+    /// Asks for the user of this process.
+    fn own_user(&self) -> TokenUser;
 }
 
 /// The system's own calls. On a system without one, the call answers with
@@ -260,6 +293,119 @@ impl Calls for System {
         }
     }
 
+    #[cfg(windows)]
+    fn secure_pipe(&self, pipe: usize, sddl: &[u16]) -> Secured {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+        };
+        // The caller checked the text, so its last unit is the NUL; a slice
+        // without one is answered as a failed call, never passed on.
+        if sddl.last() != Some(&0) {
+            return Secured::default();
+        }
+        let mut descriptor = std::ptr::null_mut();
+        #[expect(
+            unsafe_code,
+            reason = "building a security descriptor from checked text"
+        )]
+        // SAFETY: `sddl` is NUL-terminated UTF-16 that outlives the call, and
+        // `descriptor` a writable pointer, which the call sets to memory it
+        // allocates; the size is not asked for, which the call allows.
+        let built = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !built || descriptor.is_null() {
+            return Secured::default();
+        }
+        let handle = std::ptr::without_provenance_mut(pipe);
+        #[expect(
+            unsafe_code,
+            reason = "setting a pipe's access list from that descriptor"
+        )]
+        // SAFETY: `descriptor` is the valid descriptor the call above made,
+        // and `handle` the pipe's handle, which the caller holds open; an
+        // invalid handle fails the call, which reads only the descriptor.
+        let set = unsafe {
+            SetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        } != 0;
+        #[expect(unsafe_code, reason = "freeing the descriptor the system allocated")]
+        // SAFETY: `descriptor` was allocated by the call above with
+        // `LocalAlloc`, as its documentation says, and is freed once.
+        unsafe {
+            LocalFree(descriptor);
+        }
+        Secured { built, set }
+    }
+
+    #[cfg(not(windows))]
+    fn secure_pipe(&self, _pipe: usize, _sddl: &[u16]) -> Secured {
+        Secured::default()
+    }
+
+    #[cfg(windows)]
+    fn pipe_client_user(&self, pipe: usize) -> TokenUser {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = std::ptr::without_provenance_mut(pipe);
+        let mut id = 0_u32;
+        #[expect(unsafe_code, reason = "the process id of a pipe's client")]
+        // SAFETY: `handle` is the pipe's handle, which the caller holds
+        // open, and `id` a writable u32; an invalid handle fails the call.
+        let named = unsafe { GetNamedPipeClientProcessId(handle, &raw mut id) } != 0;
+        if !named {
+            return TokenUser::none();
+        }
+        #[expect(unsafe_code, reason = "opening that process to read its token alone")]
+        // SAFETY: the call takes plain values and returns a handle or null.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+        if process.is_null() {
+            return TokenUser::none();
+        }
+        let user = token_user(process);
+        #[expect(unsafe_code, reason = "closing the process handle opened above")]
+        // SAFETY: `process` is the handle opened above, closed once.
+        unsafe {
+            CloseHandle(process);
+        }
+        user
+    }
+
+    #[cfg(not(windows))]
+    fn pipe_client_user(&self, _pipe: usize) -> TokenUser {
+        TokenUser::none()
+    }
+
+    #[cfg(windows)]
+    fn own_user(&self) -> TokenUser {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        #[expect(unsafe_code, reason = "this process's own pseudo-handle")]
+        // SAFETY: the call takes nothing and returns a pseudo-handle, which
+        // needs no closing.
+        let process = unsafe { GetCurrentProcess() };
+        token_user(process)
+    }
+
+    #[cfg(not(windows))]
+    fn own_user(&self) -> TokenUser {
+        TokenUser::none()
+    }
+
     #[cfg(not(windows))]
     fn machine_guid(&self) -> MachineGuid {
         MachineGuid {
@@ -267,5 +413,69 @@ impl Calls for System {
             data: [0; GUID_UNITS],
             size: 0,
         }
+    }
+}
+
+impl TokenUser {
+    /// An answer of a call that failed.
+    pub(crate) fn none() -> Self {
+        Self {
+            found: false,
+            buffer: [0; TOKEN_WORDS],
+            written: 0,
+            base: 0,
+        }
+    }
+}
+
+/// Reads the user of the token of `process`, a handle the caller holds.
+#[cfg(windows)]
+fn token_user(process: windows_sys::Win32::Foundation::HANDLE) -> TokenUser {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token = std::ptr::null_mut();
+    #[expect(unsafe_code, reason = "opening a process's token to read it")]
+    // SAFETY: `process` is a handle the caller holds, and `token` a writable
+    // handle; an invalid handle fails the call.
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } != 0;
+    if !opened || token.is_null() {
+        return TokenUser::none();
+    }
+    let mut buffer = [0_u64; TOKEN_WORDS];
+    let base = buffer.as_ptr().addr();
+    let mut written = 0_u32;
+    let found = match u32::try_from(size_of_val(&buffer)) {
+        Ok(length) => {
+            #[expect(
+                unsafe_code,
+                reason = "reading a token's user into a buffer of our own"
+            )]
+            // SAFETY: `token` was opened above for queries; `buffer` is
+            // writable for `length` bytes and aligned for the pointer the
+            // call writes; `written` is a writable u32.
+            let found = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr().cast(),
+                    length,
+                    &raw mut written,
+                )
+            };
+            found != 0
+        }
+        Err(_) => false,
+    };
+    #[expect(unsafe_code, reason = "closing the token opened above")]
+    // SAFETY: `token` is the handle opened above, closed once.
+    unsafe {
+        CloseHandle(token);
+    }
+    TokenUser {
+        found,
+        buffer,
+        written,
+        base,
     }
 }

@@ -1350,6 +1350,54 @@ async fn a_named_pipe_of_this_machine_alone_is_opened_as_the_gate_admits() {
     assert!(!session.is_started());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pipe_admits_only_the_accounts_it_names_and_says_who_connected() {
+    use underneath::net::windows::named_pipe::{Account, ClientOptions, ServerOptions};
+
+    let name = format!(r"\\.\pipe\underneath-admit-{}", std::process::id());
+    let (session, _) = session(Config::new("test"));
+    let net = session.net();
+    let me = Account::of_this_process().unwrap();
+    assert!(me.sid().starts_with("S-1-"), "{me}");
+    // Another account named: this process is still admitted, as the owner.
+    let other = Account::parse("S-1-5-21-1-2-3-1001").unwrap();
+    let server = ServerOptions::new()
+        .admit(other.clone())
+        .admit(other)
+        .create(&net, &name)
+        .unwrap();
+    let connecting = tokio::spawn(async move {
+        server.connect().await.unwrap();
+        server
+    });
+    let mut client = ClientOptions::new().open(&net, &name).unwrap();
+    let mut server = connecting.await.unwrap();
+    assert_eq!(server.client_account().unwrap(), me);
+    client.write_all(b"ping").await.unwrap();
+    let mut got = [0; 4];
+    server.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+
+    // A name, text that would add to the list, and too many accounts.
+    for refused in ["Everyone", "WD", "S-1-5-18)(A;;GA;;;WD", "", "S-1-1-0 "] {
+        assert_eq!(
+            Account::parse(refused).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "{refused}"
+        );
+    }
+    let mut many = ServerOptions::new();
+    for number in 0..65 {
+        many.admit(Account::parse(&format!("S-1-5-21-1-2-3-{}", 2000 + number)).unwrap());
+    }
+    let crowded = format!(r"\\.\pipe\underneath-crowded-{}", std::process::id());
+    assert_eq!(
+        many.create(&net, &crowded).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_is_opened_as_the_gate_admits_and_refused_in_strict_mode() {
