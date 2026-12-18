@@ -387,6 +387,22 @@ fn count(events: &[Event], wanted: &Event) -> usize {
     events.iter().filter(|event| *event == wanted).count()
 }
 
+/// Returns whether the run whose `events` these are said it started from
+/// the kept state, failing unless it said it was ready exactly once.
+fn from_kept_state(events: &[Event]) -> bool {
+    let ready: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Ready {
+                from_kept_state, ..
+            } => Some(*from_kept_state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready.len(), 1, "{events:?}");
+    ready[0]
+}
+
 /// Returns the file of the state kept on the lab's network, in the
 /// scenario's own cache folder.
 fn kept_state() -> PathBuf {
@@ -412,6 +428,7 @@ async fn kept(description: &Path) {
     let first = a_run(description).await;
     assert_eq!(count(&first, &Event::StateDiscarded), 0, "{first:?}");
     assert_eq!(count(&first, &Event::StateNotKept), 0, "{first:?}");
+    assert!(!from_kept_state(&first), "{first:?}");
     let state = kept_state();
     let sealed = std::fs::read(&state).expect("the sealed state");
 
@@ -421,12 +438,14 @@ async fn kept(description: &Path) {
     let second = a_run(description).await;
     assert_eq!(count(&second, &Event::StateDiscarded), 0, "{second:?}");
     assert_eq!(count(&second, &Event::StateNotKept), 0, "{second:?}");
+    assert!(from_kept_state(&second), "{second:?}");
 
     // A state made unreadable is discarded, once, when a start from
     // nothing works, and this run's state takes its place.
     std::fs::write(&state, vec![0; sealed.len()]).expect("a broken state");
     let third = a_run(description).await;
     assert_eq!(count(&third, &Event::StateDiscarded), 1, "{third:?}");
+    assert!(!from_kept_state(&third), "{third:?}");
     let replaced = std::fs::read(&state).expect("the new state");
     assert!(
         replaced.iter().any(|byte| *byte != 0),
@@ -440,6 +459,7 @@ async fn kept(description: &Path) {
     let fourth = a_run(description).await;
     assert_eq!(count(&fourth, &Event::StateNotKept), 1, "{fourth:?}");
     assert_eq!(count(&fourth, &Event::StateDiscarded), 0, "{fourth:?}");
+    assert!(!from_kept_state(&fourth), "{fourth:?}");
     assert!(state.is_dir(), "the folder in its place was replaced");
     std::fs::remove_dir(&state).expect("the folder removed");
 }

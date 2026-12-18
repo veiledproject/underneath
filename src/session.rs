@@ -87,7 +87,17 @@ pub enum Event {
     /// it can be made.
     ///
     /// Reported to the same observers as [`Event::Starting`].
-    Ready,
+    #[non_exhaustive]
+    Ready {
+        /// Whether the client started from what the session kept from its
+        /// last run. `false` for a first start, and for a start whose kept
+        /// state was discarded or could not be kept.
+        from_kept_state: bool,
+        /// How long the call that started the client took, from
+        /// [`Event::Starting`] to now. A start that an earlier call began
+        /// and left unfinished counts from this call.
+        took: Duration,
+    },
     /// The Tor network recommends a newer release of the crate: this build
     /// still works, but lacks features the network expects.
     ///
@@ -1772,9 +1782,10 @@ impl Shared {
             // contained, as with the session's.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| events(event)));
         };
+        let begun_at = std::time::Instant::now();
         let started = self.start(&mut starting, &mut both).await;
-        let client = match started {
-            Ok(tor) => Arc::new(Client { tor }),
+        let (client, from_kept_state) = match started {
+            Ok((tor, warm)) => (Arc::new(Client { tor }), warm),
             Err(error) if error.kind() == ErrorKind::Obsolete => {
                 // The network, not the state, is the cause: the state stays,
                 // and no start is tried again.
@@ -1799,7 +1810,10 @@ impl Shared {
         let client = self.take_in(&mut starting, client)?;
         // Told only once the client is in place, so an observer that asks
         // the session finds it started, and a stop can no longer undo it.
-        both(Event::Ready);
+        both(Event::Ready {
+            from_kept_state,
+            took: begun_at.elapsed(),
+        });
         if let Some(lacking) = client.tor.lacking_protocols() {
             // News of the whole session, not of the call that started it.
             self.report(&Event::Outdated { lacking });
@@ -1857,11 +1871,13 @@ impl Shared {
         Err(self.ended())
     }
 
+    /// Starts the client, and returns it with whether it started from the
+    /// kept state.
     async fn start<E: FnMut(Event)>(
         &self,
         starting: &mut Starting,
         events: &mut E,
-    ) -> Result<Tor, Error> {
+    ) -> Result<(Tor, bool), Error> {
         // Checked by `Session::new` already: a second line of defence.
         self.config.check()?;
         let admitted = self.admit_ways()?;
@@ -1971,7 +1987,9 @@ impl Shared {
         }
         match started {
             Ok(tor) => {
-                starting.warm = false;
+                // Still set only if the kept state was restored and the
+                // client started with it, not from nothing after it.
+                let warm = std::mem::take(&mut starting.warm);
                 // A kept state that did not open is shown to have failed
                 // only now that a start without it has worked: it is
                 // discarded, and this run's state takes its place.
@@ -1983,7 +2001,7 @@ impl Shared {
                         events(Event::StateNotKept);
                     }
                 }
-                Ok(tor)
+                Ok((tor, warm))
             }
             Err(error) => {
                 // The working files of a failed start are not reused; the
