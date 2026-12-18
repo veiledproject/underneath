@@ -37,9 +37,73 @@
 //!
 //! The checks are pure functions, tested with malformed input on every
 //! system.
+//!
+//! # Promises
+//!
+//! Each is checked by the tests named, which CI runs on every system
+//! Underneath supports.
+//!
+//! - **Unsafe code only in the calls**, one operation to a block, each
+//!   with its reason: the crate denies unsafe code elsewhere, and
+//!   Underneath's boundary check holds it to the reviewed calls and blocks.
+//! - **Nothing unchecked reaches the system.** A path that is not
+//!   absolute, is longer than 4095 bytes, or holds a NUL byte or `..` is
+//!   refused before any call (`only_a_checked_path_reaches_the_system`,
+//!   and `tests/promises.rs`).
+//! - **Nothing unchecked comes back.** Whatever status, size and contents
+//!   a call answers with, only a value in its expected form is returned:
+//!   a memory file system only from fields within reason, a hardware UUID
+//!   only as 36 characters of upper-case hexadecimal and hyphens, a GUID
+//!   only whole and in its form (`stand_in.rs`, 200,000 arbitrary answers
+//!   each).
+//! - **No answer makes it panic**, however malformed (`stand_in.rs`).
+//! - **A failed call gives nothing**, whatever it wrote
+//!   (`a_system_that_fails_every_call_gives_nothing`).
+//! - **The machine's identifier is the system's**, the same text as
+//!   `ioreg` prints on macOS and `reg` on Windows, so a value kept under it
+//!   is found again (`tests/promises.rs`).
+//! - **Every wait is bounded**: asking macOS for the hardware UUID waits
+//!   at most a second.
+//! - **No state and no threads**: every call is made on the caller's
+//!   thread and leaves nothing behind.
 
 #![deny(unsafe_code)]
 
+mod calls;
 pub mod file_system;
 pub mod machine;
 pub mod open;
+#[cfg(test)]
+mod stand_in;
+
+/// Returns `text`, which must be ASCII with no NUL, as NUL-terminated
+/// UTF-16 of exactly `N` units. Used for constants alone, where any fault
+/// fails the build.
+#[cfg(any(windows, test))]
+#[expect(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "evaluated only at compile time, where any fault fails the build"
+)]
+const fn wide<const N: usize>(text: &str) -> [u16; N] {
+    let bytes = text.as_bytes();
+    assert!(bytes.len() + 1 == N);
+    let mut out = [0_u16; N];
+    let mut at = 0;
+    while at < bytes.len() {
+        assert!(bytes[at].is_ascii() && bytes[at] != 0);
+        out[at] = bytes[at] as u16;
+        at += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_is_written_as_utf_16_with_its_nul() {
+        const NAME: [u16; 4] = super::wide("abc");
+        assert_eq!(NAME, [0x61, 0x62, 0x63, 0]);
+    }
+}

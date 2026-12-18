@@ -2,6 +2,8 @@
 
 use std::path::{Component, Path};
 
+use crate::calls::{Calls, System};
+
 /// The longest path, in bytes, that is passed to the system: `PATH_MAX`
 /// on Linux, less its terminating NUL.
 const LONGEST_PATH: usize = 4095;
@@ -9,15 +11,12 @@ const LONGEST_PATH: usize = 4095;
 /// The largest block size a file system is believed to report. Linux's
 /// memory file systems report the page size, at most 64 KiB; anything
 /// larger than this is taken as a misread.
-#[cfg(any(target_os = "linux", test))]
 const LARGEST_BLOCK: u64 = 1 << 20;
 
 /// `TMPFS_MAGIC`, from Linux's `linux/magic.h`.
-#[cfg(any(target_os = "linux", test))]
 const TMPFS_MAGIC: i128 = 0x0102_1994;
 
 /// `RAMFS_MAGIC`, from Linux's `linux/magic.h`.
-#[cfg(any(target_os = "linux", test))]
 const RAMFS_MAGIC: i128 = 0x8584_58f6;
 
 /// A file system that keeps its files in memory.
@@ -41,22 +40,22 @@ pub enum Memory {
 /// no `..` component; any other path is refused before the system is
 /// asked.
 pub fn in_memory(path: &Path) -> Option<Memory> {
+    in_memory_with(&System, path)
+}
+
+/// Does what [`in_memory`] says, with the calls of `calls`.
+pub(crate) fn in_memory_with(calls: &impl Calls, path: &Path) -> Option<Memory> {
     let path = checked_path(path)?;
-    #[cfg(target_os = "linux")]
-    {
-        let about = statfs(&path)?;
-        interpret(
-            i128::from(about.f_type),
-            i128::from(about.f_bsize),
-            u128::from(about.f_bavail),
-            u128::from(about.f_blocks),
-        )
+    let answer = calls.statfs(&path);
+    if answer.status != 0 {
+        return None;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        None
-    }
+    interpret(
+        answer.kind,
+        answer.block_size,
+        answer.available,
+        answer.total,
+    )
 }
 
 /// Returns `path` as the system takes it, if it passes the checks
@@ -93,29 +92,9 @@ fn path_bytes(path: &Path) -> Option<Vec<u8>> {
     path.to_str().map(|text| text.as_bytes().to_vec())
 }
 
-/// Asks the system about the file system of `path`.
-#[cfg(target_os = "linux")]
-fn statfs(path: &std::ffi::CStr) -> Option<libc::statfs> {
-    let mut about = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    #[expect(unsafe_code, reason = "statfs(2), into a buffer of the crate's own")]
-    // SAFETY: `path` is a valid NUL-terminated string that outlives the
-    // call, and `about` is a writable `statfs` of the size the call
-    // expects. The call keeps neither pointer.
-    let status = unsafe { libc::statfs(path.as_ptr(), about.as_mut_ptr()) };
-    if status != 0 {
-        return None;
-    }
-    #[expect(unsafe_code, reason = "reading the statfs the call filled")]
-    // SAFETY: `about` was zeroed, which is a valid `statfs` since every
-    // field is an integer or an array of them, and the call succeeded, so
-    // it was filled.
-    Some(unsafe { about.assume_init() })
-}
-
 /// Returns what the fields of a `statfs` say, if they are within reason:
 /// the file system's type, its block size, the blocks free to an
 /// unprivileged user and the blocks in all.
-#[cfg(any(target_os = "linux", test))]
 fn interpret(kind: i128, block_size: i128, available: u128, total: u128) -> Option<Memory> {
     match kind {
         RAMFS_MAGIC => Some(Memory::Ramfs),

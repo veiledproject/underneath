@@ -30,19 +30,20 @@ const ROOT: &str = "crates/underneath-system/src/lib.rs";
 const OPEN: &str = "crates/underneath-system/src/open.rs";
 const FILE_SYSTEM: &str = "crates/underneath-system/src/file_system.rs";
 const MACHINE: &str = "crates/underneath-system/src/machine.rs";
+const CALLS: &str = "crates/underneath-system/src/calls.rs";
+const STAND_IN: &str = "crates/underneath-system/src/stand_in.rs";
 
 /// Every item of the system's declarations the crate names, by the file
 /// that names it. None opens a socket, looks a name up or starts a
-/// program.
+/// program. Every call is in `calls.rs`; the flags are plain values.
 const REVIEWED: &[(&str, &[&str])] = &[
     (OPEN, &["libc::O_NOFOLLOW", "libc::O_NONBLOCK"]),
-    (FILE_SYSTEM, &["libc::statfs"]),
     (
-        MACHINE,
+        CALLS,
         &[
+            "libc::statfs",
             "libc::timespec",
             "libc::gethostuuid",
-            "windows_sys::Win32::Foundation::ERROR_SUCCESS",
             "windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE",
             "windows_sys::Win32::System::Registry::RRF_RT_REG_SZ",
             "windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY",
@@ -51,10 +52,17 @@ const REVIEWED: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The `unsafe` blocks of each file: in `file_system.rs`, `statfs` and the
-/// read of what it filled; in `machine.rs`, `gethostuuid` on macOS and
-/// `RegGetValueW` on Windows.
-const UNSAFE_BLOCKS: &[(&str, usize)] = &[(OPEN, 0), (FILE_SYSTEM, 2), (MACHINE, 2), (ROOT, 0)];
+/// The `unsafe` blocks of each file, all in `calls.rs`: `statfs` and the
+/// read of what it filled, `gethostuuid` on macOS, and `RegGetValueW` on
+/// Windows. Every other file holds none.
+const UNSAFE_BLOCKS: &[(&str, usize)] = &[
+    (CALLS, 4),
+    (OPEN, 0),
+    (FILE_SYSTEM, 0),
+    (MACHINE, 0),
+    (STAND_IN, 0),
+    (ROOT, 0),
+];
 
 /// Words the crate never writes, as identifiers.
 const NEVER: &[&str] = &[
@@ -278,7 +286,7 @@ mod tests {
     #[test]
     fn only_reviewed_system_items_are_named_where_reviewed() {
         assert!(
-            found(FILE_SYSTEM, "fn f() { let _ = libc::statfs; }")
+            found(CALLS, "fn f() { let _ = libc::statfs; }")
                 .iter()
                 .all(|p| p.contains("unsafe blocks"))
         );
@@ -289,7 +297,7 @@ mod tests {
             "use windows_sys::Win32::Networking::WinSock::socket;",
         ] {
             assert!(
-                found(FILE_SYSTEM, refused)
+                found(OPEN, refused)
                     .iter()
                     .any(|p| !p.contains("unsafe blocks")),
                 "{refused}"
@@ -306,11 +314,11 @@ mod tests {
 
     #[test]
     fn unsafe_is_a_counted_block_and_nothing_else() {
-        let text = "fn f() { unsafe { a() }; unsafe { b() } }";
-        assert!(
-            found(MACHINE, text).is_empty(),
-            "{:?}",
-            found(MACHINE, text)
+        let text = "fn f() { unsafe { a() }; unsafe { b() }; unsafe { c() }; unsafe { d() } }";
+        assert!(found(CALLS, text).is_empty(), "{:?}", found(CALLS, text));
+        assert_ne!(
+            found(MACHINE, "fn f() { unsafe { a() } }"),
+            Vec::<String>::new()
         );
         for refused in [
             "fn f() { unsafe { a() } }",
@@ -318,7 +326,7 @@ mod tests {
             "unsafe impl Send for A {}",
             "fn f() { unsafe { a() }; unsafe { b() }; unsafe { c() } }",
         ] {
-            assert!(!found(MACHINE, refused).is_empty(), "{refused}");
+            assert!(!found(CALLS, refused).is_empty(), "{refused}");
         }
         assert_ne!(
             found("crates/underneath-system/src/other.rs", "fn f() {}"),

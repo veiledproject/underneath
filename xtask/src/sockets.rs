@@ -294,14 +294,10 @@ const ALLOWED: &[Allowed] = &[
               crate to every name it takes from the system",
     },
     Allowed {
-        file: "crates/underneath-system/src/file_system.rs",
-        names: &["libc::statfs"],
-        why: "asks what file system a folder is on, which reaches no network",
-    },
-    Allowed {
-        file: "crates/underneath-system/src/machine.rs",
-        names: &["libc::timespec", "libc::gethostuuid"],
-        why: "reads the machine's hardware UUID, which reaches no network",
+        file: "crates/underneath-system/src/calls.rs",
+        names: &["libc::statfs", "libc::timespec", "libc::gethostuuid"],
+        why: "asks what file system a folder is on, and reads the machine's hardware UUID, \
+              neither of which reaches the network",
     },
     Allowed {
         file: "src/state/identity.rs",
@@ -431,8 +427,10 @@ const CALLING: &[Calling] = &[
     },
     Calling {
         file: "src/net/tcp/stream.rs",
-        calls: &[(".connect", 1), (".peek", 2), (".poll_peek", 2)],
-        why: "the crate's own target of a stream through Tor, `TorTarget::connect`; and the \
+        calls: &[(".connect", 2), (".peek", 2), (".poll_peek", 2)],
+        why: "the crate's own target of a stream through Tor, `TorTarget::connect`, and the \
+              crate's own exit of a stream through Tor, `Exit::connect`, which opens a stream \
+              on that stream's circuit and refuses any address of this machine's; and the \
               stream peeked at, once on the crate's stream through Tor and once on tokio's TCP \
               stream, which is connected already to a peer the gate admitted: the ban's peeks \
               are a datagram socket's, which hears from anyone",
@@ -453,7 +451,7 @@ const CALLING: &[Calling] = &[
     Calling {
         file: "src/net/blocking.rs",
         calls: &[
-            (".connect", 1),
+            (".connect", 2),
             ("crate::net::TcpListener::bind", 1),
             (".accept", 2),
             (".peek", 2),
@@ -461,7 +459,8 @@ const CALLING: &[Calling] = &[
             (".peek_from", 1),
             (".recv_from", 1),
         ],
-        why: "`TorTarget::connect`, a stream through Tor; the crate's own listener on an onion \
+        why: "`TorTarget::connect`, a stream through Tor, and `Exit::connect`, a stream on the \
+              circuit of one through Tor; the crate's own listener on an onion \
               address, bound and accepted from over Tor, and its own `accept` behind its \
               iterator; a peek at the crate's stream through Tor, waiting or not, and at a \
               connected TCP stream of the standard library's; and the blocking datagram \
@@ -1559,7 +1558,8 @@ mod tests {
     #[test]
     fn a_listed_call_is_held_to_its_number_outside_the_tests() {
         let file = "src/net/tcp/stream.rs";
-        let once = "fn f(target: &TorTarget) { target.connect(net, isolation); }";
+        let once = "fn f(target: &TorTarget) { target.connect(net, isolation); }\n\
+                    fn b(exit: &Exit) { exit.connect(address); }";
         assert_eq!(called(file, once), Vec::<String>::new());
         // Another call of the same name, on anything, must be reviewed
         // before it is accepted.

@@ -1,5 +1,7 @@
 //! The identifier the system gives the machine.
 
+use crate::calls::{Calls, System};
+
 /// Returns the identifier the system gives the machine, or `None` if it
 /// gives none in the expected form, or on a system other than macOS and
 /// Windows.
@@ -10,100 +12,41 @@
 /// from the 64-bit view of the registry, as stored, which must be a GUID of
 /// 36 characters without braces. The call waits at most a second.
 pub fn identifier() -> Option<String> {
-    system_identifier()
+    identifier_with(&System)
 }
 
-#[cfg(target_os = "macos")]
-fn system_identifier() -> Option<String> {
-    let mut uuid = [0_u8; 16];
-    // A zero wait would mean no limit; the identifier is known from early
-    // in boot, and this bounds the call if it is not.
-    let wait = libc::timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
-    };
-    #[expect(
-        unsafe_code,
-        reason = "gethostuuid(2), into a buffer of the crate's own"
-    )]
-    // SAFETY: `uuid` is a writable buffer of the 16 bytes the call writes,
-    // and `wait` a valid `timespec`; both outlive the call, which keeps
-    // neither pointer.
-    let status = unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &raw const wait) };
-    if status != 0 {
+/// Does what [`identifier`] says, with the calls of `calls`.
+pub(crate) fn identifier_with(calls: &impl Calls) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        from_host_uuid(calls)
+    } else if cfg!(windows) {
+        from_machine_guid(calls)
+    } else {
+        None
+    }
+}
+
+/// Returns the hardware UUID `calls` gives, as macOS's `ioreg` writes it.
+pub(crate) fn from_host_uuid(calls: &impl Calls) -> Option<String> {
+    let answer = calls.host_uuid();
+    if answer.status != 0 {
         return None;
     }
-    uuid_text(uuid)
+    uuid_text(answer.uuid)
 }
 
-#[cfg(windows)]
-fn system_identifier() -> Option<String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
-    };
-
-    /// The key and value, as NUL-terminated UTF-16.
-    const KEY: [u16; 32] = wide(r"SOFTWARE\Microsoft\Cryptography");
-    const VALUE: [u16; 12] = wide("MachineGuid");
-
-    // Room for a GUID with braces and its NUL, and more: a longer value
-    // fails the call rather than being cut short.
-    let mut data = [0_u16; 64];
-    let mut size = u32::try_from(size_of_val(&data)).ok()?;
-    #[expect(unsafe_code, reason = "RegGetValueW, into a buffer of the crate's own")]
-    // SAFETY: the key and value are NUL-terminated constants; `data` is a
-    // writable buffer of `size` bytes, and `size` a writable `u32`; all
-    // outlive the call, which keeps no pointer. The type is not asked for,
-    // which the call allows. Only a string value is accepted, and from the
-    // 64-bit view whatever the process is.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            KEY.as_ptr(),
-            VALUE.as_ptr(),
-            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
-            std::ptr::null_mut(),
-            data.as_mut_ptr().cast(),
-            &raw mut size,
-        )
-    };
-    if status != ERROR_SUCCESS {
+/// Returns the `MachineGuid` `calls` gives, if it is one.
+pub(crate) fn from_machine_guid(calls: &impl Calls) -> Option<String> {
+    let answer = calls.machine_guid();
+    // ERROR_SUCCESS.
+    if answer.status != 0 {
         return None;
     }
-    guid_text(&data, size)
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn system_identifier() -> Option<String> {
-    None
-}
-
-/// Returns `text`, which must be ASCII, as NUL-terminated UTF-16 of
-/// exactly `N` units. Fails to compile otherwise.
-#[cfg(any(windows, test))]
-#[expect(
-    clippy::as_conversions,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "evaluated only at compile time, where any fault fails the build"
-)]
-const fn wide<const N: usize>(text: &str) -> [u16; N] {
-    let bytes = text.as_bytes();
-    assert!(bytes.len() + 1 == N);
-    let mut out = [0_u16; N];
-    let mut at = 0;
-    while at < bytes.len() {
-        assert!(bytes[at].is_ascii() && bytes[at] != 0);
-        out[at] = bytes[at] as u16;
-        at += 1;
-    }
-    out
+    guid_text(&answer.data, answer.size)
 }
 
 /// Returns a UUID's 16 bytes as upper-case text with hyphens, unless they
 /// are all zero or all ones, which no machine has.
-#[cfg(any(target_os = "macos", test))]
 fn uuid_text(uuid: [u8; 16]) -> Option<String> {
     use std::fmt::Write as _;
     if uuid.iter().all(|byte| *byte == 0) || uuid.iter().all(|byte| *byte == 0xff) {
@@ -124,7 +67,6 @@ fn uuid_text(uuid: [u8; 16]) -> Option<String> {
 /// ending in its one NUL, valid UTF-16, and in the form
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` of hexadecimal digits, with any
 /// spacing around it taken off.
-#[cfg(any(windows, test))]
 fn guid_text(data: &[u16], size: u32) -> Option<String> {
     let size = usize::try_from(size).ok()?;
     if size % 2 != 0 {
@@ -141,7 +83,6 @@ fn guid_text(data: &[u16], size: u32) -> Option<String> {
 }
 
 /// Returns whether `text` is a GUID of 36 characters without braces.
-#[cfg(any(windows, test))]
 fn is_guid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(at, byte)| match at {
@@ -214,12 +155,6 @@ mod tests {
         let (mut data, size) = stored(GUID);
         data[3] = 0xd800;
         assert_eq!(guid_text(&data, size), None);
-    }
-
-    #[test]
-    fn a_name_is_written_as_utf_16_with_its_nul() {
-        const NAME: [u16; 4] = wide("abc");
-        assert_eq!(NAME, [0x61, 0x62, 0x63, 0]);
     }
 
     #[cfg(any(target_os = "macos", windows))]
