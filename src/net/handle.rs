@@ -29,15 +29,40 @@ pub struct Net {
     pub(crate) observer: Option<Observer>,
     /// What this handle refuses on top of what the session refuses.
     pub(crate) refused: Arc<crate::gate::Gate>,
-    /// The isolation key set by [`Net::isolated`], used for streams and
-    /// lookups through Tor in place of each host's own.
-    pub(crate) isolation: Option<Arc<str>>,
+    /// Which circuits streams and lookups through Tor share: each host's
+    /// own, those of the key set by [`Net::isolated`], or none, as
+    /// [`Net::fresh`] sets.
+    pub(crate) isolation: Isolation,
     /// The IP version that lookups through Tor ask for.
     pub(crate) version: IpVersion,
     /// How streams to addresses through Tor choose their circuit.
     pub(crate) circuit: Circuit,
     /// Whether lookups read the session's hosts file.
     pub(crate) hosts_file: bool,
+}
+
+/// Which streams and lookups through Tor share a circuit.
+#[derive(Clone, Default)]
+pub(crate) enum Isolation {
+    /// Those to one host, as the crate keys them.
+    #[default]
+    Host,
+    /// Those under the application's key.
+    Key(Arc<str>),
+    /// None: each takes a circuit of its own.
+    Fresh,
+}
+
+impl Isolation {
+    /// Returns the isolation key for one stream or lookup, whose host is
+    /// written as `host` gives it: a lower-case name or an address.
+    pub(crate) fn key(&self, host: impl FnOnce() -> String) -> String {
+        match self {
+            Self::Host => crate::client::host_isolation(&host()),
+            Self::Key(key) => crate::client::key_isolation(key),
+            Self::Fresh => crate::client::fresh_isolation(),
+        }
+    }
 }
 
 /// How a handle's streams through Tor choose their circuit.
@@ -70,7 +95,7 @@ impl Net {
             shared,
             observer: None,
             refused: Arc::default(),
-            isolation: None,
+            isolation: Isolation::Host,
             version: IpVersion::Any,
             circuit: Circuit::Own,
             hosts_file: true,
@@ -229,7 +254,29 @@ impl Net {
     #[must_use]
     pub fn isolated(&self, isolation: &str) -> Self {
         Self {
-            isolation: Some(Arc::from(isolation)),
+            isolation: Isolation::Key(Arc::from(isolation)),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a handle on the same session whose every connection and
+    /// lookup through Tor takes a path (circuit) of its own, which no other
+    /// connection or lookup shares, through this handle or any other.
+    ///
+    /// This is optional, and slower: each connection waits for a circuit to
+    /// be built for it. An application gains by it when no two of its
+    /// connections should be linkable by their path, such as dials on
+    /// behalf of different peers. It replaces any key set by
+    /// [`Net::isolated`], and [`Net::isolated`] on the handle it returns
+    /// replaces it in turn. A circuit the client built ahead of need may
+    /// carry one such connection, as with
+    /// [`Session::renew_circuits`](crate::Session::renew_circuits); two
+    /// circuits may still pass through the same relays. Direct connections
+    /// have no path through Tor.
+    #[must_use]
+    pub fn fresh(&self) -> Self {
+        Self {
+            isolation: Isolation::Fresh,
             ..self.clone()
         }
     }
@@ -360,10 +407,7 @@ impl Net {
     /// Returns the isolation for a stream to `target`: this handle's key, or
     /// the target's own.
     pub(crate) fn isolation_of(&self, target: &TorTarget) -> String {
-        self.isolation.as_deref().map_or_else(
-            || crate::client::host_isolation(&target.isolation()),
-            crate::client::key_isolation,
-        )
+        self.isolation.key(|| target.isolation())
     }
 
     /// Returns the error for a client that has ended under this handle's

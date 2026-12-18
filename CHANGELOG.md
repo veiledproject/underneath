@@ -16,6 +16,11 @@ follows Underneath's pin, as the guide's Building section says.
 
 ## [Unreleased]
 
+### Added
+
+- `Net::fresh`, a handle whose every connection and lookup through Tor
+  takes a circuit of its own.
+
 ### Changed
 
 - A connection by name through a handle of `Net::with_ip_version` goes

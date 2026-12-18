@@ -49,6 +49,16 @@ pub(crate) fn host_isolation(host: &str) -> String {
     format!("h\0{host}")
 }
 
+/// Returns an isolation key no other stream or lookup has had in this
+/// process, for a handle of [`Net::fresh`](crate::Net::fresh). It never
+/// equals a [`key_isolation`] or [`host_isolation`] key.
+pub(crate) fn fresh_isolation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // 2^64 streams would take far longer than any process runs.
+    format!("f\0{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// The Tor client, once started by a [`Session`](crate::Session).
 ///
 /// Every stream and lookup names an isolation key. Streams with different
@@ -249,6 +259,9 @@ mod tests {
             host_isolation("example.com")
         );
         assert_eq!(key_isolation("a"), key_isolation("a"));
+        let (one, two) = (fresh_isolation(), fresh_isolation());
+        assert_ne!(one, two);
+        assert!(one.starts_with("f\0") && !one.starts_with("k\0"));
         assert_ne!(key_isolation("a"), key_isolation("A"));
     }
 }

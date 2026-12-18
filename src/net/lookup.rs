@@ -365,10 +365,7 @@ pub(crate) async fn through_tor(net: &Net, name: &str) -> std::io::Result<Vec<Ip
         return Err(no_address_of_onion());
     }
     let client = net.client().await?;
-    let isolation = net.isolation.as_deref().map_or_else(
-        || crate::client::host_isolation(&name.to_ascii_lowercase()),
-        crate::client::key_isolation,
-    );
+    let isolation = net.isolation.key(|| name.to_ascii_lowercase());
     let addresses = client
         .resolve(&isolation, name, net.version)
         .await
@@ -507,10 +504,7 @@ pub async fn lookup_addr(net: &Net, address: IpAddr) -> std::io::Result<NameLook
         return Ok(found);
     }
     let client = net.client().await?;
-    let isolation = net.isolation.as_deref().map_or_else(
-        || crate::client::host_isolation(&address.to_string()),
-        crate::client::key_isolation,
-    );
+    let isolation = net.isolation.key(|| address.to_string());
     let answered = client
         .resolve_ptr(&isolation, address)
         .await
