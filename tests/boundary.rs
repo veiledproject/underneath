@@ -2184,8 +2184,13 @@ fn an_interface_is_found_by_its_name_and_a_bad_name_is_refused() {
     } else {
         "lo0"
     };
-    if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
+    // Wine, which the MinGW check runs the Windows tests under, gives its
+    // loopback interface no alias; Windows itself does.
+    let under_wine = std::env::var_os("UNDERNEATH_UNDER_WINE").is_some();
+    if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) && !under_wine {
         assert!(interface_index(loopback).unwrap() > 0);
+    }
+    if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
         let missing = interface_index("no-such-if").unwrap_err();
         assert_eq!(missing.kind(), ErrorKind::NotFound);
     }

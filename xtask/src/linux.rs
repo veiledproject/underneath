@@ -234,6 +234,7 @@ pub(crate) fn mingw(workspace: &Path) -> Result<(), String> {
          cargo clippy --workspace --all-targets --features underneath/private-network,underneath/proof-of-work --locked --offline --target $target -- --deny warnings\n\
          if [ {emulated} = false ] && command -v wine >/dev/null; then\n\
              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine\n\
+             export UNDERNEATH_UNDER_WINE=1\n\
              cargo test --package underneath --features static-sqlite --locked --offline --target $target --no-fail-fast\n\
          else\n\
              if [ {emulated} = false ]; then echo \"==> under Wine: not run, as Wine runs Windows programs of x86_64 only on x86_64, and this is $(uname -m); built only\" >&2; fi\n\
