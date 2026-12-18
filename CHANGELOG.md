@@ -20,6 +20,10 @@ follows Underneath's pin, as the guide's Building section says.
 
 - `Net::fresh`, a handle whose every connection and lookup through Tor
   takes a circuit of its own.
+- `Net::with_client_key`: a handle whose connections to one onion
+  service use a client key that the client holds only while they are
+  made, and `ErrorKind::OnionKeyInUse` for another key of the service in
+  use meanwhile.
 - `OnionKey::with_client_padding`: an address that admits named clients
   lists at least that many in its descriptor, so the descriptor does not
   show how many it admits.

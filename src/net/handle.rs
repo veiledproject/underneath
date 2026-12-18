@@ -39,6 +39,9 @@ pub struct Net {
     pub(crate) circuit: Circuit,
     /// Whether lookups read the session's hosts file.
     pub(crate) hosts_file: bool,
+    /// The client key set by [`Net::with_client_key`], held for each
+    /// connection to its service while the connection is made.
+    pub(crate) client_key: Option<Arc<crate::onion::ClientKey>>,
 }
 
 /// Which streams and lookups through Tor share a circuit.
@@ -99,6 +102,7 @@ impl Net {
             version: IpVersion::Any,
             circuit: Circuit::Own,
             hosts_file: true,
+            client_key: None,
         }
     }
 
@@ -255,6 +259,30 @@ impl Net {
     pub fn isolated(&self, isolation: &str) -> Self {
         Self {
             isolation: Isolation::Key(Arc::from(isolation)),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a handle on the same session whose connections to the onion
+    /// service of `key` use it, and no other connections.
+    ///
+    /// The key is put in the client while such a connection is being made,
+    /// and taken out once the last of them has been made, whether or not
+    /// it worked: no key outlives the connections it is for, and nothing
+    /// is kept to remove later. A stream already made needs no key. As
+    /// with [`Session::remove_client_key`](crate::Session::remove_client_key),
+    /// a descriptor the client read with it may remain until it expires.
+    ///
+    /// The client holds one key per service. A connection fails with
+    /// [`ErrorKind::OnionKeyInUse`](crate::ErrorKind::OnionKeyInUse) while
+    /// another key for the service is in use: one given with
+    /// [`Session::add_client_key`](crate::Session::add_client_key), or one
+    /// another handle holds for a connection being made. The same key, by
+    /// any handle or the session, is shared.
+    #[must_use]
+    pub fn with_client_key(&self, key: crate::onion::ClientKey) -> Self {
+        Self {
+            client_key: Some(Arc::new(key)),
             ..self.clone()
         }
     }

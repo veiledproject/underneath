@@ -103,6 +103,11 @@ pub enum ErrorKind {
     /// The onion service requires client authorization, and it does not
     /// accept the key given for it.
     OnionWrongKey,
+    /// Another client key for the onion service is in use, given to the
+    /// session or held for the connections of another handle, and the
+    /// Tor client holds one key for a service at a time. Retry once those
+    /// connections have been made, or give the same key.
+    OnionKeyInUse,
     /// The onion address could not be announced on the Tor network (its
     /// descriptor was not published), so clients cannot reach it yet. The
     /// session keeps trying, and
@@ -157,6 +162,7 @@ impl ErrorKind {
                 "the onion service asks for client authorization, and the key given for it is \
                  not one it accepts"
             }
+            Self::OnionKeyInUse => "another client key for the onion service is in use",
             Self::NotPublished => "the onion address could not be announced on the Tor network",
             Self::InvalidClients => "the onion address cannot admit these clients",
             Self::Failed => "the operation through Tor failed",
@@ -304,6 +310,7 @@ impl From<Error> for std::io::Error {
             ErrorKind::Refused(_) | ErrorKind::OnionNeedsKey | ErrorKind::OnionWrongKey => {
                 Io::PermissionDenied
             }
+            ErrorKind::OnionKeyInUse => Io::ResourceBusy,
             ErrorKind::LookupFailed | ErrorKind::NotPublished | ErrorKind::Failed => Io::Other,
         };
         std::io::Error::new(kind, error)
@@ -355,6 +362,7 @@ mod tests {
             ErrorKind::OnionNoAnswer,
             ErrorKind::OnionNeedsKey,
             ErrorKind::OnionWrongKey,
+            ErrorKind::OnionKeyInUse,
             ErrorKind::NotPublished,
             ErrorKind::InvalidClients,
             ErrorKind::Failed,
@@ -383,6 +391,7 @@ mod tests {
                     ErrorKind::Reset => Io::ConnectionReset,
                     ErrorKind::Closed => Io::ConnectionAborted,
                     ErrorKind::OnionNoAnswer => Io::HostUnreachable,
+                    ErrorKind::OnionKeyInUse => Io::ResourceBusy,
                     ErrorKind::Refused(_) | ErrorKind::OnionNeedsKey | ErrorKind::OnionWrongKey => {
                         Io::PermissionDenied
                     }

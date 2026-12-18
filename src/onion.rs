@@ -619,6 +619,17 @@ fn onion_host(host: &str) -> Option<String> {
         .then(|| format!("{service}.onion"))
 }
 
+/// Returns the service a host name under `.onion` names, as the Tor client
+/// files its keys: the label before `.onion`, in lower case. `None` for
+/// any other name.
+pub(crate) fn service_of_host(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let rest = host.strip_suffix(".onion")?;
+    let service = rest.rsplit('.').next().unwrap_or(rest);
+    (service.len() == 56 && is_onion_address(&format!("{service}.onion")))
+        .then(|| service.to_owned())
+}
+
 /// Returns the address `host`, held with `.onion`, without it.
 fn service_of(host: &str) -> &str {
     host.strip_suffix(".onion").unwrap_or(host)
@@ -1377,6 +1388,25 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_under_onion_names_its_service() {
+        let service = crate::arti::address_of(&crate::arti::expand(&[3; 32])).unwrap();
+        for host in [
+            format!("{service}.onion"),
+            format!("{}.ONION.", service.to_ascii_uppercase()),
+            format!("www.{service}.onion"),
+        ] {
+            assert_eq!(
+                service_of_host(&host).as_deref(),
+                Some(service.as_str()),
+                "{host}"
+            );
+        }
+        for host in ["example.com", "onion", ".onion", "short.onion", &service] {
+            assert_eq!(service_of_host(host), None, "{host}");
+        }
+    }
 
     #[test]
     fn a_circuit_is_a_discard_only_address_outside_the_machine_and_its_network() {

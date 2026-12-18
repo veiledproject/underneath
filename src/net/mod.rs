@@ -112,6 +112,20 @@ impl TorTarget {
         isolation: &str,
     ) -> std::io::Result<crate::Stream> {
         let client = net.client().await?;
+        // A handle's key is held only while a connection to its service is
+        // being made.
+        let _lease = match (self, net.client_key.as_deref()) {
+            (Self::Host(host, _), Some(key))
+                if crate::onion::service_of_host(host).as_deref() == Some(key.service()) =>
+            {
+                Some(
+                    net.shared
+                        .lease_client_key(&client, key)
+                        .map_err(std::io::Error::from)?,
+                )
+            }
+            _ => None,
+        };
         let stream = match self {
             Self::Address(address) | Self::Given(_, address) => match &net.circuit {
                 Circuit::Own => client.connect(isolation, *address).await,

@@ -335,6 +335,10 @@ pub(crate) struct Shared {
     /// place and while a key is added to or removed from it, so the two
     /// always agree.
     keys: Mutex<std::collections::HashMap<String, crate::onion::ClientKey>>,
+    /// The client keys held for the connections of a handle of
+    /// [`Net::with_client_key`], by service, while any is being made. Locked
+    /// after `keys`, never before.
+    leases: Mutex<std::collections::HashMap<String, Lease>>,
     /// The keys of the onion addresses the session may listen on, by
     /// address.
     onion_keys: Mutex<std::collections::HashMap<String, crate::onion::OnionKey>>,
@@ -797,6 +801,7 @@ impl Session {
                         .map(|key| (key.service().to_owned(), key))
                         .collect(),
                 ),
+                leases: Mutex::default(),
                 onion_keys: Mutex::new(
                     onion_keys
                         .into_iter()
@@ -1691,6 +1696,14 @@ impl Shared {
         // the meantime is put in place with the keys locked, so it either
         // takes this key from them or is found here.
         let mut keys = crate::locked(&self.keys);
+        // The client holds one key per service: one a handle holds for its
+        // connections is not replaced under them.
+        if crate::locked(&self.leases)
+            .get(key.service())
+            .is_some_and(|lease| lease.secret != key.secret)
+        {
+            return Err(Error::new(ErrorKind::OnionKeyInUse));
+        }
         if let Some(client) = self.started() {
             client.tor.insert_key(&key)?;
         }
@@ -1703,9 +1716,79 @@ impl Shared {
         let service = service.trim_end_matches(".onion");
         let mut keys = crate::locked(&self.keys);
         keys.remove(service);
+        // A key a handle holds for connections being made stays in the
+        // client until the last of them, which then removes it.
+        if crate::locked(&self.leases).contains_key(service) {
+            return Ok(());
+        }
         match self.started() {
             Some(client) => client.tor.remove_key(service),
             None => Ok(()),
+        }
+    }
+
+    /// Holds `key` in `client` for one connection, until the returned
+    /// lease is dropped, and returns the lease.
+    ///
+    /// The key the session was given for the service serves if it is the
+    /// same; another key, given to the session or held by another handle,
+    /// fails with [`ErrorKind::OnionKeyInUse`], since the client holds one
+    /// key per service.
+    pub(crate) fn lease_client_key(
+        self: &Arc<Self>,
+        client: &Client,
+        key: &crate::onion::ClientKey,
+    ) -> Result<KeyLease, Error> {
+        let service = key.service().to_owned();
+        let keys = crate::locked(&self.keys);
+        if let Some(given) = keys.get(&service) {
+            return if given.secret == key.secret {
+                Ok(KeyLease(None))
+            } else {
+                Err(Error::new(ErrorKind::OnionKeyInUse))
+            };
+        }
+        let mut leases = crate::locked(&self.leases);
+        match leases.get_mut(&service) {
+            Some(lease) if lease.secret == key.secret => {
+                // Fewer connections than this can be made at once.
+                lease.count = lease.count.saturating_add(1);
+            }
+            Some(_) => return Err(Error::new(ErrorKind::OnionKeyInUse)),
+            None => {
+                client.tor.insert_key(key)?;
+                leases.insert(
+                    service.clone(),
+                    Lease {
+                        secret: key.secret,
+                        count: 1,
+                    },
+                );
+            }
+        }
+        Ok(KeyLease(Some((Arc::downgrade(self), service))))
+    }
+
+    /// Ends one connection's hold on the key of `service`, and removes the
+    /// key from the client after the last, unless the session was given it
+    /// meanwhile.
+    fn release_client_key(&self, service: &str) {
+        let keys = crate::locked(&self.keys);
+        let mut leases = crate::locked(&self.leases);
+        let Some(lease) = leases.get_mut(service) else {
+            return;
+        };
+        lease.count = lease.count.saturating_sub(1);
+        if lease.count > 0 {
+            return;
+        }
+        leases.remove(service);
+        if !keys.contains_key(service)
+            && let Some(client) = self.started()
+        {
+            // A failure leaves a key nobody asked for in memory only, which
+            // the next lease or the session's end replaces or drops.
+            let _ = client.tor.remove_key(service);
         }
     }
 
@@ -2014,6 +2097,33 @@ impl Shared {
     }
 }
 
+/// A client key a handle holds for its connections to one service.
+struct Lease {
+    secret: [u8; 32],
+    /// The connections being made with it.
+    count: usize,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
+/// One connection's hold on a client key, released when dropped: the
+/// session and the service, or nothing when the session's own key serves.
+pub(crate) struct KeyLease(Option<(Weak<Shared>, String)>);
+
+impl Drop for KeyLease {
+    fn drop(&mut self) {
+        if let Some((shared, service)) = self.0.take()
+            && let Some(shared) = shared.upgrade()
+        {
+            shared.release_client_key(&service);
+        }
+    }
+}
+
 /// Maintains the session `shared` while its client runs.
 ///
 /// It keeps the state sealed: shortly after the client starts, after each
@@ -2298,6 +2408,68 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::Stopped);
         assert!(!session.is_started());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_handles_key_is_held_while_its_connections_are_made_and_no_longer() {
+        let dir = folder("session-leases");
+        let session = session();
+        let address =
+            |seed: u8| crate::arti::address_of(&crate::arti::expand(&[seed; 32])).unwrap();
+        let key = |address: &str, seed: u8| {
+            crate::onion::ClientKey::from_bytes(address, &mut [seed; 32]).unwrap()
+        };
+        let client = Arc::new(Client {
+            tor: Tor::unstarted(&dir),
+        });
+        let client = session
+            .shared
+            .take_in(&mut Starting::default(), client)
+            .unwrap();
+        let (one, other) = (address(1), address(2));
+        let shared = &session.shared;
+
+        // Two connections with one key share it, and it goes after the last.
+        let first = shared.lease_client_key(&client, &key(&one, 7)).unwrap();
+        let second = shared.lease_client_key(&client, &key(&one, 7)).unwrap();
+        assert!(client.tor.has_key(&one));
+        // Another key for the service waits, from a handle or the session.
+        let busy = shared
+            .lease_client_key(&client, &key(&one, 8))
+            .err()
+            .unwrap();
+        assert_eq!(busy.kind(), ErrorKind::OnionKeyInUse);
+        let busy = session.add_client_key(key(&one, 8)).unwrap_err();
+        assert_eq!(kind_of(&busy), Some(ErrorKind::OnionKeyInUse));
+        // The session's key for another service is untouched.
+        session.add_client_key(key(&other, 9)).unwrap();
+        drop(first);
+        assert!(client.tor.has_key(&one));
+        drop(second);
+        assert!(!client.tor.has_key(&one));
+        assert!(client.tor.has_key(&other));
+
+        // The session's own key serves a handle with the same key, and is
+        // not taken out after it; another key is refused.
+        let lease = shared.lease_client_key(&client, &key(&other, 9)).unwrap();
+        drop(lease);
+        assert!(client.tor.has_key(&other));
+        let busy = shared
+            .lease_client_key(&client, &key(&other, 1))
+            .err()
+            .unwrap();
+        assert_eq!(busy.kind(), ErrorKind::OnionKeyInUse);
+
+        // Taken back from the session while a handle holds it, it stays
+        // until that handle's connection is made.
+        let lease = shared.lease_client_key(&client, &key(&one, 7)).unwrap();
+        session.add_client_key(key(&one, 7)).unwrap();
+        session.remove_client_key(&one).unwrap();
+        assert!(client.tor.has_key(&one));
+        drop(lease);
+        assert!(!client.tor.has_key(&one));
+        session.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
