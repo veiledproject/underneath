@@ -512,6 +512,9 @@ const REVISIONS: &[(&str, u32)] = &[
     ("onion::OnionKey::with_clients", 2),
     ("Net::exit_allowing", 2),
     ("Net::isolated", 2),
+    // 0.2.1: an admitted account may open the pipe for writing, and so
+    // may also create instances of it.
+    ("net::windows::named_pipe::ServerOptions::admit", 2),
 ];
 
 /// Folds a view's entries into one form for each path: an `impl` entry

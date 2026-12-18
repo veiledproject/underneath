@@ -19,11 +19,13 @@ const MOST_SUBAUTHORITIES: usize = 15;
 /// The largest identifier authority, which is six bytes.
 const LARGEST_AUTHORITY: u64 = (1 << 48) - 1;
 
-/// What an admitted account may do: read, write and read the pipe's
-/// attributes (`FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES`),
-/// but not `FILE_APPEND_DATA`, which on a pipe is the right to create
-/// instances of it, so no admitted client can take its name.
-const CLIENT_RIGHTS: &str = "0x12018b";
+/// What an admitted account may do: `FILE_GENERIC_READ | FILE_GENERIC_WRITE`,
+/// what a client asks for when it opens the pipe with `GENERIC_READ` and
+/// `GENERIC_WRITE`, as nearly every client does. On a pipe,
+/// `FILE_APPEND_DATA` in `FILE_GENERIC_WRITE` is also the right to create
+/// instances of it, and a client opening for writing cannot be admitted
+/// without it.
+const CLIENT_RIGHTS: &str = "0x12019f";
 
 /// Returns `text` if it is a SID in its canonical text form: `S-1-`, an
 /// identifier authority, and one to fifteen subauthorities, each a decimal
@@ -218,13 +220,26 @@ mod tests {
         let list = access_list(&["S-1-5-21-1-2-3-1001"]).unwrap();
         assert_eq!(
             list,
-            "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x12018b;;;S-1-5-21-1-2-3-1001)"
+            "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x12019f;;;S-1-5-21-1-2-3-1001)"
         );
         assert_eq!(access_list(&[]), None);
         assert_eq!(access_list(&["S-1-5-18", "WD"]), None);
         let many = vec!["S-1-5-18"; MOST_ACCOUNTS + 1];
         assert_eq!(access_list(&many), None);
         assert!(access_list(&many[..MOST_ACCOUNTS]).is_some());
+    }
+
+    #[test]
+    fn an_admitted_account_has_what_a_client_opening_for_writing_asks() {
+        // What GENERIC_READ and GENERIC_WRITE map to for a file or pipe:
+        // FILE_GENERIC_READ and FILE_GENERIC_WRITE, from winnt.h.
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+        let granted = CLIENT_RIGHTS
+            .strip_prefix("0x")
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .unwrap();
+        assert_eq!(granted, FILE_GENERIC_READ | FILE_GENERIC_WRITE);
     }
 
     /// Writes `TOKEN_USER` for `sid` at `offset` into a buffer whose

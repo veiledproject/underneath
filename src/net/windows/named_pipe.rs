@@ -542,8 +542,11 @@ impl ServerOptions {
     /// accounts named, the pipe's owner (this process's account) and the
     /// system may open it, and no one logged on over the network.
     ///
-    /// An admitted account may read and write, but not create instances of
-    /// the pipe, so it cannot take the pipe's name. Naming the same account
+    /// An admitted account may open the pipe for reading and writing, as any
+    /// client does. Windows ties writing to a pipe to the right to create
+    /// instances of it, so an admitted account can also create instances,
+    /// and a client may then connect to one of them in place of this
+    /// server: admit only accounts trusted as the server is. Naming the same account
     /// again changes nothing. At most 64 accounts can be named;
     /// [`ServerOptions::create`] fails with more. See
     /// [`NamedPipeServer::connect`] for a client that connects before the
