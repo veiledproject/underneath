@@ -29,6 +29,7 @@ use tor_llcrypto::pk::curve25519::StaticSecret;
 use tor_netdir::DirEvent;
 use tor_netdir::Timeliness;
 use tor_netdoc::doc::netstatus::ProtoStatuses;
+use tor_proto::client::stream::{IpVersionPreference, StreamParameters};
 use tor_rtcompat::{CompoundRuntime, PreferredRuntime};
 
 pub(crate) use listen::{
@@ -526,15 +527,7 @@ impl Tor {
         version: IpVersion,
     ) -> Result<Vec<IpAddr>, Error> {
         let mut prefs = self.prefs(isolation);
-        match version {
-            IpVersion::Any => {}
-            IpVersion::V4 => {
-                prefs.ipv4_only();
-            }
-            IpVersion::V6 => {
-                prefs.ipv6_only();
-            }
-        }
+        version.limit(&mut prefs);
         self.unless_ended(async {
             self.client
                 .resolve_with_prefs(host, &prefs)
@@ -617,13 +610,16 @@ impl Tor {
         isolation: &str,
         host: &str,
         port: u16,
+        version: IpVersion,
     ) -> Result<Stream, Error> {
         if crate::net::names_onion(host) {
             return self.connect_onion(isolation, host, port).await;
         }
         let target =
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
-        self.open(target, &self.prefs(isolation)).await
+        let mut prefs = self.prefs(isolation);
+        version.limit(&mut prefs);
+        self.open(target, &prefs).await
     }
 
     /// Connects to `address` through Tor, on a circuit of `isolation` whose
@@ -704,6 +700,7 @@ impl Tor {
         isolation: &str,
         host: &str,
         port: u16,
+        version: IpVersion,
     ) -> Result<Stream, Error> {
         if crate::net::names_onion(host) {
             return self.connect_onion(isolation, host, port).await;
@@ -717,15 +714,17 @@ impl Tor {
                 .await;
         }
         let name = host.to_ascii_lowercase();
-        let leading = Leading::Name(&name, port);
-        let ports = [target_port(false, port)];
-        match self
+        let leading = Leading::Name(&name, port, version);
+        let ports = [target_port(version == IpVersion::V6, port)];
+        if let Some(stream) = self
             .keeping(isolation, Toward::Name(name.clone()), &leading, &ports)
             .await?
         {
-            Some(stream) => stream,
-            None => self.open(target, &self.prefs(isolation)).await,
+            return stream;
         }
+        let mut prefs = self.prefs(isolation);
+        version.limit(&mut prefs);
+        self.open(target, &prefs).await
     }
 
     /// Opens a stream to `leading` on the circuit kept for `isolation` and
@@ -1323,7 +1322,35 @@ pub(crate) fn read_bridge(
 /// port, which the exit relay looks up.
 enum Leading<'a> {
     Address(SocketAddr),
-    Name(&'a str, u16),
+    /// A name for the exit relay to look up, its port, and the IP version
+    /// the stream asks for.
+    Name(&'a str, u16, IpVersion),
+}
+
+impl IpVersion {
+    /// Limits `prefs` to this version: the exit relay chosen must reach
+    /// it, and is asked for it alone.
+    fn limit(self, prefs: &mut StreamPrefs) {
+        match self {
+            Self::Any => {}
+            Self::V4 => {
+                prefs.ipv4_only();
+            }
+            Self::V6 => {
+                prefs.ipv6_only();
+            }
+        }
+    }
+
+    /// Returns the preference a stream's `BEGIN` states for this version,
+    /// or none for any.
+    fn preference(self) -> Option<IpVersionPreference> {
+        match self {
+            Self::Any => None,
+            Self::V4 => Some(IpVersionPreference::Ipv4Only),
+            Self::V6 => Some(IpVersionPreference::Ipv6Only),
+        }
+    }
 }
 
 /// Returns the port a circuit's exit relay must allow, for IPv6 or IPv4.
@@ -1354,9 +1381,17 @@ async fn begin(
         }
         // A name that is an address is led here as the address, so this
         // is a name for the exit relay to look up.
-        Leading::Name(name, port) => ((*name).to_owned(), *port),
+        Leading::Name(name, port, _) => ((*name).to_owned(), *port),
     };
-    let opening = tunnel.begin_stream(&host, port, None);
+    let parameters = match leading {
+        Leading::Name(_, _, version) => version.preference().map(|preference| {
+            let mut parameters = StreamParameters::new();
+            parameters.ip_version(preference);
+            parameters
+        }),
+        Leading::Address(_) => None,
+    };
+    let opening = tunnel.begin_stream(&host, port, parameters);
     match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
         Ok(Ok(stream)) => Ok(ending::stream(stream)),
         Ok(Err(error)) => Err(Some(error.kind())),
@@ -1377,6 +1412,21 @@ pub(crate) fn is_onion_address(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_asks_for_itself_alone() {
+        assert_eq!(IpVersion::Any.preference(), None);
+        assert_eq!(
+            IpVersion::V4.preference(),
+            Some(IpVersionPreference::Ipv4Only)
+        );
+        assert_eq!(
+            IpVersion::V6.preference(),
+            Some(IpVersionPreference::Ipv6Only)
+        );
+        assert_eq!(target_port(true, 443), TargetPort::ipv6(443));
+        assert_eq!(target_port(false, 443), TargetPort::ipv4(443));
+    }
 
     #[test]
     fn the_fallback_relays_are_public_tor_relays() {

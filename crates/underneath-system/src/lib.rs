@@ -25,10 +25,12 @@
 //! - **Memory is the crate's own.** A call writes only into a buffer of a
 //!   fixed size that the crate holds on the stack, and is told that size.
 //!   No pointer comes from the caller, and none is kept.
-//! - **Outputs are checked after a call.** The status is checked first;
-//!   then every length the system reports is held to the buffer, every
-//!   number to its sane range, and every text to its expected shape. What
-//!   fails any check is given back as `None`, never in part.
+//! - **Outputs are untrusted input.** What a call gives back, its status
+//!   included, is checked as text from a stranger would be before any
+//!   other code sees it: every length held to the buffer, every count and
+//!   size to its sane range with checked arithmetic, every text to its
+//!   expected form and encoding, every structure field by field. What
+//!   fails any check is given back as `None` or an error, never in part.
 //! - **One unsafe operation per block**, each allowed by an `expect` that
 //!   says what it is for, with a `SAFETY` comment. No `extern` block, no
 //!   global state, and nothing but these calls.

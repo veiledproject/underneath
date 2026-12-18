@@ -18,6 +18,9 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Changed
 
+- A connection by name through a handle of `Net::with_ip_version` goes
+  to an exit relay that reaches that version, and asks it for that
+  version alone, as lookups through such a handle already did.
 - `Session::forget_name` returns whether addresses were given for the
   name, as `HashMap::remove` says whether it removed anything. This
   breaks code that relies on it returning `()`, such as a function

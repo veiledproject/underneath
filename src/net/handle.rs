@@ -235,19 +235,22 @@ impl Net {
     }
 
     /// Returns a handle on the same session whose lookups return only
-    /// addresses of `version`: those through Tor, and those the session
-    /// knows of a name, from its address book or hosts file.
+    /// addresses of `version`, and whose connections by name reach only
+    /// addresses of `version`.
     ///
-    /// The exit relay that looks a name up is not chosen for the version,
-    /// and Tor's request to look a name up names no version: whatever the
-    /// exit relay answers, the addresses of other versions are dropped. For
-    /// a name the session knows, or an exit relay answers, with none of
-    /// that version, [`names::lookup`](crate::names::lookup) gives an empty
-    /// list, while [`lookup_host`](crate::net::lookup_host) and a
-    /// connection by name fail as for a name with no addresses. An address written
-    /// as such is returned as it is, as `lookup_host` returns it.
-    /// Connections are not limited: a connection to a name goes to
-    /// whichever address the exit relay connects to.
+    /// Lookups give those through Tor, and those the session knows of a
+    /// name, from its address book or hosts file. Whatever an exit relay
+    /// answers, the addresses of other versions are dropped. For a name the
+    /// session knows, or an exit relay answers, with none of that version,
+    /// [`names::lookup`](crate::names::lookup) gives an empty list, while
+    /// [`lookup_host`](crate::net::lookup_host) fails as for a name with no
+    /// addresses. An address written as such is returned as it is, as
+    /// `lookup_host` returns it.
+    ///
+    /// A connection by name through Tor goes to an exit relay that can
+    /// reach `version`, and asks it to connect to an address of that
+    /// version alone; it fails if the name has none. A connection to an
+    /// address is made to that address, whatever its version.
     #[must_use]
     pub fn with_ip_version(&self, version: IpVersion) -> Self {
         Self {

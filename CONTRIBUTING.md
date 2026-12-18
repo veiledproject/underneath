@@ -342,8 +342,10 @@ version. After a release, start the next entry in `CHANGELOG.md` under
   failure is impossible and a comment explains why.
 - Comments explain why. No `unsafe` in the crate, which forbids it. A system
   call that needs it goes in `underneath-system`, one operation to a block,
-  with its inputs checked before the call and its outputs after it, and is
-  added to the reviewed list in `xtask/src/system.rs`.
+  with its inputs checked before the call, and is added to the reviewed
+  list in `xtask/src/system.rs`. What the call gives back is untrusted
+  input: its lengths, counts, sizes, text and fields are checked, with
+  checked arithmetic, before any other code sees them.
 - Tests pass with no network access.
 - Documentation describes what exists.
 - A change that a user of the last release would notice adds a line to

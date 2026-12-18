@@ -128,7 +128,8 @@ impl Client {
     ///
     /// The exit relay looks the name up for the stream, or Tor finds the
     /// onion service the name refers to. The name is never looked up on
-    /// this machine.
+    /// this machine. With a `version` other than any, the exit relay is
+    /// chosen to reach it and asked for it alone.
     ///
     /// # Errors
     ///
@@ -139,8 +140,9 @@ impl Client {
         isolation: &str,
         host: &str,
         port: u16,
+        version: IpVersion,
     ) -> Result<Stream, Error> {
-        self.tor.connect_host(isolation, host, port).await
+        self.tor.connect_host(isolation, host, port, version).await
     }
 
     /// Connects to `address` through Tor like [`Client::connect`], but on a
@@ -214,8 +216,11 @@ impl Client {
         isolation: &str,
         host: &str,
         port: u16,
+        version: IpVersion,
     ) -> Result<Stream, Error> {
-        self.tor.connect_host_keeping(isolation, host, port).await
+        self.tor
+            .connect_host_keeping(isolation, host, port, version)
+            .await
     }
 
     /// Puts the next streams and lookups on circuits apart from those any

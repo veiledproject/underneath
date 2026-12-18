@@ -122,9 +122,15 @@ impl TorTarget {
                 Circuit::Keep => client.connect_keeping(isolation, *address).await,
             },
             Self::Host(host, port) => match &net.circuit {
-                Circuit::Keep => client.connect_host_keeping(isolation, host, *port).await,
+                Circuit::Keep => {
+                    client
+                        .connect_host_keeping(isolation, host, *port, net.version)
+                        .await
+                }
                 Circuit::Own | Circuit::WithPorts(_) | Circuit::Beside => {
-                    client.connect_host(isolation, host, *port).await
+                    client
+                        .connect_host(isolation, host, *port, net.version)
+                        .await
                 }
             },
         };
