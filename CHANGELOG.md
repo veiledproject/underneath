@@ -51,6 +51,10 @@ follows Underneath's pin, as the guide's Building section says.
 - `Event::Ready` says whether the client started from the kept state,
   `from_kept_state`, and how long the start took, `took`. Code that
   matches `Event::Ready` writes `Event::Ready { .. }`.
+- `runtime::Builder` never panics on what it is given: a thread name with
+  a NUL byte or longer than 1024 bytes, and 0 or more than 4096 worker
+  threads, make `build` fail with `InvalidInput`, and the number of
+  workers is never read from `TOKIO_WORKER_THREADS`.
 - `Session::forget_name` returns whether addresses were given for the
   name, as `HashMap::remove` says whether it removed anything. This
   breaks code that relies on it returning `()`, such as a function

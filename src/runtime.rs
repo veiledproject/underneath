@@ -274,7 +274,17 @@ where
 #[derive(Debug)]
 pub struct Builder {
     inner: tokio::runtime::Builder,
+    /// The worker threads asked for, if any; one for each core otherwise.
+    workers: Option<usize>,
+    /// What makes [`Builder::build`] fail, kept until it is called.
+    invalid: Option<&'static str>,
 }
+
+/// The longest name the runtime's threads are given, in bytes.
+const LONGEST_THREAD_NAME: usize = 1024;
+
+/// The most worker threads a runtime is built with.
+const MOST_WORKERS: usize = 4096;
 
 impl Builder {
     /// Returns a builder for a runtime with worker threads, which run tasks
@@ -282,6 +292,8 @@ impl Builder {
     pub fn new_multi_thread() -> Builder {
         Builder {
             inner: tokio::runtime::Builder::new_multi_thread(),
+            workers: None,
+            invalid: None,
         }
     }
 
@@ -292,44 +304,68 @@ impl Builder {
     pub fn new_current_thread() -> Builder {
         Builder {
             inner: tokio::runtime::Builder::new_current_thread(),
+            workers: None,
+            invalid: None,
         }
     }
 
     /// Sets the number of worker threads of a multi-threaded runtime. The
     /// default is one for each core. A current-thread runtime ignores it.
     ///
-    /// # Panics
-    ///
-    /// Panics if `val` is 0.
-    #[track_caller]
+    /// [`Builder::build`] fails for 0, or for more than 4096.
     pub fn worker_threads(&mut self, val: usize) -> &mut Self {
-        self.inner.worker_threads(val);
+        if (1..=MOST_WORKERS).contains(&val) {
+            self.workers = Some(val);
+        } else {
+            self.invalid = Some("a runtime needs from 1 to 4096 worker threads");
+        }
         self
     }
 
-    /// Sets the name of the threads the runtime starts. A name with a NUL
-    /// byte makes [`Builder::build`] panic, as the standard library refuses
-    /// it.
+    /// Sets the name of the threads the runtime starts.
+    ///
+    /// [`Builder::build`] fails for a name with a NUL byte, which the
+    /// standard library refuses, or one longer than 1024 bytes.
     pub fn thread_name(&mut self, val: impl Into<String>) -> &mut Self {
-        self.inner.thread_name(val);
+        let name = val.into();
+        if name.len() > LONGEST_THREAD_NAME || name.contains('\0') {
+            self.invalid = Some("a thread name holds a NUL byte or is longer than 1024 bytes");
+        } else {
+            self.inner.thread_name(name);
+        }
         self
     }
 
     /// Builds the runtime.
     ///
+    /// The number of workers is the one set, or one for each core; it is
+    /// never taken from the environment, so `TOKIO_WORKER_THREADS` has no
+    /// effect.
+    ///
     /// # Errors
     ///
-    /// Returns an error from the system as it sets up the runtime, such as
-    /// one for its I/O driver or its first thread.
+    /// Returns `io::ErrorKind::InvalidInput` for a value set before that
+    /// [`Builder::worker_threads`] or [`Builder::thread_name`] refuses, and
+    /// an error from the system as it sets up the runtime, such as one for
+    /// its I/O driver or its first thread.
     ///
     /// # Panics
     ///
-    /// Panics, as tokio's does, if the thread name holds a NUL byte, if the
-    /// number of workers comes from `TOKIO_WORKER_THREADS` and that is 0 or
-    /// not a number, or if the system refuses a thread the runtime starts
-    /// later, as it needs one.
+    /// Panics, as tokio's does, if the system refuses a thread the runtime
+    /// starts later, as it needs one.
     pub fn build(&mut self) -> std::io::Result<Runtime> {
-        let inner = self.inner.enable_io().enable_time().build()?;
+        if let Some(why) = self.invalid {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+        }
+        let workers = self.workers.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        });
+        let inner = self
+            .inner
+            .worker_threads(workers)
+            .enable_io()
+            .enable_time()
+            .build()?;
         let handle = Handle {
             inner: inner.handle().clone(),
         };
@@ -403,6 +439,24 @@ impl std::error::Error for JoinError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_builder_refuses_what_would_panic_with_an_error() {
+        let refused = |builder: &mut Builder| {
+            let error = builder.build().err().map(|error| error.kind());
+            assert_eq!(error, Some(std::io::ErrorKind::InvalidInput));
+        };
+        refused(Builder::new_multi_thread().thread_name("a\0b"));
+        refused(Builder::new_multi_thread().thread_name("x".repeat(LONGEST_THREAD_NAME + 1)));
+        refused(Builder::new_multi_thread().worker_threads(0));
+        refused(Builder::new_current_thread().worker_threads(usize::MAX));
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("x".repeat(LONGEST_THREAD_NAME))
+            .build()
+            .unwrap();
+        assert_eq!(runtime.block_on(async { 7 }), 7);
+    }
 
     #[test]
     fn a_spawned_task_gives_its_output_to_its_handle() {
