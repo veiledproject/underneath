@@ -56,7 +56,7 @@ pub(crate) fn notes(workspace: &Path, version: &str) -> Result<(), String> {
 /// A file the package leaves out, or a dependency Cargo rewrites as it
 /// packages, fails here rather than on crates.io. The lock file's
 /// versions are used throughout.
-pub(crate) fn package(workspace: &Path) -> Result<(), String> {
+pub(crate) fn package(workspace: &Path, keep: Option<&Path>) -> Result<(), String> {
     // Unpacked outside the repository, where Cargo would take the crates
     // for members of its workspace; built into the repository's target
     // folder, which keeps the build between runs.
@@ -67,30 +67,7 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
     let target = packaged.join("target");
     let lock = workspace.join("Cargo.lock");
 
-    // The crate is packaged without a lock file: the companions it
-    // requires are not on crates.io until they are released, and the
-    // rehearsal gives it the unpacked companions instead.
-    for (name, _) in COMPANIONS {
-        crate::run(
-            crate::cargo()
-                .args(["package", "--package", name, "--no-verify", "--allow-dirty"])
-                .arg("--target-dir")
-                .arg(&packaged),
-        )?;
-    }
-    crate::run(
-        crate::cargo()
-            .args([
-                "package",
-                "--package",
-                "underneath",
-                "--no-verify",
-                "--allow-dirty",
-            ])
-            .arg("--exclude-lockfile")
-            .arg("--target-dir")
-            .arg(&packaged),
-    )?;
+    pack(&packaged)?;
     let version = version_of(&read(workspace, "Cargo.toml")?)
         .ok_or("Cargo.toml has no version in [package]")?;
     let unpacked = out.join("unpacked");
@@ -180,8 +157,114 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
             .env("CARGO_TARGET_DIR", &target),
     )?;
     let _ = fs::remove_dir_all(&out);
+    if let Some(keep) = keep {
+        keep_crates(&packaged.join("package"), &version, keep)?;
+    }
     eprintln!("package: the crates build, test and document as crates.io receives them");
     Ok(())
+}
+
+/// The crates, in the order they are published.
+fn crate_names() -> impl Iterator<Item = &'static str> {
+    COMPANIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(["underneath"])
+}
+
+/// Packages the crate and its companions into `target`'s `package`
+/// folder, in one call, as `cargo publish` packages them: the crate with
+/// its lock file, against its companions as they are packaged here.
+///
+/// The same commit packaged with the same toolchain gives the same bytes,
+/// which is what lets a release publish exactly the crates its pipeline
+/// tested.
+fn pack(target: &Path) -> Result<(), String> {
+    let mut cargo = crate::cargo();
+    cargo.args(["package", "--locked", "--no-verify", "--allow-dirty"]);
+    for name in crate_names() {
+        cargo.args(["--package", name]);
+    }
+    crate::run(cargo.arg("--target-dir").arg(target))
+}
+
+/// The name of each crate's file at `version`.
+fn crate_files(version: &str) -> Vec<String> {
+    crate_names()
+        .map(|name| format!("{name}-{version}.crate"))
+        .collect()
+}
+
+/// Copies the crates packaged in `packaged` into `keep`, with
+/// `SHA256SUMS`, the SHA-256 of each, as `sha256sum` writes it.
+fn keep_crates(packaged: &Path, version: &str, keep: &Path) -> Result<(), String> {
+    fs::create_dir_all(keep).map_err(|error| format!("{}: {error}", keep.display()))?;
+    let mut sums = String::new();
+    for file in crate_files(version) {
+        copy(&packaged.join(&file), &keep.join(&file))?;
+        sums.push_str(&format!("{}  {file}\n", sha256(&keep.join(&file))?));
+    }
+    write(&keep.join(SUMS), &sums)
+}
+
+/// The file that lists the kept crates' SHA-256.
+const SUMS: &str = "SHA256SUMS";
+
+/// `cargo xtask package-match <folder>`: packages the crates again, as
+/// `cargo publish` will, and fails unless each is byte for byte the one
+/// in `folder` that the pipeline tested, and `folder`'s files match its
+/// `SHA256SUMS`.
+pub(crate) fn package_match(workspace: &Path, folder: &Path) -> Result<(), String> {
+    let version = version_of(&read(workspace, "Cargo.toml")?)
+        .ok_or("Cargo.toml has no version in [package]")?;
+    let listed = fs::read_to_string(folder.join(SUMS))
+        .map_err(|error| format!("{}: {error}", folder.join(SUMS).display()))?;
+    let target = std::env::temp_dir().join("underneath-package-match");
+    let _ = fs::remove_dir_all(&target);
+    pack(&target)?;
+    let mut problems = Vec::new();
+    for file in crate_files(&version) {
+        let tested = listed
+            .lines()
+            .find_map(|line| line.strip_suffix(&format!("  {file}")))
+            .map(str::to_owned);
+        let kept = sha256(&folder.join(&file)).ok();
+        let now = sha256(&target.join("package").join(&file))?;
+        match (tested, kept) {
+            (Some(tested), Some(kept)) if tested == kept && kept == now => {}
+            (Some(tested), Some(kept)) if tested != kept => {
+                problems.push(format!("{file} is not the file SHA256SUMS lists"));
+            }
+            (Some(_), Some(_)) => {
+                problems.push(format!("{file} packaged now differs from the one tested"));
+            }
+            _ => problems.push(format!("{file} was not tested")),
+        }
+    }
+    let _ = fs::remove_dir_all(&target);
+    if problems.is_empty() {
+        eprintln!("package-match: the crates are byte for byte the ones tested");
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Returns the SHA-256 of the file at `path`, in hexadecimal, from the
+/// system's own tool.
+fn sha256(path: &Path) -> Result<String, String> {
+    let tools: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
+    for (tool, args) in tools {
+        if let Ok(output) = Command::new(tool).args(args).arg(path).output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(sum) = text.split_whitespace().next() {
+                return Ok(sum.to_owned());
+            }
+        }
+    }
+    Err(format!("{}: no SHA-256 tool answered", path.display()))
 }
 
 /// Returns what keeps `tag` from being released, given the crate's

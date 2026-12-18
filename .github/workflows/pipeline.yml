@@ -1,0 +1,214 @@
+# Every check that needs no network beyond downloads, once: called by
+# `ci.yml` on every push, pull request and night, and by `release.yml` when
+# main has no tested run of the tagged commit to promote. `kind` sets its
+# scope:
+#
+# - `commit`: caches restored, and saved by main alone, so a branch or a
+#   pull request never plants a cache that main then trusts;
+# - `release`: no cache at all, so nothing a branch left can reach crates.io.
+#
+# The phases are jobs, all in parallel, with nothing done twice: what can
+# differ between systems on each of the six runners; what is the same
+# everywhere, once; Linux with musl on both architectures; Windows with
+# MinGW; the lab on a private Tor network; Linux on armv7, ppc64le and
+# s390x under QEMU; and the three crates packaged as `cargo publish`
+# packages them, rehearsed, and kept as the run's artifact `crates`, which
+# a release publishes byte for byte. The live proof reaches the Tor
+# network, so it is a workflow of its own.
+name: pipeline
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: "commit or release"
+        type: string
+        required: true
+
+permissions:
+  contents: read # to check out the repository
+
+env:
+  CARGO_TERM_COLOR: always
+  # Line tables are all a failing test's backtrace needs. Full debug
+  # information would make every build, and every cache, several times
+  # larger. The container checks pass these on.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # A build that starts from a cache gains nothing from incremental
+  # compilation, whose files would only fill the cache.
+  CARGO_INCREMENTAL: 0
+  # Whether this run restores caches, and whether it saves them.
+  RESTORE: ${{ inputs.kind == 'commit' }}
+  SAVE: ${{ inputs.kind == 'commit' && github.ref == 'refs/heads/main' }}
+
+# Every step in bash, on Windows too: PowerShell expands no wildcard, and a
+# failing command passes there when a later one in the step succeeds.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What can differ from one system to another: clippy, the documentation
+  # and the tests, with and without the optional features, which hold code
+  # of their own for each system.
+  platform:
+    name: ci (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      # The newest image of each system, named rather than `-latest`, so a
+      # move to another release of a system is a change of its own here.
+      # Each system on x86_64 and arm64: every platform a binding ships for
+      # is tested here first.
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - macos-26
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      # Actions are pinned by commit, because a tag can be moved to other
+      # code. The token is not kept in the checkout, where any dependency's
+      # build script could read it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The dependencies' builds, kept by the lock file and the toolchain.
+      # A failed run on main saves what it built too.
+      - if: env.RESTORE == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ env.SAVE }}
+          cache-on-failure: true
+      - run: cargo xtask ci platform
+
+  # What is the same on every system, run once: the formatting, clippy for
+  # the release profile, the oldest Rust, the documentation without the
+  # default features, the boundaries, the standalone programs, cargo-deny,
+  # the network audit, the interface catalogue and the mirror of tokio::net.
+  shared:
+    name: ci (shared checks)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The oldest Rust the crate supports, as Cargo.toml's rust-version
+      # names it, which `cargo xtask ci` also builds with.
+      - name: Install the oldest supported Rust
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          rustup toolchain install "$oldest" --profile minimal
+      # The release of cargo-deny that this release of the action names, so
+      # Dependabot's update of the action moves it.
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny
+      # The oldest Rust and the mirror build in target folders of their own,
+      # which the cache keeps beside the main one.
+      - if: env.RESTORE == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            . -> target/oldest-rust
+            . -> target/mirror
+          save-if: ${{ env.SAVE }}
+          cache-on-failure: true
+      - run: cargo xtask ci shared
+
+  # The container checks: Linux with musl in Alpine on each architecture's
+  # own runner; Windows built and linted with MinGW-w64, its tests run under
+  # Wine on x86_64; the lab, Underneath on a private Tor network of C Tor,
+  # each scenario traced for leaks; and Linux on armv7, ppc64le and s390x,
+  # whose tests run under QEMU. No container reaches the network but to
+  # build its image and download crates.
+  containers:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "musl (ubuntu-26.04)", runner: ubuntu-26.04, check: musl, key: musl }
+          - { name: "musl (ubuntu-26.04-arm)", runner: ubuntu-26.04-arm, check: musl, key: musl }
+          - { name: "Windows build with MinGW", runner: ubuntu-26.04, check: mingw, key: mingw }
+          - { name: "Lab on a private Tor network", runner: ubuntu-26.04, check: lab, key: lab }
+          - { name: "emulated (armv7)", runner: ubuntu-26.04, check: "emulated armv7-unknown-linux-gnueabihf", key: emulated-armv7 }
+          - { name: "emulated (ppc64le)", runner: ubuntu-26.04, check: "emulated powerpc64le-unknown-linux-gnu", key: emulated-ppc64le }
+          - { name: "emulated (s390x)", runner: ubuntu-26.04, check: "emulated s390x-unknown-linux-gnu", key: emulated-s390x }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The container's downloads and builds, in a folder the cache keeps,
+      # by the toolchain and the images, then the lock file. A cache of
+      # another toolchain or image is not restored, since its builds were
+      # made with other compilers and libraries.
+      - if: env.RESTORE == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: ${{ matrix.key }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.key }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-
+      # Docker Hub has refused the runners' pulls: take its images from
+      # Google's mirror first.
+      - uses: $/.github/actions/docker-mirror
+      # The check's name and target come from the matrix above, as words
+      # of a fixed list, never from anything a push supplies; split into
+      # those words on purpose.
+      - run: |
+          # shellcheck disable=SC2086
+          cargo xtask $CHECK
+        env:
+          CHECK: ${{ matrix.check }}
+          UNDERNEATH_CONTAINER_CACHE: ${{ runner.temp }}/container-cache
+      # The container writes as root, and some crates' files are readable by
+      # their owner alone: the runner's user takes the folder back to save
+      # it. A cache that is not saved is only a slower next run.
+      - if: env.SAVE == 'true'
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/container-cache"
+      - if: env.SAVE == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/container-cache
+            !${{ runner.temp }}/container-cache/*/registry/src
+          key: ${{ matrix.key }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+
+  # The three crates packaged in one call, as `cargo publish` packages them,
+  # unpacked and built, tested and documented against each other, with a
+  # program that depends on them. The `.crate` files and their SHA-256 are
+  # the artifact a release publishes, after checking that packaging the
+  # tag again gives the same bytes.
+  package:
+    name: The crates as crates.io receives them
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: env.RESTORE == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+          key: package
+          save-if: ${{ env.SAVE }}
+          cache-on-failure: true
+      - run: cargo xtask package --keep "$RUNNER_TEMP/crates"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: ${{ runner.temp }}/crates
+          if-no-files-found: error
+          retention-days: ${{ inputs.kind == 'release' && 90 || 14 }}

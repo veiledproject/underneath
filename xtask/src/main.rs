@@ -86,10 +86,15 @@ Tasks:
                   container, and, where Docker is of x86_64 itself, run the crate's
                   tests under Wine; elsewhere they are built only (needs Docker;
                   Wine is not Windows)
-  package         Package both crates as crates.io receives them, unpack them, and
+  package [--keep <folder>]
+                  Package the three crates as cargo publish does, unpack them, and
                   build, test and document the unpacked crate against the unpacked
-                  companion, with a program that uses it (needs no network beyond what
-                  cargo resolves)
+                  companions, with a program that uses it; with --keep, put the
+                  .crate files and their SHA256SUMS in the folder (needs no network
+                  beyond what cargo resolves)
+  package-match <folder>
+                  Package the crates again and fail unless each is byte for byte the
+                  .crate file in the folder that SHA256SUMS lists
   release-check <tag>
                   Fail unless the tag can be released: v and the crate's version, the
                   companion at that version and required at exactly it, neither
@@ -270,7 +275,17 @@ fn main() -> ExitCode {
         Some("linux") => linux::linux_tests(&workspace()),
         Some("musl") => linux::musl(&workspace()),
         Some("emulated") => linux::emulated(&workspace(), std::env::args().nth(2).as_deref()),
-        Some("package") => release::package(&workspace()),
+        Some("package") => match (std::env::args().nth(2).as_deref(), std::env::args().nth(3)) {
+            (None, _) => release::package(&workspace(), None),
+            (Some("--keep"), Some(folder)) => {
+                release::package(&workspace(), Some(Path::new(&folder)))
+            }
+            _ => Err("package takes nothing, or --keep and a folder".to_owned()),
+        },
+        Some("package-match") => match std::env::args().nth(2) {
+            Some(folder) => release::package_match(&workspace(), Path::new(&folder)),
+            None => Err("package-match needs the folder of the tested crates".to_owned()),
+        },
         Some("release-check") => match std::env::args().nth(2) {
             Some(tag) => release::check(&workspace(), &tag),
             None => Err("release-check needs a tag, such as v0.1.0".to_owned()),

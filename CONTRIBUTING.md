@@ -78,7 +78,8 @@ installed, and it fetches the advisory database.
 | `cargo xtask musl` | Runs every offline test of the workspace, with every feature and SQLite compiled in, on Linux with musl in an Alpine container with no network, on the machine's own architecture. | Docker |
 | `cargo xtask emulated [target]` | Builds the crate's tests, with SQLite compiled in, for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. It skips the tests listed in `xtask/src/linux.rs`, each by its full path and for a gap of QEMU's user mode, and a unit test of xtask fails when one of them no longer names a test. s390x is big-endian. Emulation is several times slower; GitHub runs it nightly and before every release. | Docker |
 | `cargo xtask linux` | Runs every offline test of the workspace, with every feature, on Linux in the crate's container, which has no network access, so what is Linux's own (abstract Unix names, Multipath TCP, binding to a device) runs on any machine. | Docker |
-| `cargo xtask package` | Packages the three crates as crates.io receives them, unpacks them in a temporary folder, and runs the unpacked crate's unit tests, documentation examples and documentation build against the unpacked companions, then a small program that depends on it. A file the package leaves out, or a dependency Cargo rewrites as it packages, fails here rather than on crates.io. | |
+| `cargo xtask package [--keep <folder>]` | Packages the three crates in one call, as `cargo publish` does, unpacks them in a temporary folder, and runs the unpacked crate's unit tests, documentation examples and documentation build against the unpacked companions, then a small program that depends on it. A file the package leaves out, or a dependency Cargo rewrites as it packages, fails here rather than on crates.io. With `--keep`, it puts the `.crate` files and their `SHA256SUMS` in the folder. | |
+| `cargo xtask package-match <folder>` | Packages the crates again and fails unless each is byte for byte the `.crate` file in the folder that its `SHA256SUMS` lists: the same commit, lock file and toolchain give the same bytes. The release runs it before publishing. | |
 | `cargo xtask release-check <tag>` | Fails unless the tag can be released: `v` and the crate's version, `underneath-macros` and `underneath-system` at the same version and each required at exactly it, no manifest keeping its crate from being published, and a changelog entry for the version with its date. | |
 | `cargo xtask release-notes <version>` | Prints the changelog's entry for the version, for the release's notes. | |
 | `cargo xtask lab [name]` | Runs the crate on a private Tor network of C Tor in its container, which has no network access, and traces each scenario as the proof does: a stream through an exit, a name looked up by the exit, the exit options keeping the exits they promise and a stream through an exit shut down, ended, peeked at and split, a kept state started from, discarded once shown broken and left alone when unread, a bridge alone, obfs4 with obfs4proxy as the only program started, onion services with their defences and proof of work and listened on again once their listener is gone, an address whose clients are replaced while a client holds a stream open, and one kept from being published and published again. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker |
@@ -129,25 +130,32 @@ names, pinned by digest: the plain one, and the Alpine one for musl.
 A scenario that names a public address fails if that address belongs to a
 relay, because a direct connection there would look like one of Tor's.
 
-**GitHub.** `.github/workflows/ci.yml` runs `cargo xtask ci platform` on
-Linux, macOS and Windows, each on x86_64 and arm64 and on the newest image
-GitHub offers, named rather than taken as `-latest`; `cargo xtask ci
-shared` once, on Linux; and `cargo xtask musl` and `cargo xtask mingw` on
-Linux. `emulated.yml` runs `cargo xtask emulated` for each of its
-targets nightly and on demand. The dependencies' builds are cached by the
-lock file and the toolchain, and only runs on `main` save, so a branch or
-pull request reads the cache and never evicts it. The container checks
-keep their downloads and builds in the folder that
-`UNDERNEATH_CONTAINER_CACHE` names, in place of Docker volumes, so that CI
-can cache them too; a cache made with another toolchain or image is not
-restored. CI builds with line tables only for debug information and
-without incremental compilation, which keeps builds and caches small. Before a container check,
+**GitHub.** `.github/workflows/pipeline.yml` holds every check that
+needs no network beyond downloads, as jobs that run side by side, with
+nothing done twice: `cargo xtask ci platform` on Linux, macOS and Windows,
+each on x86_64 and arm64 and on the newest image GitHub offers, named
+rather than taken as `-latest`; `cargo xtask ci shared` once, on Linux;
+`cargo xtask musl` on both Linux architectures; `cargo xtask mingw`; the
+lab; `cargo xtask emulated` for each of its targets; and
+`cargo xtask package --keep`, which packages the three crates as
+`cargo publish` does, rehearses them, and keeps the `.crate` files and
+their SHA-256 as the run's artifact `crates`. `ci.yml` runs it on every
+push to a branch, every pull request and every night, and on demand from
+the Actions tab; the release runs it only when `main` has no tested run
+of the tagged commit. The dependencies' builds are cached by the lock
+file and the toolchain, and only runs on `main` save, so a branch or pull
+request reads the cache and never evicts it; a release reads none. The
+container checks keep their downloads and builds in the folder that
+`UNDERNEATH_CONTAINER_CACHE` names, in place of Docker volumes, so that
+CI can cache them too; a cache made with another toolchain or image is
+not restored. CI builds with line tables only for debug information and
+without incremental compilation, which keeps builds and caches small, and
+runs every step in bash, Windows included. Before a container check,
 `.github/actions/docker-mirror` has the runner's Docker pull Docker Hub's
 images through Google's mirror, `mirror.gcr.io`, first; every image is
-pinned by digest, so it is the same image either way. `lab.yml` runs the lab on every push to a
-branch and every pull request. Both can also be run by hand from the
-Actions tab. `proof.yml` runs the live proof nightly
-and on demand, since the live Tor network sometimes fails on its own.
+pinned by digest, so it is the same image either way. `proof.yml` runs
+the live proof nightly, on demand and for each release, since the live
+Tor network sometimes fails on its own.
 Each action is pinned by commit rather than by tag, and the token is not
 left in the checkout, where a dependency's build script could read it.
 Dependabot (`.github/dependabot.yml`) proposes new actions, images and
@@ -180,24 +188,30 @@ create, move or delete a tag.
 2. Run `cargo xtask release-check vX.Y.Z` and `cargo xtask package`,
    commit, and push the commit to `main`, or merge it through a pull
    request. The release refuses a tag that is not on `main`.
-3. Tag that commit and push the tag:
+3. Once `ci.yml` has passed on that commit on `main`, tag it and push the
+   tag, so the release promotes that run's crates:
    `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
-The workflow then checks the tag again, and that it is on `main`; runs
-`ci.yml` on every system, the emulated tests, the lab and the live proof
-on the tagged commit, and `cargo xtask package`; publishes the three crates to
-crates.io, the companions first; makes a GitHub release with the changelog's entry as its notes;
-and starts the deployment of the site, underneath.dev, which reads the
-new release from crates.io. For that it takes a token that lasts an
-hour from the organization's GitHub App, which may only start the site's
-workflows; the `site` environment, also for `v*` tags alone, holds the
-app's private key. Without the key, the release skips the site and says
-so.
+The workflow then checks the tag again, and that it is on `main`; finds
+`main`'s successful `ci.yml` run of the tagged commit, whose crates were
+packaged and tested there, or runs the pipeline itself if there is none
+or its crates have expired; runs the live proof; packages the crates
+again and refuses to publish unless each is byte for byte the one tested
+(`cargo xtask package-match`); publishes the three crates to crates.io,
+the companions first; makes a GitHub release with the changelog's entry
+as its notes and the run the crates were tested in; and starts the
+deployment of the site, underneath.dev, which reads the new release from
+crates.io. For that it takes a token that lasts an hour from the
+organization's GitHub App, which may only start the site's workflows;
+the `site` environment, also for `v*` tags alone, holds the app's
+private key. Without the key, the release skips the site and says so.
 It publishes from the repository's `release` environment, which only `v*`
 tags may use, and only once a maintainer has approved the run there.
-No token is stored anywhere: crates.io trusts the workflow in that
-environment through trusted publishing, and issues it a token for each
-release that lasts thirty minutes.
+crates.io trusts the workflow in that environment through trusted
+publishing, and issues it a token for each release that lasts thirty
+minutes. A crate's first release, which crates.io cannot yet trust the
+workflow for, takes a token the maintainers store in the environment for
+it, and delete afterwards.
 
 A version on crates.io can never be replaced. If a check fails before
 publishing, fix it on `main`, delete the tag, and tag again. If publishing
