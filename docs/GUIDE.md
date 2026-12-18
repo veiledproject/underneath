@@ -627,7 +627,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   methods and those of `local`, such as `local::set_keepalive_probes`.
 
   `local::bind_to_interface` binds the socket to an interface by its
-  index, on Linux, Android and Apple's systems, and `local::set_mark`
+  index, which `local::interface_index` finds from the interface's name
+  without opening a socket, on Linux, Android and Apple's systems, and `local::set_mark`
   marks its packets for the system's routing rules, on Linux and Android.
   An application that installs routes through networks of its own uses
   them to keep Tor's connections on the machine's uplink. The function is
@@ -688,9 +689,12 @@ async fn connect(net: &Net) -> std::io::Result<()> {
 - **Circuit control per handle**, all optional: `net.isolated(isolation)`
   keeps a task's streams and lookups on circuits for its own key instead
   of the per-host ones, and never on the circuits the crate keeps for a
-  host, whatever the key. `net.with_ip_version(IpVersion::V6)` makes its lookups
-  return only IPv6 addresses: Tor's request names no version and the exit
-  relay is not chosen for one, so any other answer is dropped, and a name
+  host, whatever the key; a key longer than 255 bytes is held as its
+  digest. `net.fresh()` gives every connection and lookup a circuit of
+  its own, at the cost of building one each time.
+  `net.with_ip_version(IpVersion::V6)` makes its lookups return only IPv6
+  addresses, dropping any other answer, and its connections by name go
+  to an exit relay that reaches IPv6 and ask it for IPv6 alone; a name
   left with none fails as a name with no addresses does. An address
   written as such is returned as it is. `net.exit_allowing(&ports)`, with
   `net.sharing_exit()` for the later connections, keeps a server's later
@@ -698,6 +702,10 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   ports the server announces later. Only connections to an address use
   it: connections to a name take their own path, and without such an
   exit a connection takes the path it otherwise would.
+  `stream.connect_beside(address)` opens a second connection on exactly
+  the path an existing stream was opened on, through its exit, and fails
+  with `ExitRefused` if that exit refuses the port rather than choosing
+  another: FTP's passive data connections are its use.
   `net.keeping_exit()` keeps each host's connections, by name or by
   address, on the exit its first connection used, so a site sees one
   address for a client's requests. A path usually takes new connections
@@ -1027,6 +1035,16 @@ fn session() -> Result<Session, Box<dyn std::error::Error>> {
 }
 ```
 
+A key for part of the session can also be given to a handle alone:
+`net.with_client_key(key)` holds it in the client only while a
+connection to its service through that handle is being made, and takes
+it out after the last. The client holds one key per service, so another
+key in use meanwhile fails the connection with
+`ErrorKind::OnionKeyInUse`. An address that admits named clients pads
+the client entries of its descriptor to the next multiple of 16, or to
+the count `OnionKey::with_client_padding` sets, so the descriptor does
+not show how many clients it admits.
+
 An application that computes a service's ed25519 public key itself,
 without its secret key, gets the address from `onion::address_of_public_key`,
 or an `OnionAddr` to connect to from `OnionAddr::from_public_key`. Both
@@ -1171,6 +1189,9 @@ then it is left exactly as it is, and nothing is sealed over it. If a
 start from nothing fails too, for example with no route to the Tor
 network or a clock that is far off, nothing shows that the state was the
 problem, so blocking one start does not cost the guards.
+`Event::Ready` says whether the client started from the kept state, in
+`from_kept_state`, and how long the start took, in `took`, so an
+application can show or test whether its state is being kept.
 
 A session asked to keep its state that cannot do so on this run (with no
 folder for it, or a folder that is not private to the user or cannot be
@@ -1422,6 +1443,13 @@ application that leaves Underneath's crates out of its own checks trusts
 Underneath's for them, and follows its releases; one that wants its own
 view checks the whole graph, and can take the reasons Underneath gives in
 its `deny.toml` for each advisory it judged.
+
+An application that ships a prebuilt binary links the build machine's own
+liblzma, which the Tor client's directory downloads use, unless it is
+built with `LZMA_API_STATIC=1`, for example as `[env] LZMA_API_STATIC =
+"1"` in its `.cargo/config.toml`. Without it the binary needs the same
+liblzma on every machine it runs on. A program built on the machine that
+runs it needs nothing.
 
 In an application, the crate and its dependencies start two programs and
 no others: a pluggable transport the application names, and the system

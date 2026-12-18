@@ -262,12 +262,16 @@ const GROUPS: &[Group] = &[
     },
     Group {
         id: "circuits",
-        summary: "Which circuits and exits a connection uses: isolation, shared and kept exits, \
-                  exits by the ports they allow, and the IP version asked of an exit.",
+        summary: "Which circuits and exits a connection uses: isolation, a circuit per \
+                  connection, shared and kept exits, exits by the ports they allow, a connection \
+                  through a stream's own exit, and the IP version asked of an exit.",
         rust_only: false,
         feature: None,
         items: &[
             "Net::isolated",
+            "Net::fresh",
+            "net::TcpStream::connect_beside",
+            "net::blocking::TcpStream::connect_beside",
             "Net::sharing_exit",
             "Net::exit_allowing",
             "Net::keeping_exit",
@@ -323,6 +327,9 @@ const GROUPS: &[Group] = &[
             "onion::OnionKey::with_client",
             "onion::OnionKey::with_clients",
             "onion::OnionKey::without_clients",
+            "onion::OnionKey::with_client_padding",
+            "onion::OnionKey::client_padding",
+            "Net::with_client_key",
             "Config::client_key",
             "Config::client_keys",
             "Session::add_client_key",
@@ -403,8 +410,8 @@ const GROUPS: &[Group] = &[
     },
     Group {
         id: "local_sockets",
-        summary: "What only connections outside Tor have: keepalive, binding to an interface, \
-                  and Multipath TCP.",
+        summary: "What only connections outside Tor have: keepalive, an interface's index and \
+                  binding to it, and Multipath TCP.",
         rust_only: false,
         feature: None,
         items: &[
@@ -413,6 +420,7 @@ const GROUPS: &[Group] = &[
             "local::Keepalive::*",
             "local::set_keepalive_probes",
             "local::bind_to_interface",
+            "local::interface_index",
             "local::set_mark",
             "local::set_priority",
             "local::multipath_v4",
@@ -493,7 +501,18 @@ type View = BTreeMap<String, Form>;
 /// such change. Every other item is at revision 1. The revision is part
 /// of an item's digest, so a binding that recorded the digest before is
 /// told to review it.
-const REVISIONS: &[(&str, u32)] = &[];
+const REVISIONS: &[(&str, u32)] = &[
+    // 0.2.0: a connection by name asks the exit for the handle's version.
+    ("Net::with_ip_version", 2),
+    // 0.2.0: limits on what each takes, past which it fails.
+    ("Config::resolve", 2),
+    ("Session::resolve", 2),
+    ("Session::add_client_key", 2),
+    ("Session::set_onion_clients", 2),
+    ("onion::OnionKey::with_clients", 2),
+    ("Net::exit_allowing", 2),
+    ("Net::isolated", 2),
+];
 
 /// Folds a view's entries into one form for each path: an `impl` entry
 /// becomes a trait of its type.
@@ -1075,6 +1094,16 @@ fn document(views: &BTreeMap<&str, View>) -> Result<String, String> {
 
 /// Writes the file with `groups_given`, as [`document`] does.
 fn document_with(groups_given: &[Group], views: &BTreeMap<&str, View>) -> Result<String, String> {
+    document_revised(groups_given, views, REVISIONS)
+}
+
+/// Does what [`document_with`] does, with `revisions` in place of
+/// [`REVISIONS`].
+fn document_revised(
+    groups_given: &[Group],
+    views: &BTreeMap<&str, View>,
+    revisions: &[(&str, u32)],
+) -> Result<String, String> {
     let mut by_path: BTreeMap<&str, BTreeMap<&str, &Form>> = BTreeMap::new();
     for (system, view) in views {
         for (path, form) in view {
@@ -1083,7 +1112,7 @@ fn document_with(groups_given: &[Group], views: &BTreeMap<&str, View>) -> Result
     }
     let paths: BTreeSet<&str> = by_path.keys().copied().collect();
     let groups = grouped_by(groups_given, &paths)?;
-    for (path, _) in REVISIONS {
+    for (path, _) in revisions {
         if !paths.contains(path) {
             return Err(format!("REVISIONS names {path}, which is not an item"));
         }
@@ -1141,7 +1170,7 @@ fn document_with(groups_given: &[Group], views: &BTreeMap<&str, View>) -> Result
             format!("{{{}}}", each.join(", "))
         };
         let group = groups.get(path).copied().unwrap_or("");
-        let revision = REVISIONS
+        let revision = revisions
             .iter()
             .find(|(named, _)| named == path)
             .map_or(1, |(_, revision)| *revision);
@@ -1191,7 +1220,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        Entry, Group, digest, document_with, forms, grouped_by, is_kept_trait, is_rust_plumbing,
+        Entry, Group, digest, document_revised, forms, grouped_by, is_kept_trait, is_rust_plumbing,
         matches, parse_view, read_views,
     };
 
@@ -1322,13 +1351,13 @@ mod tests {
             feature: None,
             items: &["Session", "Session::*", "io::*"],
         }];
-        let written = document_with(&groups, &views).unwrap();
+        let written = document_revised(&groups, &views, &[]).unwrap();
         assert!(written.contains(
             "\"signature\": {\"linux\": \"fn(self) -> UnixStream\", \"macos\": \"fn(self) -> UnixStream\", \"windows\": \"fn(self) -> TcpStream\"}"
         ));
         assert_eq!(read_views(&written).unwrap(), views);
         assert_eq!(
-            document_with(&groups, &read_views(&written).unwrap()).unwrap(),
+            document_revised(&groups, &read_views(&written).unwrap(), &[]).unwrap(),
             written
         );
     }
