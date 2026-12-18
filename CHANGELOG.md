@@ -14,6 +14,18 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [0.2.1] - 2026-12-18
+
+### Fixed
+
+- An account that `ServerOptions::admit` names can open the pipe for
+  writing. It was given write access without the right to append, which
+  every client that opens a pipe with `GENERIC_WRITE` asks for, so only
+  the pipe's owner and the system could write to it. On a pipe that right
+  is also the right to create instances of it, so an admitted account
+  can now create instances too, and a client may connect to one in place
+  of the server: admit only accounts trusted as the server is.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
