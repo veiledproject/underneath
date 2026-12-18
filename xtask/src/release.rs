@@ -104,8 +104,11 @@ pub(crate) fn package(workspace: &Path) -> Result<(), String> {
             .join("package")
             .join(format!("{name}-{version}.crate"));
         crate::run(
+            // `-m` dates the files at extraction, so Cargo never takes a
+            // build of an earlier rehearsal, unpacked to the same folder,
+            // for one of these files.
             Command::new("tar")
-                .arg("-xzf")
+                .arg("-xmzf")
                 .arg(&archive)
                 .arg("-C")
                 .arg(&unpacked),
