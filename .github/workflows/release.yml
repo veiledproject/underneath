@@ -154,6 +154,9 @@ jobs:
   github-release:
     name: GitHub release
     needs: [find, publish]
+    # The pipeline job is skipped when main's run is promoted, and a skip
+    # carries down every chain of needs unless a job says otherwise.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -177,6 +180,7 @@ jobs:
   site:
     name: Rebuild the site
     needs: github-release
+    if: ${{ !cancelled() && needs.github-release.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     # Only release tags may use the environment. It holds the private key
