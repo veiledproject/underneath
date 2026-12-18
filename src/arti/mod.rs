@@ -569,19 +569,25 @@ impl Tor {
         } else {
             prefs.ipv4_only();
         }
-        self.open(target, &prefs).await
+        self.open(target, &prefs, true).await
     }
 
     /// Opens a stream to `target` as `prefs` say, unless the client ends
-    /// first.
-    async fn open(&self, target: TorAddr, prefs: &StreamPrefs) -> Result<Stream, Error> {
+    /// first. A stream through an exit relay keeps its circuit, for
+    /// [`Exit::connect`].
+    async fn open(
+        &self,
+        target: TorAddr,
+        prefs: &StreamPrefs,
+        through_exit: bool,
+    ) -> Result<Stream, Error> {
         self.unless_ended(async {
             let stream = self
                 .client
                 .connect_with_prefs(target, prefs)
                 .await
                 .map_err(|error| failure(error.kind()))?;
-            Ok(ending::stream(stream))
+            Ok(wrapped(stream, through_exit))
         })
         .await
     }
@@ -599,7 +605,7 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
         let mut prefs = self.prefs(isolation);
         prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
-        self.open(target, &prefs).await
+        self.open(target, &prefs, false).await
     }
 
     /// Connects to port `port` of `host` through Tor, on the circuit of
@@ -619,7 +625,7 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
-        self.open(target, &prefs).await
+        self.open(target, &prefs, true).await
     }
 
     /// Connects to `address` through Tor, on a circuit of `isolation` whose
@@ -724,7 +730,7 @@ impl Tor {
         }
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
-        self.open(target, &prefs).await
+        self.open(target, &prefs, true).await
     }
 
     /// Opens a stream to `leading` on the circuit kept for `isolation` and
@@ -1393,9 +1399,70 @@ async fn begin(
     };
     let opening = tunnel.begin_stream(&host, port, parameters);
     match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-        Ok(Ok(stream)) => Ok(ending::stream(stream)),
+        Ok(Ok(stream)) => Ok(wrapped(stream, true)),
         Ok(Err(error)) => Err(Some(error.kind())),
         Err(_) => Err(None),
+    }
+}
+
+/// Wraps Arti's `stream` as the crate's, keeping its circuit if it
+/// leaves `through_exit` relay.
+fn wrapped(stream: tor_proto::client::stream::DataStream, through_exit: bool) -> Stream {
+    let exit = stream
+        .client_stream_ctrl()
+        .filter(|_| through_exit)
+        .map(|ctrl| Exit(Mutex::new(Arc::clone(ctrl))));
+    let stream = ending::stream(stream);
+    if let Some(exit) = exit {
+        stream.left_through(exit);
+    }
+    stream
+}
+
+/// The circuit a stream through an exit relay was opened on. It does not
+/// keep the circuit open: once every stream on it is gone, so is it.
+///
+/// Behind a lock, which a panic poisons, so the stream that holds it stays
+/// unwind-safe as the crate's I/O types promise.
+pub(crate) struct Exit(Mutex<Arc<tor_proto::client::stream::ClientDataStreamCtrl>>);
+
+impl Exit {
+    /// Opens a stream to `address` on this circuit, through the same exit
+    /// relay, within Arti's time limit for a stream.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidAddress`] for an address an exit relay is never
+    /// asked for, of this machine or its network; [`ErrorKind::Closed`] if
+    /// the circuit has closed; [`ErrorKind::ExitRefused`] if the exit relay
+    /// refuses the port or the address; [`ErrorKind::TimedOut`] past the
+    /// limit; and what else the exit relay answers.
+    pub(crate) async fn connect(&self, address: SocketAddr) -> Result<Stream, Error> {
+        use tor_proto::client::stream::ClientStreamCtrl as _;
+        if crate::net::zone::zone_of(address) != crate::net::zone::Zone::Tor {
+            return Err(Error::new(ErrorKind::InvalidAddress));
+        }
+        let ctrl = Arc::clone(&locked(&self.0));
+        let tunnel = ctrl
+            .tunnel()
+            .filter(|tunnel| !tunnel.is_closed())
+            .ok_or_else(|| Error::new(ErrorKind::Closed))?;
+        let version = if address.is_ipv6() {
+            IpVersion::V6
+        } else {
+            IpVersion::V4
+        };
+        let mut parameters = StreamParameters::new();
+        if let Some(preference) = version.preference() {
+            parameters.ip_version(preference);
+        }
+        let host = address.ip().to_string();
+        let opening = tunnel.begin_stream(&host, address.port(), Some(parameters));
+        match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
+            Ok(Ok(stream)) => Ok(wrapped(stream, true)),
+            Ok(Err(error)) => Err(failure(error.kind())),
+            Err(_) => Err(Error::new(ErrorKind::TimedOut)),
+        }
     }
 }
 

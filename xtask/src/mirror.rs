@@ -186,6 +186,14 @@ const REVIEWED: &[Reviewed] = &[
         reason: "a stream accepted on an onion address has its client's circuit in place of \
                  a peer address, which no system socket has",
     },
+    Reviewed {
+        difference: "TcpStream::connect_beside: only in underneath, async fn(&self, SocketAddr) \
+                     -> Result<TcpStream>",
+        systems: Systems::All,
+        reason: "a stream through Tor leaves through an exit relay, and a protocol such as \
+                 FTP needs a second connection from the same address; no system socket has \
+                 an exit to share",
+    },
     // A type tokio documents as hidden.
     Reviewed {
         difference: "UnixDatagram: not compared, missing from tokio's documentation",

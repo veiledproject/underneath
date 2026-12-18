@@ -52,6 +52,10 @@ async fn a_connection_to_loopback_goes_directly_and_is_reported() {
     assert_eq!(read, "hello");
     assert_eq!(stream.peer_addr().unwrap(), address);
     assert_eq!(exposed(&events), [Exposure::Loopback, Exposure::Loopback]);
+    // A direct stream has no exit relay to go beside, and nothing is tried.
+    let beside = stream.connect_beside(address).await.unwrap_err();
+    assert_eq!(beside.kind(), ErrorKind::Unsupported);
+    assert_eq!(exposed(&events).len(), 2);
     // The Tor client was not started for it.
     assert!(!session.is_started());
 }

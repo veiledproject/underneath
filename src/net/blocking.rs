@@ -339,6 +339,30 @@ impl TcpStream {
         }
     }
 
+    /// Opens a connection to `address` through Tor, on the path this
+    /// stream was opened on, through the same exit relay, as the async
+    /// [`TcpStream::connect_beside`](crate::net::TcpStream::connect_beside)
+    /// does, blocking until it is open.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the async `connect_beside` does.
+    pub fn connect_beside(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+        let Inner::Tor(halves, net) = &self.inner else {
+            return Err(unsupported("a connection beside a direct stream"));
+        };
+        let Some(exit) = halves.stream.exit() else {
+            return Err(unsupported(
+                "a connection beside a stream that leaves through no exit relay",
+            ));
+        };
+        let opened = net
+            .block_on(exit.connect(address))?
+            .map_err(std::io::Error::from)?;
+        opened.opened_to(address);
+        Ok(Self::through_tor(net, opened))
+    }
+
     /// Returns the local address of a direct stream.
     ///
     /// # Errors

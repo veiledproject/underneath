@@ -58,6 +58,10 @@ enum Inner {
 /// - [`TcpStream::onion_circuit`] returns the client circuit a stream
 ///   accepted on an onion address came on, which such a stream has in
 ///   place of a peer address.
+/// - [`TcpStream::connect_beside`] opens another connection through the
+///   exit relay a stream leaves through, on the same circuit, for a
+///   protocol whose server accepts a second connection only from the
+///   address of the first, such as FTP's data connections.
 pub struct TcpStream {
     inner: Inner,
 }
@@ -231,6 +235,43 @@ impl TcpStream {
             Inner::Tor(tor) => tor.peer().ok_or_else(|| through_tor("the remote address")),
             Inner::Direct(stream) => stream.peer_addr(),
         }
+    }
+
+    /// Opens a connection to `address` through Tor, on the path (circuit)
+    /// this stream was opened on, so that it leaves through the same exit
+    /// relay and the server sees it come from the same address.
+    ///
+    /// This is for a protocol that opens a second connection to a port the
+    /// server names, which the server accepts only from the address the
+    /// first came from, such as FTP's passive data connections. Nothing is
+    /// chosen anew: if this stream's path cannot carry the connection, the
+    /// call fails, and the application decides what to do.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of [`ErrorKind::ExitRefused`](crate::ErrorKind::ExitRefused)
+    /// if the exit relay's policy refuses the port or the address;
+    /// [`ErrorKind::Closed`](crate::ErrorKind::Closed) once the path has
+    /// closed, which it does when no stream uses it any longer;
+    /// [`ErrorKind::InvalidAddress`](crate::ErrorKind::InvalidAddress) for
+    /// an address of this machine or its network, which no exit relay is
+    /// asked for; `io::ErrorKind::Unsupported` for a direct stream or one
+    /// to an onion service, which leave through no exit relay; and what
+    /// else the exit relay answers, as [`TcpStream::connect`] says.
+    pub async fn connect_beside(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+        let Inner::Tor(stream) = &self.inner else {
+            return Err(unsupported("a connection beside a direct stream"));
+        };
+        let Some(exit) = stream.exit() else {
+            return Err(unsupported(
+                "a connection beside a stream that leaves through no exit relay",
+            ));
+        };
+        let opened = crate::runtime::on_own(exit.connect(address))
+            .await?
+            .map_err(std::io::Error::from)?;
+        opened.opened_to(address);
+        Ok(Self::tor(opened))
     }
 
     /// Returns the client circuit the stream came on, for a stream accepted

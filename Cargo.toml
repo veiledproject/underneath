@@ -130,11 +130,12 @@ tor-llcrypto = { version = "=0.49.0", default-features = false }
 fs-mistrust = { version = "=0.16.1", default-features = false }
 # The subprotocols Arti supports as a client, taken from the crates that
 # list them, to compare with what the Tor network recommends; arti-client's
-# own list is private.
+# own list is private. tor-proto's `stream-ctrl` gives a stream's circuit,
+# for a later stream through the same exit relay.
 tor-dirmgr = { version = "=0.49.0", default-features = false }
 tor-hsclient = { version = "=0.49.0", default-features = false }
 tor-netdoc = { version = "=0.49.0", default-features = false }
-tor-proto = { version = "=0.49.0", default-features = false }
+tor-proto = { version = "=0.49.0", default-features = false, features = ["stream-ctrl"] }
 tor-protover = { version = "=0.49.0", default-features = false }
 # Each dependency below stays for one reason, given first: trait identity,
 # unsafe system calls, cryptography, a file format, or the foundation. Each

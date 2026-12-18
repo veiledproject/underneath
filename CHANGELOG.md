@@ -24,6 +24,10 @@ follows Underneath's pin, as the guide's Building section says.
   service use a client key that the client holds only while they are
   made, and `ErrorKind::OnionKeyInUse` for another key of the service in
   use meanwhile.
+- `TcpStream::connect_beside`, and the blocking form: another connection
+  on the path a stream through an exit relay was opened on, so it leaves
+  through the same exit; it fails with `ExitRefused` where that exit
+  refuses the port, and chooses nothing anew.
 - `OnionKey::with_client_padding`: an address that admits named clients
   lists at least that many in its descriptor, so the descriptor does not
   show how many it admits.

@@ -62,6 +62,9 @@ struct Core {
     /// The identifier of the client circuit a stream accepted on an onion
     /// address came on.
     circuit: std::sync::OnceLock<[u8; 8]>,
+    /// The circuit of a stream through an exit relay, for more streams
+    /// through the same exit.
+    exit: std::sync::OnceLock<crate::arti::Exit>,
     /// The number of handles on the stream. The task that continues a flush
     /// also holds the stream, but is not counted.
     handles: AtomicUsize,
@@ -470,6 +473,7 @@ impl Stream {
                 runtime,
                 peer: std::sync::OnceLock::new(),
                 circuit: std::sync::OnceLock::new(),
+                exit: std::sync::OnceLock::new(),
                 handles: AtomicUsize::new(1),
             }),
             new_id(),
@@ -485,6 +489,16 @@ impl Stream {
     /// one.
     pub(crate) fn peer(&self) -> Option<std::net::SocketAddr> {
         self.0.peer.get().copied()
+    }
+
+    /// Records the circuit of a stream through an exit relay.
+    pub(crate) fn left_through(&self, exit: crate::arti::Exit) {
+        let _ = self.0.exit.set(exit);
+    }
+
+    /// Returns the circuit of a stream through an exit relay, if it is one.
+    pub(crate) fn exit(&self) -> Option<&crate::arti::Exit> {
+        self.0.exit.get()
     }
 
     /// Records that the stream was accepted on an onion address, from the

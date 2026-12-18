@@ -501,6 +501,37 @@ async fn exits(description: &Path) {
         .expect("a stream on the shared exit");
     assert_eq!(data, control);
 
+    // A stream's own path carries a connection to another port beside it,
+    // through the same exit, and never one to a private address.
+    let beside = session.net().isolated("beside");
+    let mut opened = patiently(&session, "a stream to go beside", || {
+        TcpStream::connect(&beside, SocketAddr::new(DESTINATION.ip(), first))
+    })
+    .await;
+    let mut its_exit = String::new();
+    opened
+        .read_to_string(&mut its_exit)
+        .await
+        .expect("the first stream's exit");
+    let mut next = opened
+        .connect_beside(SocketAddr::new(DESTINATION.ip(), second))
+        .await
+        .expect("a stream beside it");
+    let mut next_exit = String::new();
+    next.read_to_string(&mut next_exit)
+        .await
+        .expect("the second stream's exit");
+    assert_eq!(next_exit.trim(), its_exit.trim());
+    let private = opened
+        .connect_beside(SocketAddr::from(([192, 168, 1, 1], second)))
+        .await
+        .expect_err("a private address through an exit");
+    assert_eq!(
+        private.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "{private}"
+    );
+
     // After a renewal nothing is kept: a new exit is chosen, which is
     // another one within a few renewals.
     let mut moved = false;
