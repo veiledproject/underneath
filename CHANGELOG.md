@@ -20,9 +20,15 @@ follows Underneath's pin, as the guide's Building section says.
 
 - `Net::fresh`, a handle whose every connection and lookup through Tor
   takes a circuit of its own.
+- `OnionKey::with_client_padding`: an address that admits named clients
+  lists at least that many in its descriptor, so the descriptor does not
+  show how many it admits.
 
 ### Changed
 
+- An address that admits named clients pads the entries of its
+  descriptor to the next multiple of 16, as C Tor does, unless
+  `OnionKey::with_client_padding` sets another count.
 - A connection by name through a handle of `Net::with_ip_version` goes
   to an exit relay that reaches that version, and asks it for that
   version alone, as lookups through such a handle already did.

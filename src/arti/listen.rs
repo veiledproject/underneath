@@ -137,6 +137,8 @@ pub(crate) struct Listening {
     /// admits are replaced: the name Arti files it under, and its defences.
     name: String,
     defences: crate::onion::Defences,
+    /// How many clients its descriptor lists at least, if set.
+    padding: Option<usize>,
     /// The empty folder of client keys it reads while it is not published.
     admitted: std::path::PathBuf,
     /// What the task that follows its reachability takes in.
@@ -180,7 +182,13 @@ impl Listening {
     /// so do the circuits and streams of clients already connected.
     pub(crate) fn admit(&self, clients: &[[u8; 32]], published: bool) -> Result<(), Error> {
         let unpublished = (!published).then_some(self.admitted.as_path());
-        let config = service_config(&self.name, clients, &self.defences, unpublished)?;
+        let config = service_config(
+            &self.name,
+            clients,
+            &self.defences,
+            self.padding,
+            unpublished,
+        )?;
         let mut admits = locked(&self.admits);
         self.running
             .reconfigure(config, tor_config::Reconfigure::AllOrNothing)
@@ -207,7 +215,8 @@ impl Listening {
 /// Returns the configuration of the onion service Arti files under `name`,
 /// admitting only `clients`, or any client if there are none, and defended
 /// by `defences`; or, if it is `unpublished`, admitting only the clients
-/// whose keys are in that folder, which is empty.
+/// whose keys are in that folder, which is empty. Named clients are
+/// listed with entries for keys no one holds, up to [`padded`] in all.
 ///
 /// Arti has no way to keep an onion service running without publishing
 /// its descriptor. With restricted discovery on and no client admitted, its
@@ -220,6 +229,7 @@ fn service_config(
     name: &str,
     clients: &[[u8; 32]],
     defences: &crate::onion::Defences,
+    padding: Option<usize>,
     unpublished: Option<&std::path::Path>,
 ) -> Result<tor_hsservice::OnionServiceConfig, Error> {
     let failed = || Error::new(ErrorKind::Failed);
@@ -263,9 +273,36 @@ fn service_config(
             );
             restricted.static_keys().access().push((name, key));
         }
+        // Entries for keys whose secret keys are dropped at once, which
+        // look the same as a client's in the descriptor.
+        let fillers = padded(clients.len(), padding).saturating_sub(clients.len());
+        for number in 0..fillers {
+            let name = format!("pad{number}")
+                .parse::<tor_hsservice::config::restricted_discovery::HsClientNickname>()
+                .map_err(|_| failed())?;
+            let mut bytes = [0; 32];
+            if !crate::random::fill(&mut bytes) {
+                return Err(failed());
+            }
+            let secret = tor_llcrypto::pk::curve25519::StaticSecret::from(bytes);
+            zeroize::Zeroize::zeroize(&mut bytes);
+            let key = tor_hscrypto::pk::HsClientDescEncKey::from(
+                tor_llcrypto::pk::curve25519::PublicKey::from(&secret),
+            );
+            restricted.static_keys().access().push((name, key));
+        }
     }
     defend(&mut builder, defences);
     builder.build().map_err(|_| failed())
+}
+
+/// Returns how many entries a descriptor lists for `clients` named
+/// clients: at least `padding`, if set, or else the next multiple of 16, as
+/// C Tor pads them, and never more than a descriptor can hold, nor fewer
+/// than the clients.
+fn padded(clients: usize, padding: Option<usize>) -> usize {
+    let wanted = padding.unwrap_or_else(|| clients.next_multiple_of(16));
+    wanted.min(crate::onion::MAX_CLIENTS).max(clients)
 }
 
 /// Sets `defences` in an onion service's configuration, leaving anything
@@ -532,7 +569,8 @@ impl Tor {
         let clients: Vec<[u8; 32]> = key.clients().iter().map(|client| client.public).collect();
         let defences = &key.defences();
         let unpublished = (!key.published()).then_some(self.admitted.as_path());
-        let config = service_config(name, &clients, defences, unpublished)?;
+        let padding = key.client_padding();
+        let config = service_config(name, &clients, defences, padding, unpublished)?;
         // Launching starts the address's tasks and timers, which belong to
         // the client's runtime.
         let _entered = held.enter();
@@ -631,6 +669,7 @@ impl Tor {
             running,
             name: name.to_owned(),
             defences: *defences,
+            padding,
             admitted: self.admitted.clone(),
             inputs: told_inputs,
             admits: Mutex::new((clients, key.published())),
@@ -918,7 +957,7 @@ mod tests {
         let _ = std::fs::remove_dir(&folder);
         let config = |clients: &[[u8; 32]], published: bool| {
             let unpublished = (!published).then_some(folder.as_path());
-            let config = service_config("proof", clients, &defences, unpublished).unwrap();
+            let config = service_config("proof", clients, &defences, Some(0), unpublished).unwrap();
             let written = format!("{config:?}");
             let restricted = &written[written.find("restricted_discovery").unwrap()..];
             (
@@ -940,6 +979,35 @@ mod tests {
             0o700
         );
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn named_clients_are_padded_and_any_client_is_not() {
+        assert_eq!(padded(1, None), 16);
+        assert_eq!(padded(16, None), 16);
+        assert_eq!(padded(17, None), 32);
+        assert_eq!(padded(150, None), crate::onion::MAX_CLIENTS);
+        assert_eq!(padded(3, Some(128)), 128);
+        assert_eq!(padded(130, Some(128)), 130);
+        assert_eq!(padded(3, Some(0)), 3);
+        assert_eq!(padded(3, Some(usize::MAX)), crate::onion::MAX_CLIENTS);
+        // As Arti writes the configuration out: how many clients it lists,
+        // and that no filler repeats a key.
+        let defences = crate::onion::Defences::new();
+        let listed = |clients: &[[u8; 32]], padding| {
+            let config = service_config("proof", clients, &defences, padding, None).unwrap();
+            format!("{config:?}").matches("HsClientNickname").count()
+        };
+        assert_eq!(listed(&[[1; 32]], None), 16);
+        assert_eq!(listed(&[[1; 32], [2; 32]], Some(40)), 40);
+        assert_eq!(listed(&[], Some(40)), 0);
+        let config = service_config("proof", &[[1; 32]], &defences, Some(8), None).unwrap();
+        let written = format!("{config:?}");
+        let keys: std::collections::HashSet<&str> = written
+            .match_indices("HsClientDescEncKey")
+            .map(|(at, _)| &written[at..at + 120])
+            .collect();
+        assert_eq!(keys.len(), 8, "{written}");
     }
 
     #[cfg(feature = "proof-of-work")]

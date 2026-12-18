@@ -980,6 +980,9 @@ pub struct OnionKey {
     clients: Vec<ClientPublicKey>,
     /// How the address holds up under a flood of clients.
     defences: Defences,
+    /// How many clients the address's descriptor lists at least, set by
+    /// [`OnionKey::with_client_padding`].
+    client_padding: Option<usize>,
     /// Whether the address's descriptor is published while it is listened
     /// on. Set by the session for the address it was given, and never
     /// stored.
@@ -1085,6 +1088,7 @@ impl OnionKey {
             address: format!("{service}.onion"),
             clients: Vec::new(),
             defences: Defences::default(),
+            client_padding: None,
             published: true,
         };
         clear(secret);
@@ -1212,6 +1216,32 @@ impl OnionKey {
     /// client is admitted.
     pub fn clients(&self) -> &[ClientPublicKey] {
         &self.clients
+    }
+
+    /// Returns the same key, with its address's descriptor listing at least
+    /// `count` clients while it admits named ones, so that the descriptor
+    /// does not show how many it admits.
+    ///
+    /// A descriptor lists one entry for each client the address admits,
+    /// which anyone who fetches it can count, though not read. The entries
+    /// past the real clients are made for public keys whose secret keys are
+    /// made at random and never kept, and look the same as a real client's.
+    /// Without this, the entries are padded to the next multiple of 16, as
+    /// C Tor pads them. `count` is clamped to [`MAX_CLIENTS`], the most a
+    /// descriptor can hold; an address that admits any client lists none.
+    /// It takes effect as [`OnionKey::with_client`] says clients do, and
+    /// stays while [`Session::set_onion_clients`](crate::Session::set_onion_clients)
+    /// replaces the clients.
+    #[must_use]
+    pub fn with_client_padding(mut self, count: usize) -> Self {
+        self.client_padding = Some(count.min(MAX_CLIENTS));
+        self
+    }
+
+    /// Returns how many clients the address's descriptor lists at least,
+    /// if set by [`OnionKey::with_client_padding`].
+    pub fn client_padding(&self) -> Option<usize> {
+        self.client_padding
     }
 
     /// Replaces the clients the address admits with `clients`.
