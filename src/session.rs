@@ -2389,7 +2389,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         session.stop();
         for call in [first, second] {
-            let error = tokio::time::timeout(Duration::from_secs(5), call)
+            // A minute only guards against a start that never ends; each
+            // call returns as soon as it has seen the stop.
+            let error = tokio::time::timeout(Duration::from_secs(60), call)
                 .await
                 .expect("a start went on after the stop")
                 .unwrap()

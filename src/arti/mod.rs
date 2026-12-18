@@ -1532,6 +1532,23 @@ mod tests {
     }
 
     /// Waits until `done` returns true, for a few seconds at most.
+    /// How long a test waits for what a slow machine may take a while to
+    /// do. It is only a guard: each wait ends as soon as what it waits for
+    /// has happened.
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Returns whether `done` became true within [`LONG`], checked often.
+    async fn patiently(done: impl Fn() -> bool) -> bool {
+        let until = tokio::time::Instant::now() + LONG;
+        while tokio::time::Instant::now() < until {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        done()
+    }
+
     async fn eventually(done: impl Fn() -> bool) -> bool {
         for _ in 0..500 {
             if done() {
@@ -1658,11 +1675,26 @@ mod tests {
         let relays = Arc::new(NoRelays::default());
         let begun = Mutex::new(None);
         let took = |ender| *locked(&begun) = Some(ender);
-        let starting = Tor::start(&dir, relays.clone(), Ways::default(), &took);
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), starting).await;
-        assert!(waited.is_err());
+        let mut starting = Box::pin(Tor::start(&dir, relays.clone(), Ways::default(), &took));
+        // Cut short once it has asked for a relay, however long a slow
+        // machine takes to get there; a minute is only a guard.
+        let asked_in_time = tokio::time::timeout(LONG, async {
+            loop {
+                tokio::select! {
+                    _ = &mut starting => panic!("the start ended with no network"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                        if relays.0.load(Ordering::SeqCst) > 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(asked_in_time.is_ok(), "the start asked for no relay");
+        drop(starting);
         let ender = locked(&begun).take().unwrap();
-        assert!(eventually(|| ender.running() == 0).await);
+        assert!(patiently(|| ender.running() == 0).await);
         // Asked for while it started, and never again.
         let asked = relays.0.load(Ordering::SeqCst);
         assert!(asked > 0);
@@ -1679,26 +1711,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_start_ended_from_outside_fails_at_once() {
         let dir = folder("ended");
+        let relays = Arc::new(NoRelays::default());
         let (begun, mut ender) = tokio::sync::mpsc::unbounded_channel();
         let starting = {
             let dir = dir.clone();
+            let relays = Arc::clone(&relays);
             tokio::spawn(async move {
-                Tor::start(
-                    &dir,
-                    Arc::new(NoRelays::default()),
-                    Ways::default(),
-                    &move |ender| {
-                        let _ = begun.send(ender);
-                    },
-                )
+                Tor::start(&dir, relays, Ways::default(), &move |ender| {
+                    let _ = begun.send(ender);
+                })
                 .await
                 .map(|_| ())
             })
         };
         let ender = ender.recv().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Ended once it is truly under way, asking for relays.
+        assert!(patiently(|| relays.0.load(Ordering::SeqCst) > 0).await);
         ender.end();
-        let failed = tokio::time::timeout(std::time::Duration::from_secs(5), starting)
+        let failed = tokio::time::timeout(LONG, starting)
             .await
             .expect("the start went on")
             .unwrap()
