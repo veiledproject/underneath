@@ -563,7 +563,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
 - **File checks that ask nothing outside the process.** The checks that
   files are private to the user trust no group, because finding the
   user's groups means asking a user database that may live on a network
-  server, and they ignore the environment.
+  server, and they ignore the environment. The Tor client still asks it
+  once, as it starts: see [Limitations](#limitations).
 
 - **The interface is Underneath's own.** No type, error, configuration
   or log line of the Tor client appears in it. The Tor client logs only
@@ -1254,7 +1255,8 @@ A separate proof runs each scenario through the live Tor network under
   datagrams and the local ports a scenario assigns to relay connections;
 - a listener on anything but the private address it was bound to;
 - a second opening of a file of the user database (the first opening of
-  each is the Tor client's single lookup of the user at startup);
+  each is the Tor client's single lookup of the user and their group at
+  startup, which "Limitations" describes);
 - a raw, packet or ICMP socket, and any call it cannot parse, such as a
   socket of an unknown family: anything not understood fails the run
   rather than being skipped;
@@ -1294,6 +1296,15 @@ requires what the build lacks, since C Tor's authorities require
 only what C Tor is built to provide.
 
 ## Limitations
+
+- The Tor client looks the user and a group of the same name up once in
+  each process, as it first starts: it builds a default configuration,
+  whose file checks find that group, before it takes Underneath's. On a
+  machine whose user database is on a network server, such as LDAP or
+  NIS, that one lookup reaches the server outside Tor, and tells it the
+  user started a program that uses Tor. Underneath cannot prevent it
+  without changing the Tor client; it happens once, and the proof checks
+  that it is never repeated.
 
 - It does not decide what an application may send. What goes through Tor
   is the application's business; Underneath keeps the client's own
