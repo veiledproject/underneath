@@ -1,6 +1,6 @@
 [package]
 name = "underneath-system"
-description = "Internal: the system calls of Underneath, a networking library for Rust in which every connection is anonymous by default. Not meant for use on its own."
+description = "Internal: the system calls of Underneath, a networking library for Rust in which every connection is anonymous by default. Depend on underneath instead."
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.92"

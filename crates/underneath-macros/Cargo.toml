@@ -1,6 +1,6 @@
 [package]
 name = "underneath-macros"
-description = "The #[main] and #[test] attributes of Underneath, a networking library for Rust in which every connection is anonymous by default. They run async code on its runtime."
+description = "Internal: the #[main] and #[test] attributes of Underneath, a networking library for Rust in which every connection is anonymous by default. Use them as #[underneath::main] and #[underneath::test]."
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.92"
