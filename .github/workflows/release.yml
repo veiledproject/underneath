@@ -35,7 +35,7 @@ defaults:
 
 jobs:
   gate:
-    name: The tag can be released
+    name: Gate
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -51,7 +51,7 @@ jobs:
   # packaged and tested there: a release builds nothing again. When there is
   # none, or its crates have expired, `pipeline` runs once in this run.
   find:
-    name: Find main's tested crates
+    name: Find tested crates
     needs: gate
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -100,7 +100,7 @@ jobs:
     uses: $/.github/workflows/proof.yml
 
   publish:
-    name: Publish to crates.io
+    name: Publish
     needs: [gate, find, pipeline, proof]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.find.result == 'success' && needs.proof.result == 'success' && (needs.pipeline.result == 'success' || needs.pipeline.result == 'skipped') }}
     runs-on: ubuntu-26.04
@@ -170,7 +170,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   site:
-    name: Rebuild the site
+    name: Site
     needs: github-release
     if: ${{ !cancelled() && needs.github-release.result == 'success' }}
     runs-on: ubuntu-26.04
