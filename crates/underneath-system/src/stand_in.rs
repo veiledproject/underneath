@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::path::Path;
 
-use crate::calls::{Calls, GUID_UNITS, HostUuid, MachineGuid, Statfs};
+use crate::calls::{ALIAS_UNITS, AliasIndex, Calls, GUID_UNITS, HostUuid, MachineGuid, Statfs};
 
 /// Rounds of each test: enough for every branch of every check to be hit
 /// many times over, in well under a second.
@@ -45,6 +45,9 @@ struct Fuzzing {
     state: Cell<u64>,
     /// The paths the crate passed to `statfs`.
     paths: RefCell<Vec<CString>>,
+    /// The interface names and aliases the crate passed on.
+    names: RefCell<Vec<CString>>,
+    aliases: RefCell<Vec<Vec<u16>>>,
 }
 
 impl Fuzzing {
@@ -52,6 +55,8 @@ impl Fuzzing {
         Self {
             state: Cell::new(seed),
             paths: RefCell::default(),
+            names: RefCell::default(),
+            aliases: RefCell::default(),
         }
     }
 
@@ -146,6 +151,20 @@ impl Calls for Fuzzing {
             status: self.status() as u32,
             data,
             size,
+        }
+    }
+
+    fn name_to_index(&self, name: &std::ffi::CStr) -> u32 {
+        self.names.borrow_mut().push(name.to_owned());
+        self.wide() as u32
+    }
+
+    fn alias_to_index(&self, alias: &[u16]) -> AliasIndex {
+        self.aliases.borrow_mut().push(alias.to_vec());
+        AliasIndex {
+            to_luid: self.status() as u32,
+            to_index: self.status() as u32,
+            index: self.wide() as u32,
         }
     }
 }
@@ -285,11 +304,80 @@ fn a_system_that_fails_every_call_gives_nothing() {
                 size: 74,
             }
         }
+        fn name_to_index(&self, _: &std::ffi::CStr) -> u32 {
+            0
+        }
+        fn alias_to_index(&self, _: &[u16]) -> AliasIndex {
+            AliasIndex {
+                to_luid: 0,
+                to_index: 1168,
+                index: 7,
+            }
+        }
     }
     assert_eq!(
         crate::file_system::in_memory_with(&Failing, Path::new("/x")),
         None
     );
+    assert_eq!(crate::interface::from_name(&Failing, "en0"), None);
+    assert_eq!(crate::interface::from_alias(&Failing, "Ethernet"), None);
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
+}
+
+#[test]
+fn an_interface_index_is_given_only_from_a_whole_answer() {
+    let system = Fuzzing::new(5);
+    let names = [
+        "en0",
+        "eth0",
+        "",
+        "a/b",
+        "fifteen-bytes-x",
+        "sixteen-bytes-xx",
+    ];
+    let aliases = ["Ethernet", "Wi-Fi 2", "", "a\0b"];
+    for round in 0..ROUNDS {
+        let at = usize::try_from(round).unwrap_or(0);
+        let name = names.get(at % names.len()).copied().unwrap_or("");
+        let before = system.state.get();
+        if let Some(index) = crate::interface::from_name(&system, name) {
+            assert_ne!(index, 0);
+        }
+        // A refused name draws nothing, and so was never passed on.
+        if crate::interface::from_name(&Fuzzing::new(0), name).is_none()
+            && system.state.get() == before
+        {
+            assert!(
+                name.is_empty() || name.contains('/') || name.len() > 15,
+                "{name:?}"
+            );
+        }
+        let alias = aliases.get(at % aliases.len()).copied().unwrap_or("");
+        let before = system.state.get();
+        let again = Fuzzing::new(0);
+        again.state.set(before);
+        if let Some(index) = crate::interface::from_alias(&system, alias) {
+            let answer = again.alias_to_index(&[0]);
+            assert_eq!((answer.to_luid, answer.to_index), (0, 0));
+            assert_eq!(index, answer.index);
+            assert_ne!(index, 0);
+        }
+    }
+    for name in system.names.borrow().iter() {
+        let bytes = name.as_bytes();
+        assert!(
+            (1..=15).contains(&bytes.len()) && !bytes.contains(&b'/'),
+            "{name:?}"
+        );
+    }
+    for alias in system.aliases.borrow().iter() {
+        assert!(
+            alias.len() >= 2 && alias.len() <= ALIAS_UNITS + 1,
+            "{alias:?}"
+        );
+        assert_eq!(alias.last(), Some(&0));
+        let (_, units) = alias.split_last().unwrap_or((&0, &[]));
+        assert!(!units.contains(&0));
+    }
 }

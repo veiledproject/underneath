@@ -24,6 +24,9 @@ follows Underneath's pin, as the guide's Building section says.
   service use a client key that the client holds only while they are
   made, and `ErrorKind::OnionKeyInUse` for another key of the service in
   use meanwhile.
+- `local::interface_index`, the index of a network interface from its
+  name, on Linux, Apple's systems, the BSDs and Windows, where the name
+  is the interface's alias, such as `Ethernet`. It opens no socket.
 - `TcpStream::connect_beside`, and the blocking form: another connection
   on the path a stream through an exit relay was opened on, so it leaves
   through the same exit; it fails with `ExitRefused` where that exit

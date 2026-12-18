@@ -38,6 +38,20 @@ pub(crate) struct MachineGuid {
     pub(crate) size: u32,
 }
 
+/// The longest interface alias Windows keeps, in UTF-16 units, without
+/// its NUL: `NDIS_IF_MAX_STRING_SIZE`.
+pub(crate) const ALIAS_UNITS: usize = 256;
+
+/// What Windows answered for an interface alias: the status of turning it
+/// into the interface's LUID, and of turning that into its index, with the
+/// index written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasIndex {
+    pub(crate) to_luid: u32,
+    pub(crate) to_index: u32,
+    pub(crate) index: u32,
+}
+
 /// The calls the crate makes, each answering as the system did, unchecked.
 pub(crate) trait Calls {
     /// Asks for the file system of `path`, a checked, NUL-terminated path.
@@ -46,6 +60,14 @@ pub(crate) trait Calls {
     fn host_uuid(&self) -> HostUuid;
     /// Asks the registry for `MachineGuid`.
     fn machine_guid(&self) -> MachineGuid;
+    /// Asks for the index of the network interface `name`, a checked,
+    /// NUL-terminated name, through `if_nametoindex` on macOS and the
+    /// BSDs, where it reads the interface list and opens no socket. Zero
+    /// is no interface.
+    fn name_to_index(&self, name: &std::ffi::CStr) -> u32;
+    /// Asks Windows for the index of the interface whose alias is `alias`,
+    /// checked, NUL-terminated UTF-16.
+    fn alias_to_index(&self, alias: &[u16]) -> AliasIndex;
 }
 
 /// The system's own calls. On a system without one, the call answers with
@@ -154,6 +176,88 @@ impl Calls for System {
             )
         };
         MachineGuid { status, data, size }
+    }
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    fn name_to_index(&self, name: &std::ffi::CStr) -> u32 {
+        #[expect(
+            unsafe_code,
+            reason = "if_nametoindex(3), which reads the interface list"
+        )]
+        // SAFETY: `name` is a valid NUL-terminated string that outlives the
+        // call, which keeps no pointer and writes nothing of ours.
+        unsafe {
+            libc::if_nametoindex(name.as_ptr())
+        }
+    }
+
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    fn name_to_index(&self, _name: &std::ffi::CStr) -> u32 {
+        0
+    }
+
+    #[cfg(windows)]
+    fn alias_to_index(&self, alias: &[u16]) -> AliasIndex {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+        // The caller checked the alias, so its last unit is the NUL; a slice
+        // without one is answered as a failed call, never passed on.
+        if alias.last() != Some(&0) {
+            return AliasIndex {
+                to_luid: u32::MAX,
+                ..AliasIndex::default()
+            };
+        }
+        let mut luid = NET_LUID_LH { Value: 0 };
+        #[expect(
+            unsafe_code,
+            reason = "ConvertInterfaceAliasToLuid, into a value of our own"
+        )]
+        // SAFETY: `alias` is NUL-terminated UTF-16 that outlives the call,
+        // and `luid` a writable `NET_LUID_LH`; the call keeps no pointer.
+        let to_luid = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &raw mut luid) };
+        let mut index = 0_u32;
+        if to_luid != 0 {
+            return AliasIndex {
+                to_luid,
+                to_index: 0,
+                index,
+            };
+        }
+        #[expect(
+            unsafe_code,
+            reason = "ConvertInterfaceLuidToIndex, into a value of our own"
+        )]
+        // SAFETY: `luid` is the value the call above wrote, and `index` a
+        // writable `u32`; both outlive the call, which keeps no pointer.
+        let to_index = unsafe { ConvertInterfaceLuidToIndex(&raw const luid, &raw mut index) };
+        AliasIndex {
+            to_luid,
+            to_index,
+            index,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn alias_to_index(&self, _alias: &[u16]) -> AliasIndex {
+        AliasIndex {
+            to_luid: ABSENT.unsigned_abs(),
+            ..AliasIndex::default()
+        }
     }
 
     #[cfg(not(windows))]

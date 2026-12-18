@@ -295,9 +295,15 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         file: "crates/underneath-system/src/calls.rs",
-        names: &["libc::statfs", "libc::timespec", "libc::gethostuuid"],
-        why: "asks what file system a folder is on, and reads the machine's hardware UUID, \
-              neither of which reaches the network",
+        names: &[
+            "libc::statfs",
+            "libc::timespec",
+            "libc::gethostuuid",
+            "libc::if_nametoindex",
+        ],
+        why: "asks what file system a folder is on, reads the machine's hardware UUID, and \
+              finds an interface's index in the list of interfaces on Apple's systems and \
+              the BSDs, where it opens no socket; none reaches the network",
     },
     Allowed {
         file: "src/state/identity.rs",

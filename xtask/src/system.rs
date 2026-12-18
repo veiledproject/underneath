@@ -32,6 +32,7 @@ const FILE_SYSTEM: &str = "crates/underneath-system/src/file_system.rs";
 const MACHINE: &str = "crates/underneath-system/src/machine.rs";
 const CALLS: &str = "crates/underneath-system/src/calls.rs";
 const STAND_IN: &str = "crates/underneath-system/src/stand_in.rs";
+const INTERFACE: &str = "crates/underneath-system/src/interface.rs";
 
 /// Every item of the system's declarations the crate names, by the file
 /// that names it. None opens a socket, looks a name up or starts a
@@ -44,6 +45,10 @@ const REVIEWED: &[(&str, &[&str])] = &[
             "libc::statfs",
             "libc::timespec",
             "libc::gethostuuid",
+            "libc::if_nametoindex",
+            "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid",
+            "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex",
+            "windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH",
             "windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE",
             "windows_sys::Win32::System::Registry::RRF_RT_REG_SZ",
             "windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY",
@@ -53,10 +58,13 @@ const REVIEWED: &[(&str, &[&str])] = &[
 ];
 
 /// The `unsafe` blocks of each file, all in `calls.rs`: `statfs` and the
-/// read of what it filled, `gethostuuid` on macOS, and `RegGetValueW` on
+/// read of what it filled, `gethostuuid` on macOS, `RegGetValueW` on
+/// Windows, `if_nametoindex` on macOS and the BSDs, and
+/// `ConvertInterfaceAliasToLuid` and `ConvertInterfaceLuidToIndex` on
 /// Windows. Every other file holds none.
 const UNSAFE_BLOCKS: &[(&str, usize)] = &[
-    (CALLS, 4),
+    (CALLS, 7),
+    (INTERFACE, 0),
     (OPEN, 0),
     (FILE_SYSTEM, 0),
     (MACHINE, 0),
@@ -314,7 +322,8 @@ mod tests {
 
     #[test]
     fn unsafe_is_a_counted_block_and_nothing_else() {
-        let text = "fn f() { unsafe { a() }; unsafe { b() }; unsafe { c() }; unsafe { d() } }";
+        let text = "fn f() { unsafe { a() }; unsafe { b() }; unsafe { c() }; unsafe { d() }; \
+                    unsafe { e() }; unsafe { f() }; unsafe { g() } }";
         assert!(found(CALLS, text).is_empty(), "{:?}", found(CALLS, text));
         assert_ne!(
             found(MACHINE, "fn f() { unsafe { a() } }"),

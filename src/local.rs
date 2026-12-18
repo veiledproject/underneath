@@ -29,6 +29,58 @@ pub fn set_keepalive_probes(socket: &TcpSocket, keepalive: Keepalive) -> std::io
     crate::direct::keepalive(socket.inner(), keepalive)
 }
 
+/// Returns the index of the network interface `name`, as
+/// [`bind_to_interface`] and an IPv6 address's zone take it: `eth0` or
+/// `en0` on Unix, and the interface's alias on Windows, the name it shows,
+/// such as `Ethernet`.
+///
+/// No socket is opened, and nothing reaches the network: on Linux the
+/// index is read from `/sys/class/net`, on Apple's systems and the BSDs
+/// from the list of interfaces, and on Windows from the interface's alias.
+///
+/// # Errors
+///
+/// Returns `io::ErrorKind::InvalidInput` for a name no interface can have:
+/// on Unix, empty, longer than 15 bytes, `.` or `..`, or holding a NUL or
+/// `/`; on Windows, empty, longer than 256 UTF-16 units, or holding a NUL.
+/// Returns `io::ErrorKind::NotFound` if no interface has the name, and
+/// `io::ErrorKind::Unsupported` on a system where it is not asked.
+pub fn interface_index(name: &str) -> std::io::Result<u32> {
+    let fits = if cfg!(windows) {
+        let units = name.encode_utf16().count();
+        (1..=256).contains(&units) && !name.contains('\0')
+    } else {
+        (1..=15).contains(&name.len()) && !name.contains(['\0', '/']) && name != "." && name != ".."
+    };
+    if !fits {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a name a network interface can have",
+        ));
+    }
+    let asked = cfg!(any(
+        windows,
+        target_os = "linux",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ));
+    if !asked {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the index of a network interface is not asked for on this system",
+        ));
+    }
+    underneath_system::interface::index(name).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no network interface has that name",
+        )
+    })
+}
+
 /// Binds `socket` to the network interface of index `interface`, or to
 /// none, so that its packets leave through that interface whatever the
 /// routes say.

@@ -11,7 +11,9 @@
 //!   waiting for a writer;
 //! - [`file_system::in_memory`]: whether a folder's file system keeps its
 //!   files in memory, and how much room it has;
-//! - [`machine::identifier`]: the identifier the system gives the machine.
+//! - [`machine::identifier`]: the identifier the system gives the machine;
+//! - [`interface::index`]: the index of a network interface, from its
+//!   name, opening no socket.
 //!
 //! # How unsafe code is kept safe
 //!
@@ -71,6 +73,7 @@
 
 mod calls;
 pub mod file_system;
+pub mod interface;
 pub mod machine;
 pub mod open;
 #[cfg(test)]

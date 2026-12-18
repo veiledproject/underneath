@@ -2123,3 +2123,33 @@ fn names_that_differ_only_in_case_are_one_application() {
     assert!(!base.join("myapp").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// An interface is found by its name without a socket, and a name no
+/// interface can have is refused before anything is asked.
+#[test]
+fn an_interface_is_found_by_its_name_and_a_bad_name_is_refused() {
+    use underneath::local::interface_index;
+    let loopback = if cfg!(windows) {
+        "Loopback Pseudo-Interface 1"
+    } else if cfg!(target_os = "linux") {
+        "lo"
+    } else {
+        "lo0"
+    };
+    if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
+        assert!(interface_index(loopback).unwrap() > 0);
+        let missing = interface_index("no-such-if").unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+    }
+    let long = "x".repeat(128 * 1024);
+    for refused in ["", "a\0b", long.as_str()] {
+        let error = interface_index(refused).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{refused:.20}");
+    }
+    if cfg!(unix) {
+        for refused in [".", "..", "../lo", "sixteen-bytes-xx"] {
+            let error = interface_index(refused).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{refused}");
+        }
+    }
+}

@@ -103,3 +103,23 @@ fn the_identifier_is_the_one_reg_prints() {
 fn no_identifier_is_asked_for_elsewhere() {
     assert_eq!(machine::identifier(), None);
 }
+
+#[test]
+fn an_interface_is_found_by_its_name_and_nothing_else_is() {
+    use underneath_system::interface::index;
+    // The loopback interface, under each system's name for it.
+    let loopback = if cfg!(windows) {
+        "Loopback Pseudo-Interface 1"
+    } else if cfg!(target_os = "linux") {
+        "lo"
+    } else {
+        "lo0"
+    };
+    if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
+        assert!(index(loopback).is_some_and(|index| index > 0), "{loopback}");
+    }
+    for refused in ["", ".", "..", "../lo", "lo\0", "no-such-interface"] {
+        assert_eq!(index(refused), None, "{refused:?}");
+    }
+    assert_eq!(index(&"x".repeat(128 * 1024)), None);
+}
