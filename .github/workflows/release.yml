@@ -93,14 +93,20 @@ jobs:
       - name: A token from crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      # Cargo publishes the companions first and waits until crates.io has
-      # them, since the crate requires each at exactly its version.
-      # crates.io gives a trusted-publishing token only for crates it
-      # already has, so a crate's first release takes a short-lived token
-      # the maintainers store in this environment, and deleted after it.
-      - run: cargo publish --locked --package underneath-system --package underneath-macros --package underneath
+      # The companions go first, and Cargo waits until crates.io has each,
+      # since the crate requires each at exactly its version. A crate
+      # crates.io already has takes only the trusted-publishing token. One
+      # it does not yet have, which it cannot trust the workflow for, takes
+      # the short-lived token the maintainers store in this environment for
+      # its first release, deleted after it.
+      - name: The companion of system calls
+        run: cargo publish --locked --package underneath-system
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN || steps.auth.outputs.token }}
+      - name: The companion of macros, and the crate
+        run: cargo publish --locked --package underneath-macros --package underneath
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   github-release:
     name: GitHub release
