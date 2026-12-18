@@ -5144,6 +5144,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-task",
+ "liblzma-sys",
  "rusqlite",
  "rustix",
  "rustls",

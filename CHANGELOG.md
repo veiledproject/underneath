@@ -63,6 +63,9 @@ follows Underneath's pin, as the guide's Building section says.
   fails as one that cannot be read. An isolation key longer than 255
   bytes is held as its SHA-256 digest. `Session::add_onion_key` returns
   a `Result`.
+- liblzma is built from its bundled source into every application, so a
+  binary built on Underneath no longer links the build machine's own
+  liblzma, and runs on machines without it.
 - `runtime::Builder` never panics on what it is given: a thread name with
   a NUL byte or longer than 1024 bytes, and 0 or more than 4096 worker
   threads, make `build` fail with `InvalidInput`, and the number of

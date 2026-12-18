@@ -1444,12 +1444,11 @@ Underneath's for them, and follows its releases; one that wants its own
 view checks the whole graph, and can take the reasons Underneath gives in
 its `deny.toml` for each advisory it judged.
 
-An application that ships a prebuilt binary links the build machine's own
-liblzma, which the Tor client's directory downloads use, unless it is
-built with `LZMA_API_STATIC=1`, for example as `[env] LZMA_API_STATIC =
-"1"` in its `.cargo/config.toml`. Without it the binary needs the same
-liblzma on every machine it runs on. A program built on the machine that
-runs it needs nothing.
+liblzma, which the Tor client's directory downloads use, is built from
+its bundled source into every application, so a prebuilt binary needs no
+liblzma on the machine it runs on and links no library of the machine it
+was built on. SQLite is the system's unless `static-sqlite` builds it in
+too.
 
 In an application, the crate and its dependencies start two programs and
 no others: a pluggable transport the application names, and the system

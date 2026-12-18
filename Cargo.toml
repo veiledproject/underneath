@@ -168,6 +168,11 @@ zeroize = { version = "1.9", default-features = false }
 # File format: Arti's directory database, read to prune it; the release
 # Arti links, since a build links one SQLite.
 rusqlite = { version = "0.42", default-features = false }
+# Linking: liblzma, which the Tor client's directory downloads use, built
+# from its bundled source into every application, so a binary built on
+# Underneath needs no liblzma of the machine it runs on. Never used in the
+# crate's own code: Cargo carries the feature into each build.
+liblzma-sys = { version = "0.4.11", default-features = false, features = ["static"] }
 
 
 [dev-dependencies]
