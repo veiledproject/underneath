@@ -886,10 +886,16 @@ impl Session {
             .map_err(|why| Error::invalid_config(why).into())
     }
 
-    /// Forgets the addresses given for `name`: a connection to it then goes
-    /// to the hosts file, if one is read, or to Tor.
-    pub fn forget_name(&self, name: &str) {
-        self.shared.names().forget(name);
+    /// Forgets the addresses given for `name`, by
+    /// [`resolve`](Self::resolve) or [`Config::resolve`](crate::Config::resolve):
+    /// a connection to it then goes to the hosts file, if one is read, or
+    /// to Tor.
+    ///
+    /// Returns whether addresses were given for `name`. Names match
+    /// whatever their case and a final dot, so `Printer.lan.` forgets
+    /// `printer.lan`.
+    pub fn forget_name(&self, name: &str) -> bool {
+        self.shared.names().forget(name)
     }
 
     /// Puts the next connections on paths through the Tor network
@@ -2456,7 +2462,7 @@ mod tests {
         let session = session();
         let address = IpAddr::from([192, 168, 1, 7]);
         let addresses = std::iter::once_with(|| {
-            session.forget_name("other.lan");
+            assert!(!session.forget_name("other.lan"));
             address
         });
         session.resolve("printer.lan", addresses).unwrap();

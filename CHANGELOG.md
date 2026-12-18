@@ -18,6 +18,10 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Changed
 
+- `Session::forget_name` returns whether addresses were given for the
+  name, as `HashMap::remove` says whether it removed anything. This
+  breaks code that relies on it returning `()`, such as a function
+  pointer to it; a call written as a statement compiles as before.
 - The system calls that need unsafe code are in a companion crate of
   Underneath's own, `underneath-system`, released with it at the same
   version, in place of `rustix` and `machine-uid`. Underneath itself still

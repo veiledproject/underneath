@@ -551,7 +551,8 @@ async fn a_name_the_application_gives_goes_where_it_says_and_nothing_is_looked_u
     // no exit relay sees it. A public name goes to Tor, which the stopped
     // session cannot start. Either way, nothing is looked up on this
     // machine.
-    session.forget_name("printer.lan");
+    assert!(session.forget_name("Printer.lan"));
+    assert!(!session.forget_name("printer.lan"));
     let error = TcpStream::connect(&net, ("printer.lan", port))
         .await
         .unwrap_err();

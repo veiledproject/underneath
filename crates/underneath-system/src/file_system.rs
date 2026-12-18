@@ -137,15 +137,23 @@ mod tests {
 
     #[test]
     fn only_a_plain_absolute_path_is_passed_on() {
-        let refused = ["", "relative/folder", "/dev/../tmp", "/dev/shm/.."];
-        for path in refused {
+        // An absolute path starts at a root on Unix, and at a drive's root
+        // on Windows.
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let refused = [
+            String::new(),
+            "relative/folder".to_owned(),
+            format!("{root}dev/../tmp"),
+            format!("{root}dev/shm/.."),
+        ];
+        for path in &refused {
             assert!(checked_path(Path::new(path)).is_none(), "{path:?}");
         }
-        assert!(checked_path(Path::new("/dev/shm")).is_some());
-        assert!(checked_path(Path::new("/dev/./shm")).is_some());
-        let longest = format!("/{}", "a".repeat(LONGEST_PATH - 1));
+        assert!(checked_path(Path::new(&format!("{root}dev/shm"))).is_some());
+        assert!(checked_path(Path::new(&format!("{root}dev/./shm"))).is_some());
+        let longest = format!("{root}{}", "a".repeat(LONGEST_PATH - root.len()));
         assert!(checked_path(Path::new(&longest)).is_some());
-        let longer = format!("/{}", "a".repeat(LONGEST_PATH));
+        let longer = format!("{root}{}", "a".repeat(LONGEST_PATH + 1 - root.len()));
         assert!(checked_path(Path::new(&longer)).is_none());
     }
 

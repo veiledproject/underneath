@@ -273,9 +273,9 @@ impl Names {
         Ok(())
     }
 
-    /// Forgets what was given for `name`.
-    pub(crate) fn forget(&mut self, name: &str) {
-        self.book.remove(&key(name));
+    /// Forgets what was given for `name`, and returns whether anything was.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        self.book.remove(&key(name)).is_some()
     }
 
     /// Sets `file` as the hosts file, read each time a name is looked for,
