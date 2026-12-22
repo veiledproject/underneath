@@ -14,6 +14,15 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- A skill for coding agents, `skills/underneath/SKILL.md`, in the format
+  of agentskills.io and in the crate's package: how to write and port code
+  that stays inside Tor, what behaves differently from tokio and std, and
+  where to read more.
+
 ## [0.2.1] - 2026-12-18
 
 ### Fixed

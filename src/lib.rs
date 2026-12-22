@@ -31,6 +31,12 @@
 //! - `private_network`, behind a feature: a private Tor network for
 //!   testing.
 //!
+//! **Using a coding agent?** Point it to the [Underneath skill], in
+//! `skills/underneath/SKILL.md` of the crate's package: what to know to
+//! write correct, leak-free code with this library.
+//!
+//! [Underneath skill]: https://github.com/veiledproject/underneath/blob/main/skills/underneath/SKILL.md
+//!
 //! # Getting started
 //!
 //! A [`Session`] is the program's network. Its [`Net`] handle is what the

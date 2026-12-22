@@ -316,6 +316,11 @@ const ALLOWED: &[Allowed] = &[
 /// The files `include_str!` and `include_bytes!` may read, by the file that
 /// reads them. They are data, never code.
 const INCLUDED: &[(&str, &str)] = &[
+    // Documentation, whose examples the documentation tests compile.
+    (
+        "checks/standalone/src/lib.rs",
+        "../../../skills/underneath/SKILL.md",
+    ),
     (
         "src/state/deflate.rs",
         "../../tests/fixtures/flate2-streams.bin",

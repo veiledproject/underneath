@@ -11,6 +11,7 @@ mod linux;
 mod mirror;
 mod network_audit;
 mod release;
+mod skill;
 mod sockets;
 mod source;
 mod standalone;

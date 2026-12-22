@@ -169,6 +169,9 @@ command that runs `onion_client` against it.
 
 - [The guide](docs/GUIDE.md) covers usage, the guarantees, configuration,
   Tor's own features and the limitations.
+- **Using a coding agent?** Point it to the
+  [Underneath skill](skills/underneath/SKILL.md): what to know to write
+  correct, leak-free code with this library.
 - [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and
   change it.
 - [SECURITY.md](SECURITY.md) says what counts as a vulnerability and how

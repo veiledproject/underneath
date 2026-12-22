@@ -5,6 +5,10 @@ what it guarantees, how it is configured, Tor's own features, what it
 leaves on the machine and what it does not do. The
 [README](../README.md) introduces it.
 
+**Using a coding agent?** Point it to the
+[Underneath skill](../skills/underneath/SKILL.md): what to know to write
+correct, leak-free code with this library.
+
 ## Getting started
 
 Add Underneath to a project:
