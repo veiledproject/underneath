@@ -21,7 +21,7 @@ follows Underneath's pin, as the guide's Building section says.
 - A skill for coding agents, `skills/underneath/SKILL.md`, in the format
   of agentskills.io and in the crate's package: how to write and port code
   that stays inside Tor, what behaves differently from tokio and std, and
-  where to read more.
+  where to read more. The guide gives the line that makes an agent read it.
 
 ## [0.2.1] - 2026-12-18
 

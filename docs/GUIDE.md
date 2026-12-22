@@ -5,9 +5,8 @@ what it guarantees, how it is configured, Tor's own features, what it
 leaves on the machine and what it does not do. The
 [README](../README.md) introduces it.
 
-**Using a coding agent?** Point it to the
-[Underneath skill](../skills/underneath/SKILL.md): what to know to write
-correct, leak-free code with this library.
+**Using a coding agent?** Set it up first, as
+[With a coding agent](#with-a-coding-agent) says.
 
 ## Getting started
 
@@ -164,6 +163,32 @@ macOS, wants `Config::sandboxed()`: the machine is then identified only
 through the system's own interfaces and files, and a pluggable
 transport, which is a program, is a mistake in the configuration. On iOS
 every session is sandboxed.
+
+### With a coding agent
+
+A coding agent asked for an ordinary feature, such as an update check,
+tends to add an HTTP library that opens its own sockets. The code
+compiles and works, and connects outside Tor. The
+[Underneath skill](../skills/underneath/SKILL.md) tells an agent how to
+write code that stays inside, but an agent rarely finds it by itself. Add
+this line to the file your agent reads its instructions from, such as
+`AGENTS.md` at the root of your project:
+
+```text
+Before writing code that uses the network, read `skills/underneath/SKILL.md` in the source of the `underneath` crate. `cargo metadata --format-version 1` gives the crate's folder, as its `manifest_path`.
+```
+
+The agent then reads the skill of the version your project uses. If that
+version's package holds no skill, give the address instead:
+
+```text
+Before writing code that uses the network, read https://raw.githubusercontent.com/veiledproject/underneath/main/skills/underneath/SKILL.md
+```
+
+If your agent has a folder for skills, you can copy the folder
+`skills/underneath` there in place of the line. Either way, review what
+the agent adds to `Cargo.toml`: a crate that connects by itself is not
+held to Underneath's guarantees.
 
 ## Async code and other libraries
 

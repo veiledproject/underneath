@@ -31,11 +31,12 @@
 //! - `private_network`, behind a feature: a private Tor network for
 //!   testing.
 //!
-//! **Using a coding agent?** Point it to the [Underneath skill], in
-//! `skills/underneath/SKILL.md` of the crate's package: what to know to
-//! write correct, leak-free code with this library.
+//! **Using a coding agent?** Add [one line to your project's
+//! instructions], so that it reads `skills/underneath/SKILL.md`, in the
+//! crate's package, before it writes network code. An agent rarely finds
+//! the skill by itself.
 //!
-//! [Underneath skill]: https://github.com/veiledproject/underneath/blob/main/skills/underneath/SKILL.md
+//! [one line to your project's instructions]: https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#with-a-coding-agent
 //!
 //! # Getting started
 //!
