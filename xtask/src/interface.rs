@@ -515,6 +515,8 @@ const REVISIONS: &[(&str, u32)] = &[
     // 0.2.1: an admitted account may open the pipe for writing, and so
     // may also create instances of it.
     ("net::windows::named_pipe::ServerOptions::admit", 2),
+    // 0.2.2: shutting it down closes its descriptor.
+    ("net::unix::pipe::Sender", 2),
 ];
 
 /// Folds a view's entries into one form for each path: an `impl` entry
