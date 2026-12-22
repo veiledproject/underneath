@@ -74,11 +74,26 @@ pub(crate) fn own() -> std::io::Result<&'static tokio::runtime::Handle> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(OWN_THREADS);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .thread_name("underneath")
-        .enable_all()
-        .build()?;
+    // Built on a thread of its own: if the system refuses one of its
+    // threads, tokio drops the unfinished runtime, which panics inside
+    // async code, where the first socket is usually made.
+    let runtime = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("underneath".to_owned())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(threads)
+                    .thread_name("underneath")
+                    .enable_all()
+                    .build()
+            })?
+            .join()
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "the crate's runtime could not be started",
+                ))
+            })
+    })?;
     Ok(OWN.get_or_init(|| runtime).handle())
 }
 
@@ -113,8 +128,8 @@ pub struct Runtime {
 
 impl Runtime {
     /// Creates a multi-threaded runtime, with one worker thread for each
-    /// core, or as many as the `TOKIO_WORKER_THREADS` environment variable
-    /// says, as tokio's does.
+    /// core. The number is never taken from the environment, so
+    /// `TOKIO_WORKER_THREADS` has no effect.
     ///
     /// This is what `#[underneath::main]` builds. Use
     /// [`Builder`] for other settings.
@@ -126,9 +141,7 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// Panics, as tokio's does, if `TOKIO_WORKER_THREADS` is set to 0 or to
-    /// anything but a number, or if the system refuses a thread the runtime
-    /// starts later, as it needs one.
+    /// Panics as [`Builder::build`] does.
     pub fn new() -> std::io::Result<Runtime> {
         Builder::new_multi_thread().build()
     }
@@ -352,7 +365,9 @@ impl Builder {
     /// # Panics
     ///
     /// Panics, as tokio's does, if the system refuses a thread the runtime
-    /// starts later, as it needs one.
+    /// starts later, as it needs one, or refuses its first when this is
+    /// called inside async code, where the unfinished runtime cannot be
+    /// dropped.
     pub fn build(&mut self) -> std::io::Result<Runtime> {
         if let Some(why) = self.invalid {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
