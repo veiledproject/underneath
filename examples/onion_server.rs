@@ -19,7 +19,7 @@
 
 use underneath::io::{self, AsyncWriteExt};
 use underneath::net::TcpListener;
-use underneath::{Config, Error, ErrorKind, Session, runtime};
+use underneath::{Config, Session, runtime};
 
 /// The port clients connect to on the onion address.
 const PORT: u16 = 7000;
@@ -40,15 +40,10 @@ async fn main() -> io::Result<()> {
     println!("listening on {addr}");
 
     // Making the address reachable takes from seconds to a minute or more,
-    // longer on the first run while the session joins the Tor network. If
-    // an attempt fails, the session keeps trying, and `reachable` waits
-    // again.
-    while let Err(error) = listener.reachable().await {
-        if Error::of(&error).map(Error::kind) != Some(ErrorKind::NotPublished) {
-            return Err(error);
-        }
-        eprintln!("{error}; still trying");
-    }
+    // longer on the first run while the session joins the Tor network. A
+    // failed upload is tried again meanwhile; an error means that the
+    // session has given the address up.
+    listener.reachable().await?;
     println!("reachable: cargo run --example onion_client -- {addr}");
 
     loop {

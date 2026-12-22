@@ -57,7 +57,8 @@ impl UnixSocket {
     /// Binds the socket to `path`, once the gate admits it.
     ///
     /// The socket's file is created as
-    /// [`UnixListener::bind`](UnixListener::bind) describes.
+    /// [`UnixListener::bind`](UnixListener::bind) describes, with the mode
+    /// given to `set_permissions`, if any, in place of the system's.
     ///
     /// # Errors
     ///

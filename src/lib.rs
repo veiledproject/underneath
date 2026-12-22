@@ -71,7 +71,8 @@
 //! name is never looked up on this machine, and the server does not learn
 //! where the program runs. The session joins the Tor network the first
 //! time a connection needs it, and what it keeps between runs to start
-//! faster is saved when the last handle to the session is dropped.
+//! faster is sealed while it runs, and again when the last handle to the
+//! session is dropped.
 //!
 //! A server serves each connection on a task of its own, spawned with
 //! [`runtime::spawn`]:
@@ -435,3 +436,9 @@ impl Turn {
 
 /// The version of this crate, from its manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The examples of the skill for coding agents, compiled as documentation
+/// tests. Those that would reach the network are never run.
+#[cfg(all(doctest, feature = "macros"))]
+#[doc = include_str!("../skills/underneath/SKILL.md")]
+struct Skill;

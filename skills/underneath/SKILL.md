@@ -15,12 +15,15 @@ name looked up on the machine, gives the user away.
 
 ## Rules
 
+They hold for the whole program. Where the code you are given breaks one,
+fix it, or tell the user if the fix goes beyond what they asked for.
+
 1. **Open every connection with Underneath.** In code that reaches the
    Internet, don't use `tokio::net`, `std::net`, or a library that opens
-   its own sockets or resolves names itself, such as reqwest with its
-   defaults, a DNS resolver, or a database, telemetry or crash-report
-   client. Don't start a program that does, such as `curl`. Use a library
-   that accepts a stream you give it.
+   its own sockets or resolves names itself, such as reqwest or ureq,
+   however configured, a DNS resolver, or a database, telemetry or
+   crash-report client. Don't start a program that does, such as `curl`.
+   Use a library that accepts a stream you give it and opens nothing else.
 2. **Never work around a failure by connecting directly.** `Unsupported`
    and refusals are the protection working. Report the error, or change
    the design.
@@ -31,10 +34,13 @@ name looked up on the machine, gives the user away.
 4. **Create one `Session` for the program** and share it, or the `Net`
    handles from `session.net()`. Both are cheap to clone. A session for
    each request starts a Tor client for each.
-5. **Use TLS for anything private.** Tor hides who is connecting, not
+5. **Open addresses the program did not choose with `net.strict()`**, such
+   as redirects, links and feeds. That handle refuses this machine and the
+   local network, which a server could otherwise send the program to.
+6. **Use TLS for anything private.** Tor hides who is connecting, not
    what is sent: the exit relay reads plain HTTP. Onion addresses are
    encrypted end to end without it.
-6. **Send nothing that identifies the user** unless they asked for it,
+7. **Send nothing that identifies the user** unless they asked for it,
    such as a host name, a user name, a local path or a telling
    `User-Agent`. Underneath does not inspect what the program sends.
 
@@ -78,6 +84,9 @@ async fn main() -> io::Result<()> {
   seconds to a minute. Call `session.start().await?` first to wait for it
   on its own. A short timeout around the first connection cancels the
   start each time, so it never succeeds.
+- Underneath limits how long opening a stream may take, not how long the
+  far end may stay silent. Put `tokio::time::timeout` around handshakes
+  and reads (`cargo add tokio --features time`).
 - If the program needs nothing on this machine or its local network, use
   `Config::new("myapp").strict()`, which refuses every direct connection.
   By default those are allowed and reported to `Config::on_event`.
@@ -90,9 +99,12 @@ async fn main() -> io::Result<()> {
 2. Pass `&net` as the first argument of `connect`, `bind` and the other
    constructors.
 3. Take I/O traits from `underneath::io`. They are tokio's own.
-4. Search the project and its dependencies for sockets that remain:
-   `tokio::net`, `std::net::TcpStream`, `UdpSocket`, `to_socket_addrs`,
-   `reqwest`, `hyper_util::client::legacy::connect::HttpConnector`.
+4. Search the project for what remains: `std::net`, `tokio::net`, `net::{`,
+   `lookup_host`, `ToSocketAddrs`, `HttpConnector`, `socket2` and
+   `Command::new`. Check each use.
+5. Look for libraries that connect by themselves with
+   `cargo tree --edges normal --invert <crate>`: `reqwest`, `ureq`, `curl`,
+   `hickory-resolver`, `quinn`, `native-tls`, `rustls-platform-verifier`.
 
 What behaves differently through Tor:
 
@@ -103,38 +115,64 @@ What behaves differently through Tor:
 | `shutdown()` to signal the end of a request | The far end sees no end until the stream is dropped. Use a length or a delimiter. |
 | `as_raw_fd()`, `TryFrom<std::net::TcpStream>` | Not implemented. For code that needs a descriptor, use `underneath::io::system_socket(stream)`. |
 | `local_addr()`, `set_nodelay()` and other socket options, on a stream through Tor | Fail with `Unsupported`. Leave them out: data is sent as it is written. |
+| `net::blocking` through Tor inside an async runtime, `spawn_blocking` included | Fails. Use `underneath::net` there, or a thread from `std::thread::spawn`. |
 | Short timeouts | Paths through Tor are slower. Allow tens of seconds to connect. |
 
 ## TLS and HTTP
 
 A stream goes into any library that takes tokio's `AsyncRead` and
-`AsyncWrite`. With tokio-rustls:
+`AsyncWrite`. With tokio-rustls, and Mozilla's roots from webpki-roots:
 
 ```rust,no_run
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use underneath::Net;
 use underneath::io;
 use underneath::net::TcpStream;
 
+fn tls_config() -> io::Result<Arc<ClientConfig>> {
+    // Roots built into the program, so nothing is fetched to check a
+    // certificate.
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 async fn connect_tls(
     net: &Net,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<ClientConfig>,
     host: &str,
 ) -> io::Result<TlsStream<TcpStream>> {
-    let stream = TcpStream::connect(net, (host, 443)).await?;
     let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-    TlsConnector::from(config).connect(name, stream).await
+    // Joining the Tor network is outside the timeout, which would cancel it.
+    net.start().await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let stream = TcpStream::connect(net, (host, 443)).await?;
+        TlsConnector::from(config).connect(name, stream).await
+    })
+    .await?
 }
 ```
 
+- **Certificates**: don't use `native-tls`, `tokio-native-tls` or
+  `rustls-platform-verifier`, though they take a stream. The system may
+  fetch revocation data or certificates to check one, outside Tor, which
+  shows what the user visits.
 - **HTTP**: use hyper 1's `client::conn` on the TLS stream, wrapped in
   `hyper_util::rt::TokioIo`. A client that pools connections needs a
   connector that calls `underneath::net::TcpStream::connect`.
 - **WebSocket**: use the function that takes a stream, such as
-  tokio-tungstenite's `client_async`, not `connect_async`.
+  tokio-tungstenite's `client_async`, not `connect_async`. For `wss://`,
+  give it the TLS stream: it adds no TLS itself, whatever the URL says.
 - **Any other protocol**: look for a function that takes a stream or a
   connector. If a library has neither, it cannot be used.
 
@@ -145,7 +183,7 @@ Clients reach it through Tor, with no open port or public address:
 ```rust,no_run
 use underneath::io::{self, AsyncWriteExt};
 use underneath::net::TcpListener;
-use underneath::{Config, Error, ErrorKind, Session, runtime};
+use underneath::{Config, Session, runtime};
 
 #[underneath::main]
 async fn main() -> io::Result<()> {
@@ -156,13 +194,9 @@ async fn main() -> io::Result<()> {
     session.add_onion_key(key)?;
 
     let listener = TcpListener::bind(&session.net(), &addr).await?;
-    // Publishing takes up to several minutes. After a failure the session
-    // keeps trying, so wait again.
-    while let Err(error) = listener.reachable().await {
-        if Error::of(&error).map(Error::kind) != Some(ErrorKind::NotPublished) {
-            return Err(error);
-        }
-    }
+    // Publishing takes up to several minutes, retries included. Don't call
+    // this in a loop: an error is final for this listener.
+    listener.reachable().await?;
     println!("reachable at {addr}");
     loop {
         let (mut stream, _) = listener.accept().await?;
@@ -174,7 +208,9 @@ async fn main() -> io::Result<()> {
 ```
 
 The peer address of an accepted stream is unspecified: don't use it for
-access control, rate limits or logs. An address that must outlive the
+access control, rate limits or logs. Limit the connections served at
+once, for example with `tokio::sync::Semaphore`, and the time each may
+take. An address that must outlive the
 machine needs its key backed up with `OnionKey::write_service_dir`.
 
 ## Handle errors
@@ -192,7 +228,9 @@ fn explain(error: &std::io::Error) -> &'static str {
         Some(ErrorKind::LocalName) => "a local name, which is never sent to Tor",
         Some(ErrorKind::ExitRefused) => "the exit relay refuses this address or port",
         Some(ErrorKind::OnionNeedsKey) => "the onion service requires a client key",
+        Some(ErrorKind::Obsolete) => "the program needs a newer release to use Tor",
         Some(_) => "the connection through Tor failed",
+        None if error.kind() == std::io::ErrorKind::Unsupported => "Tor cannot do this",
         None => "the input was wrong, or the system failed",
     }
 }
@@ -201,14 +239,17 @@ fn explain(error: &std::io::Error) -> &'static str {
 - `LocalName`: a single label, or a name such as `printer.lan`. Give its
   address with `Config::resolve` or in the hosts file.
 - `TimedOut`, `NoPath`, `Reset`: paths through Tor fail now and then. A
-  few retries with a delay are reasonable.
+  few retries with a delay are reasonable. Send a request again only if
+  repeating it does no harm: the first may have arrived.
 - `ErrorKind` is `#[non_exhaustive]`: keep a wildcard arm.
 
 ## Keep users apart
 
 Connections to one host may share a path through Tor. Where the program
 acts for several users or identities, give each a handle of its own with
-`net.isolated("alice")`. Use `net.keeping_exit()` for a site that expects
+`net.isolated("alice")`, and a TLS configuration, HTTP client, connection
+pool and cookies of its own too: a shared one links them, by resumed TLS
+sessions or reused connections. Use `net.keeping_exit()` for a site that expects
 one client address during a login. Pass `net.strict()` to code that must
 reach nothing but Tor.
 
@@ -224,8 +265,8 @@ network.
 ## Find out more
 
 Don't guess an item's name or signature. The crate's package holds
-documentation that matches the version in use, in
-`~/.cargo/registry/src/*/underneath-<version>/`:
+documentation that matches the version in use. Its folder is that of its
+`manifest_path` in `cargo metadata --format-version 1`:
 
 - `interface.json` lists the public items with their signatures: search
   it for a name.

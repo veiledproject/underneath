@@ -860,10 +860,10 @@ impl TcpListener {
     /// Waits until the listener can be reached, as the async
     /// [`TcpListener::reachable`](crate::net::TcpListener::reachable) does.
     ///
-    /// It returns at the first failure to publish the address, with
-    /// [`ErrorKind::NotPublished`](crate::ErrorKind::NotPublished), while
-    /// the Tor client keeps trying, and
-    /// [`Event::Unreachable`](crate::Event::Unreachable) reports it.
+    /// It fails with
+    /// [`ErrorKind::NotPublished`](crate::ErrorKind::NotPublished) once the
+    /// Tor client has given up publishing the address, and so does every
+    /// later call, at once.
     ///
     /// # Errors
     ///

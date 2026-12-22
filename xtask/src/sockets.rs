@@ -317,10 +317,7 @@ const ALLOWED: &[Allowed] = &[
 /// reads them. They are data, never code.
 const INCLUDED: &[(&str, &str)] = &[
     // Documentation, whose examples the documentation tests compile.
-    (
-        "checks/standalone/src/lib.rs",
-        "../../../skills/underneath/SKILL.md",
-    ),
+    ("src/lib.rs", "../skills/underneath/SKILL.md"),
     (
         "src/state/deflate.rs",
         "../../tests/fixtures/flate2-streams.bin",

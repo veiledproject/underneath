@@ -109,10 +109,9 @@ pub enum ErrorKind {
     /// connections have been made, or give the same key.
     OnionKeyInUse,
     /// The onion address could not be announced on the Tor network (its
-    /// descriptor was not published), so clients cannot reach it yet. The
-    /// session keeps trying, and
-    /// [`Event::Reachable`](crate::Event::Reachable) reports when it
-    /// succeeds.
+    /// descriptor was not published), and the Tor client has given it up, so
+    /// clients cannot reach it. To try again, drop every listener on the
+    /// address and bind it anew.
     NotPublished,
     /// The clients given for an onion address cannot be admitted: there
     /// are none, where an address that admits only the clients it names

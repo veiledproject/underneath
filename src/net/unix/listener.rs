@@ -42,7 +42,9 @@ impl UnixListener {
     /// a folder that only that user may enter, which works on every system
     /// and from the moment the socket exists. A mode set afterwards with
     /// `std::fs::set_permissions` applies only from then on, and the
-    /// listener is already listening when this call returns.
+    /// listener is already listening when this call returns. On Linux and
+    /// Android, `UnixSocket::set_permissions` sets the mode the file is
+    /// created with.
     ///
     /// The path is used as given: a relative path is resolved against the
     /// working folder, and symbolic links in it are followed. An existing

@@ -170,9 +170,10 @@ pub enum Event {
     /// introduction points or uploads of its descriptor, has lasted six
     /// minutes with no client reaching the address, as when the session
     /// went offline. A new round of uploads of the descriptor does not make
-    /// the address unreachable: the last one still stands. The session
-    /// keeps trying, and [`Event::Reachable`] reports when it is reachable
-    /// again. Reported to the same observers as that event.
+    /// the address unreachable: the last one still stands. After trouble the
+    /// session keeps trying, and [`Event::Reachable`] reports when the
+    /// address is reachable again; an address that cannot be announced is
+    /// given up until it is listened on anew. Reported to the same observers as that event.
     #[non_exhaustive]
     Unreachable {
         /// The onion address, with `.onion`.

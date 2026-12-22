@@ -302,13 +302,14 @@ impl TcpListener {
     /// # Errors
     ///
     /// Returns an error holding the crate's [`Error`](crate::Error). With
-    /// [`ErrorKind::NotPublished`](crate::ErrorKind::NotPublished), it
-    /// returns at the first failure to publish the address, while the Tor
-    /// client keeps trying:
-    /// [`Event::Unreachable`](crate::Event::Unreachable) reports the
-    /// failure and [`Event::Reachable`](crate::Event::Reachable) the
-    /// success, and a later call waits again. Once the client has ended, it
-    /// fails as [`TcpListener::accept`] does.
+    /// [`ErrorKind::NotPublished`](crate::ErrorKind::NotPublished), the Tor
+    /// client has given up publishing the address, which
+    /// [`Event::Unreachable`](crate::Event::Unreachable) reports too. A
+    /// later call then returns the same error at once, so don't call this
+    /// in a loop: to try again, drop every listener on the address and bind
+    /// it anew. An upload that fails is no such error: the client tries it
+    /// again, and this waits meanwhile. Once the client has ended, it fails
+    /// as [`TcpListener::accept`] does.
     pub async fn reachable(&self) -> std::io::Result<()> {
         let reach = match &self.inner {
             Inner::Onion(incoming, _) => crate::locked(incoming).reach(),

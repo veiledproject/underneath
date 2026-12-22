@@ -10,7 +10,9 @@
 //! A Unix socket stays on this machine, and that is all the gate checks.
 //! Which local users may connect or send to a socket is for the system to
 //! decide, through the permissions of the socket's file and of the folders
-//! above it. The crate leaves those permissions as the system creates them;
+//! above it. The crate leaves those permissions as the system creates them,
+//! unless the application sets them before it binds, with
+//! `UnixSocket::set_permissions` on Linux and Android;
 //! [`UnixListener::bind`](super::UnixListener::bind) describes what they
 //! are.
 //!
