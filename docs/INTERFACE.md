@@ -53,7 +53,8 @@ An **item** has:
 - `takes_net`: whether it takes the session's handle, `&Net`.
 - `traits`: for a type, the traits that parse it, write it as text, give
   its default or let it be given as an address: `FromStr`, `Display`,
-  `Default` and `ToSocketAddrs`.
+  `Default` and `ToSocketAddrs`, each written as the header of its
+  implementation, such as `impl Display for OnionAddr`.
 - `systems`: the systems it exists on.
 - `revision`: a number the crate raises when the item's behaviour
   changes in a way a binding must follow, though its signature does not.

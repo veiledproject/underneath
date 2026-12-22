@@ -109,8 +109,8 @@ seal that fails is tried again later; until one has worked, the next run
 starts from what was sealed before, or cold.
 
 `Config::new` takes the application's name, which keeps its state and
-working folders separate from other applications'. The name is used as
-the state's folder in the user's cache folder (`~/.cache/myapp` on Linux,
+working folders separate from other applications'. The name, in lower
+case, is the state's folder in the user's cache folder (`~/.cache/myapp` on Linux,
 `~/Library/Caches/myapp` on macOS, `%LOCALAPPDATA%\myapp` on Windows), so
 it must be a plain file name on every system: letters, digits, `-`, `_`
 and `.`, at most 64 bytes, not starting or ending with a dot, and not a
@@ -186,7 +186,8 @@ Before writing code that uses the network, read https://raw.githubusercontent.co
 ```
 
 If your agent has a folder for skills, you can copy the folder
-`skills/underneath` there in place of the line. Either way, review what
+`skills/underneath` there in place of the line, and copy it again when
+you update the crate. Either way, review what
 the agent adds to `Cargo.toml`: a crate that connects by itself is not
 held to Underneath's guarantees.
 
@@ -437,7 +438,9 @@ transports, and, behind a feature, `private_network`. Behind these types:
   through `AsHandle` and `AsRawHandle`. In their place,
   `ServerOptions::admit` names the accounts that may open a pipe, by their
   SIDs: only they, the pipe's owner and the system can, and no one logged
-  on over the network. `NamedPipeServer::client_account` says which
+  on over the network. An admitted account can also create instances of
+  the pipe, and a client may connect to one of those in place of the
+  server, so admit only accounts trusted as the server is. `NamedPipeServer::client_account` says which
   account connected, and with accounts named, `connect` disconnects a
   client of any other.
 
@@ -926,9 +929,11 @@ the address only once its descriptor has reached the Tor network, which
 takes from seconds to several minutes after the first listener is bound.
 `reachable()` waits until the first client reaches the address or a
 whole round of uploads of the descriptor has finished, whichever comes
-first, and `Event::Reachable` reports it. It returns
-`ErrorKind::NotPublished` at the first failure to publish the address,
-while Tor keeps trying and `Event::Unreachable` reports it.
+first, and `Event::Reachable` reports it. A failed upload is tried again
+meanwhile. It returns `ErrorKind::NotPublished` once Tor has given up
+publishing the address, which `Event::Unreachable` reports too. A later
+call then returns the same error at once: to try again, drop every
+listener on the address and bind it anew.
 
 Code that keys on the peer address, such as a rate limiter, an access log
 or a session store, has nothing to key on there. A listener can report
@@ -1353,8 +1358,10 @@ only what C Tor is built to provide.
 
 - It does not control who may connect to a Unix socket it binds. The
   system creates the socket's file with every permission the process's
-  umask allows, and the crate sets none: with a umask of `022` only the
-  user may connect, with `000` every user on the machine can. Some systems
+  umask allows, and the crate narrows none by itself: with a umask of
+  `022` only the user may connect, with `000` every user on the machine
+  can. On Linux and Android an application can set the mode before it
+  binds, with `UnixSocket::set_permissions`. Some systems
   do not check a socket's own permissions at all. A socket in a folder
   only the user can enter is private to the user on every system, so put
   it in one. An abstract name on Linux has no permissions at all.
@@ -1423,7 +1430,7 @@ It is tested on every platform below, and supported on those alone:
 |---|---|---|
 | Linux, glibc | x86_64, arm64 | the platform checks, on a machine of each; the shared checks, on x86_64 |
 | Linux, musl | x86_64, arm64 | the offline tests of the workspace, with every feature and SQLite built in, in Alpine, on a machine of each |
-| Linux, glibc | armv7, ppc64le, s390x | the crate's offline tests with SQLite built in, under emulation, nightly and before each release, except the few the emulator cannot run |
+| Linux, glibc | armv7, ppc64le, s390x | the crate's offline tests with SQLite built in, under emulation, except the few the emulator cannot run |
 | macOS | arm64, x86_64 | the platform checks, on a machine of each |
 | Windows | x86_64, arm64 | the platform checks, on a machine of each, with SQLite built in; on x86_64, also built and linted with MinGW-w64 and tested under Wine |
 
@@ -1431,8 +1438,8 @@ The platform checks are those whose result can differ from one system to
 another, because code is compiled for one system only: clippy, the
 documentation and the tests of the workspace with the default features,
 and clippy, the library's tests and the tests of host runtimes with the
-optional features. The shared checks run once, on Linux on x86_64: the
-formatting, clippy for the release profile, the build with the oldest
+optional features, and the interface catalogue. The shared checks run
+once, on Linux on x86_64: the formatting, clippy for the release profile, the build with the oldest
 supported Rust, the documentation and its examples without the default
 features, the checks of the crate's boundaries and dependencies, the
 network audit, and the comparison of `net` with `tokio::net`, whose

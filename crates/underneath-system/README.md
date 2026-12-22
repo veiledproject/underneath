@@ -8,8 +8,9 @@ instead.
 This crate holds the few system calls Underneath makes that need unsafe
 code, so that Underneath itself can forbid it: whether a folder's file
 system keeps its files in memory, the flags that keep opening a file from
-following a link or waiting, and the identifier the system gives the
-machine.
+following a link or waiting, the identifier the system gives the
+machine, the index of a network interface, and on Windows which accounts
+may open a named pipe and which account has connected to one.
 
 Every call treats both sides as untrusted. Its inputs are checked before
 the call, it writes only into fixed buffers of the crate's own, and its

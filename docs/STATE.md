@@ -62,7 +62,7 @@ authority. If that name is longer than a folder's name may be, nothing is
 kept. `purge` and `purge_in` with the application's name leave that
 folder as it is; give them the name with its suffix to purge it.
 
-`<application>` is the name given to `Config::new`. It must be a plain
+`<application>` is the name given to `Config::new`, in lower case. It must be a plain
 file name on every system, so that a name valid on one is valid on all:
 letters, digits, `-`, `_` and `.`, at most 64 bytes, not starting with a
 dot (which would hide it) or ending with one (which Windows drops), and
@@ -81,8 +81,8 @@ user owns. Any other folder is left alone: nothing is read, written or
 removed in it. The file is private to the user (mode `0600`), and only a
 regular file is read. A link in its place is not followed: the path is
 checked before opening and the opened file after, on every system, and
-on Linux, Apple's systems and Windows the open call itself refuses a
-link. The folder is removed when it is left empty, by a run that kept
+on Linux, Android, Apple's systems, the BSDs and Windows the open call
+itself refuses a link. The folder is removed when it is left empty, by a run that kept
 nothing and by `purge`, which also wipes the kept onion keys.
 
 A session that is asked to keep its state but cannot on this run reports
