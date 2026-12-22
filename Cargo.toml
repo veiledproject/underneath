@@ -1,7 +1,7 @@
 [package]
 name = "underneath"
 description = "A networking library for Rust in which every connection is anonymous by default. Nothing to install, no proxy to configure, no server of your own to run."
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -56,13 +56,13 @@ private-network = []
 # this one at the same version. It is the one crate found by its path, so
 # that the two are built and checked together; the exact version is what
 # crates.io takes once both are published.
-underneath-macros = { version = "=0.2.1", path = "crates/underneath-macros", optional = true }
+underneath-macros = { version = "=0.2.2", path = "crates/underneath-macros", optional = true }
 # The system calls that need unsafe code, which this crate forbids in its
 # own: whether a folder's file system is in memory, the flags that keep an
 # open from following a link or waiting, and the machine's identifier. A
 # companion crate released with this one at the same version, found by its
 # path for the same reason.
-underneath-system = { version = "=0.2.1", path = "crates/underneath-system" }
+underneath-system = { version = "=0.2.2", path = "crates/underneath-system" }
 # Each Arti crate is pinned to exactly one release. The crate copies
 # private parts of that arti-client and relies on others, which a later
 # release in the same series may change without notice, and an

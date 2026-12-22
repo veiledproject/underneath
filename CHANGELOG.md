@@ -14,7 +14,7 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-22
 
 ### Added
 
@@ -30,8 +30,19 @@ follows Underneath's pin, as the guide's Building section says.
 
 - tokio 1.55 is the oldest release Underneath builds with, and
   `underneath-system` takes `windows-sys` 0.101 on Windows.
+- The pins of `safelog` (0.10.2) and `fs-mistrust` (0.16.2) moved.
 - Shutting down a `unix::pipe::Sender` closes the pipe, so its reader sees
-  the end at once, as with tokio 1.55.
+  the end at once, as with tokio 1.55. After that a write fails with
+  `BrokenPipe`, and `as_fd` and `as_raw_fd` panic.
+
+### Fixed
+
+- The first socket made inside async code returns an error, where it
+  panicked, if the system refuses the threads of Underneath's runtime.
+- The documentation of `TcpListener::reachable` said that a later call
+  waits again after `NotPublished`. It returns the same error at once, so
+  a loop around it, as in the `onion_server` example, never ended: to try
+  again, listen on the address anew.
 
 ## [0.2.1] - 2026-12-18
 
