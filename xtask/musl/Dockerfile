@@ -4,7 +4,7 @@
 # moved, and one of another release has rustup look for the toolchain
 # inside a container that has no network. `cargo xtask standalone` holds
 # the two together.
-FROM rust:1.100.1-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
 # What AWS-LC and SQLite need to build from source, which the musl build
 # does: Alpine has no SQLite for the crate to link otherwise.
 RUN apk add --no-cache musl-dev make cmake perl linux-headers

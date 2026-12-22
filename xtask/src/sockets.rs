@@ -766,6 +766,7 @@ const CALLING: &[Calling] = &[
             ("net::UnixDatagram::bind", 0),
             ("net::UnixDatagram::unbound", 0),
             ("net::UnixListener::bind", 0),
+            ("net::UnixSocket::new_stream", 0),
             ("net::UnixStream::connect", 0),
             ("net::lookup_host", 0),
         ],

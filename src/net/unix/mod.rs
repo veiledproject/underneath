@@ -63,9 +63,10 @@ mod split;
 pub(crate) mod stream;
 
 pub use split::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, ReuniteError, WriteHalf};
-/// tokio's Unix socket addresses, peer credentials and the identifiers they
-/// hold, re-exported because they are plain values and reach nothing.
-pub use tokio::net::unix::{SocketAddr, UCred, gid_t, pid_t, uid_t};
+/// tokio's Unix socket addresses, permissions, peer credentials and the
+/// identifiers they hold, re-exported because they are plain values and
+/// reach nothing.
+pub use tokio::net::unix::{Permissions, SocketAddr, UCred, gid_t, mode_t, pid_t, uid_t};
 
 use crate::gate::Endpoint;
 

@@ -106,7 +106,7 @@ tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tok
 tor-hsservice = { version = "=0.49.0", default-features = false, features = ["restricted-discovery"] }
 # Formats an onion address from its key. Arti already depends on it, at
 # this version.
-safelog = { version = "=0.10.1", default-features = false }
+safelog = { version = "=0.10.2", default-features = false }
 # The messages that accept or refuse a stream requested of an onion
 # address. Arti already depends on it, at this version.
 tor-cell = { version = "=0.49.0", default-features = false }
@@ -128,7 +128,7 @@ tor-keymgr = { version = "=0.49.0", default-features = false }
 tor-config = { version = "=0.49.0", default-features = false }
 tor-llcrypto = { version = "=0.49.0", default-features = false }
 # Arti's checks that a file or folder is private to the user.
-fs-mistrust = { version = "=0.16.1", default-features = false }
+fs-mistrust = { version = "=0.16.2", default-features = false }
 # The subprotocols Arti supports as a client, taken from the crates that
 # list them, to compare with what the Tor network recommends; arti-client's
 # own list is private. tor-proto's `stream-ctrl` gives a stream's circuit,
@@ -149,7 +149,7 @@ futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-io = { version = "0.3", default-features = false, features = ["std"] }
 # The foundation: the runtime, sockets and timers that the crate's `net`
 # is built on.
-tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 # Trait identity: `BufMut`, which the read methods take, as tokio's do.
 bytes = "1"
 # Unsafe system calls: the socket options tokio does not set (keepalive

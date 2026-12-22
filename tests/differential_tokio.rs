@@ -300,6 +300,7 @@ macro_rules! scenarios {
             seen.push(format!("bind no address: {}", with_message(&$new!(net::TcpListener::bind(none)).await)));
             seen.push(format!("udp bind no address: {}", with_message(&$new!(net::UdpSocket::bind(none)).await)));
             seen.push(format!("a ttl out of range: {}", outcome(&listener.set_ttl(256))));
+            seen.push(format!("listener take_error: {}", outcome(&listener.take_error().map(|error| error.is_some()))));
             let (stream, _server, _listener) = pair().await?;
             seen.push(format!("stream ttl out of range: {}", outcome(&stream.set_ttl(256))));
             seen.push(format!("take_error: {}", outcome(&stream.take_error().map(|error| error.map(|error| error.kind())))));
@@ -507,6 +508,18 @@ macro_rules! scenarios {
             let path = scratch.join("listener");
             let listener = $new!(net::UnixListener::bind(&path))?;
             seen.push(format!("listener at its path: {}", listener.local_addr()?.as_pathname() == Some(path.as_path())));
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let private = scratch.join("private");
+                let socket = $new!(net::UnixSocket::new_stream())?;
+                let owner_only = net::unix::Permissions::from_mode(0o600);
+                socket.set_permissions(owner_only)?;
+                socket.bind(&private)?;
+                let mode = std::fs::metadata(&private)?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+                seen.push(format!("permissions once bound: {}", with_message(&socket.set_permissions(owner_only))));
+            }
             seen.push(format!("binding the same path again: {}", outcome(&$new!(net::UnixListener::bind(&path)).map(|_| ()))));
             let (client, accepted) = tokio::join!($new!(net::UnixStream::connect(&path)), listener.accept());
             let (client, (server, from)) = (client?, accepted?);
@@ -581,6 +594,11 @@ macro_rules! scenarios {
             seen.push(format!("try_read with nothing sent: {}", outcome(&receiver.try_read(&mut buf))));
             drop(sender);
             seen.push(format!("read after the sender closed: {}", outcome(&receiver.read(&mut buf).await)));
+            let (mut sender, mut receiver) = net::unix::pipe::pipe()?;
+            sender.shutdown().await?;
+            seen.push(format!("read after the sender shut down: {}", outcome(&receiver.read(&mut buf).await)));
+            seen.push(format!("write after shutdown: {}", with_message(&sender.write(b"late").await)));
+            seen.push(format!("descriptor after shutdown: {}", with_message(&sender.into_blocking_fd().map(|_| ()))));
             let file = scratch.join("file");
             std::fs::write(&file, b"no pipe")?;
             let options = net::unix::pipe::OpenOptions::new();

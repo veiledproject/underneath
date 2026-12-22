@@ -406,6 +406,21 @@ impl TcpListener {
         }
     }
 
+    /// Returns the value of the `SO_ERROR` option.
+    ///
+    /// A listener on an onion address has no socket and always returns
+    /// `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from the system.
+    pub fn take_error(&self) -> std::io::Result<Option<std::io::Error>> {
+        match &self.inner {
+            Inner::Onion(..) => Ok(None),
+            Inner::Direct(listener) => listener.take_error(),
+        }
+    }
+
     /// Gets the value of the `IP_TTL` option for a listener on a private
     /// address.
     ///

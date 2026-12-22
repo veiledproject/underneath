@@ -2,7 +2,7 @@
 # a tag can be moved, and one of another release has rustup look for the
 # toolchain inside a container that has no network. `cargo xtask standalone`
 # holds the two together.
-FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
+FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
 # `cargo xtask mingw`: the workspace built and linted for Windows with
 # MinGW-w64, the x86_64-pc-windows-gnu target, on the machine's own
 # architecture, and its tests run under Wine where the machine is of

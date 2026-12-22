@@ -69,6 +69,20 @@ impl UnixSocket {
         crate::direct::unix_socket_bind(&self.inner, path)
     }
 
+    /// Sets the mode that [`UnixSocket::bind`] creates the socket's file
+    /// with, less what the process's `umask` takes away.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a socket already bound to a path. System errors are passed
+    /// on.
+    // The mode needs no limit here: every value fits the system's type, and
+    // the system ignores the bits that are not permissions.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn set_permissions(&self, perm: super::Permissions) -> std::io::Result<()> {
+        self.inner.set_permissions(perm)
+    }
+
     /// Converts the socket into a listener on the path it is bound to.
     ///
     /// # Errors

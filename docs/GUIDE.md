@@ -242,8 +242,8 @@ over meets these differences:
   `AsSocket` on Windows), and no type converts from the standard
   library's with `TryFrom`; use `from_std`. `TcpSocket` and `UnixSocket`
   are not made from a raw descriptor.
-- `take_error` on a stream through Tor, and on a blocking listener on an
-  onion address, returns `Ok(None)`: there is no socket to ask.
+- `take_error` on a stream through Tor, and on a listener on an onion
+  address, returns `Ok(None)`: there is no socket to ask.
 - A datagram to a multicast or broadcast destination fails with
   `io::ErrorKind::InvalidInput`, as any address that is not a destination
   does. Enabling broadcast or joining a multicast group fails with

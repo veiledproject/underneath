@@ -22,6 +22,16 @@ follows Underneath's pin, as the guide's Building section says.
   of agentskills.io and in the crate's package: how to write and port code
   that stays inside Tor, what behaves differently from tokio and std, and
   where to read more. The guide gives the line that makes an agent read it.
+- What tokio 1.55 added to `tokio::net`: `TcpListener::take_error`, and
+  `UnixSocket::set_permissions` on Linux and Android, with
+  `unix::Permissions` and `unix::mode_t`.
+
+### Changed
+
+- tokio 1.55 is the oldest release Underneath builds with, and
+  `underneath-system` takes `windows-sys` 0.101 on Windows.
+- Shutting down a `unix::pipe::Sender` closes the pipe, so its reader sees
+  the end at once, as with tokio 1.55.
 
 ## [0.2.1] - 2026-12-18
 

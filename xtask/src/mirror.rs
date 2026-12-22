@@ -40,7 +40,7 @@ use std::path::Path;
 use crate::json::Value;
 
 /// The tokio release, major and minor, that the list was reviewed against.
-pub(crate) const REVIEWED_TOKIO: &str = "1.54";
+pub(crate) const REVIEWED_TOKIO: &str = "1.55";
 
 /// The Rust release, major and minor, that the list was reviewed against:
 /// the release of the standard library that `net::blocking` mirrors, and of the

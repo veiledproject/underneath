@@ -190,6 +190,7 @@ macro_rules! mirror {
             let _: SocketAddr = listener.local_addr()?;
             let ttl: u32 = listener.ttl()?;
             let (): () = listener.set_ttl(ttl)?;
+            let _: Option<io::Error> = listener.take_error()?;
             let standard: std::net::TcpListener = listener.into_std()?;
             let _: net::TcpListener = $new!(net::TcpListener::from_std(standard))?;
             Ok(())
@@ -547,6 +548,7 @@ macro_rules! mirror {
             is_async_write::<net::unix::OwnedWriteHalf>();
             is_async_read::<net::unix::pipe::Receiver>();
             is_async_write::<net::unix::pipe::Sender>();
+            is_value::<net::unix::Permissions>();
             is_value::<net::unix::UCred>();
             is_options::<net::unix::pipe::OpenOptions>();
             let _: net::unix::uid_t = 0_u32;
@@ -660,6 +662,11 @@ macro_rules! mirror {
         #[cfg(unix)]
         pub(crate) async fn unix_socket(path: &std::path::Path) -> io::Result<()> {
             let socket: net::UnixSocket = $new!(net::UnixSocket::new_stream())?;
+            let mode: net::unix::mode_t = 0o600;
+            let permissions: net::unix::Permissions = net::unix::Permissions::from_mode(mode);
+            let _: net::unix::mode_t = permissions.mode();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let (): () = socket.set_permissions(permissions)?;
             let (): () = socket.bind(path)?;
             let backlog: u32 = 128;
             let _: net::UnixListener = socket.listen(backlog)?;

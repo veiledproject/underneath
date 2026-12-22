@@ -153,6 +153,11 @@ impl OpenOptions {
 /// It comes from [`pipe`], from [`OpenOptions::open_sender`], or from a
 /// pipe end the application opened itself, taken in with
 /// [`Sender::from_file`] or [`Sender::from_owned_fd`].
+///
+/// Shutting a sender down closes its descriptor, so the reader sees the end
+/// of the pipe. After that, a write, a wait for readiness and a conversion
+/// to an owned descriptor fail with `io::ErrorKind::BrokenPipe`, and
+/// `as_fd` and `as_raw_fd` panic.
 #[derive(Debug)]
 pub struct Sender {
     inner: tokio::net::unix::pipe::Sender,
