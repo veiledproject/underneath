@@ -174,7 +174,7 @@ jobs:
     needs: github-release
     if: ${{ !cancelled() && needs.github-release.result == 'success' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     # Only release tags may use the environment. It holds the private key
     # of the organization's app that may start the site's workflows, and
     # nothing else; the app's client ID is a variable of it.
@@ -203,7 +203,7 @@ jobs:
         if: env.HAS_KEY == 'true'
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for _ in $(seq 60); do
+          while [ "$SECONDS" -lt 600 ]; do
             latest=$(curl --silent --fail --max-time 20 \
               --user-agent "underneath-release (github.com/veiledproject/underneath)" \
               https://crates.io/api/v1/crates/underneath \

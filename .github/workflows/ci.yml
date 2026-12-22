@@ -1,6 +1,6 @@
 # Runs the pipeline, every check that needs no network beyond downloads, on
-# every push, pull request and night. Nothing here reaches the Tor network;
-# the live proof has a workflow of its own. A release promotes main's run
+# every push and pull request, and once a week. Nothing here reaches the Tor
+# network; the live proof has a workflow of its own. A release promotes main's run
 # of the tagged commit: its crates are the ones published.
 name: ci
 
@@ -10,10 +10,10 @@ on:
   push:
     branches: ["**"]
   pull_request:
-  # Nightly, so the caches stay warm and the newest crates of each image are
-  # tried even on a quiet day.
+  # Weekly, so that a change to the runners' images or a new advisory shows
+  # even when nothing is pushed.
   schedule:
-    - cron: "37 2 * * *"
+    - cron: "37 2 * * 1"
   # Run by hand from the Actions tab, on any branch.
   workflow_dispatch:
 
