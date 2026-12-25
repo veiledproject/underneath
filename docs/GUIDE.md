@@ -695,7 +695,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
 
   A connection takes the interface named when it is made; those made
   before keep theirs, and fail if that interface goes away, after which
-  Tor makes new ones. Where the system refuses, or has no such option, as
+  Tor makes new ones; `Session::reconnect` replaces them while they still
+  work. Where the system refuses, or has no such option, as
   on Windows, the call fails, so that connection is not made and Tor
   tries another relay; no connection leaves unbound. A pluggable
   transport's program makes its own connections, which these calls do not
@@ -1101,6 +1102,18 @@ runs for a second, with nothing extra to call:
   they do not wait on paths that may be gone, and wakes the client.
   Nothing needs them: a client that is never told finds out as
   connections fail.
+
+  `session.reconnect().await` goes further, for an application that wants
+  its traffic to follow the machine's network while the old one still
+  works, such as a laptop back on a cable while its Wi-Fi stays up. The
+  Tor client otherwise keeps a connection to a relay for as long as it
+  works. The call tries a new connection to each relay the client is
+  connected to and, where that succeeds, closes the old one: every stream
+  on it ends with an error, and the client connects again, to a guard of
+  the set it already has. Where it fails, the old connection stays in use and the call
+  returns the error. Underneath does not watch the machine's network and
+  never reconnects by itself, so the application decides when its
+  streams can be cut.
 
 - **The state is sealed while the client runs**: shortly after it can
   build circuits, after each consensus it receives, and within ten

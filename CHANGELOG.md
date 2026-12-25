@@ -14,6 +14,16 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- `Session::reconnect` and `Session::blocking_reconnect`: the Tor client
+  connects to its relays anew, so its traffic follows a change of the
+  machine's network while the old connections still work. Open streams on
+  the connections it replaces end. A relay that cannot be reached again
+  keeps its connection, and the call says so.
+
 ## [0.2.2] - 2026-12-22
 
 ### Added

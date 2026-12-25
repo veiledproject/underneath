@@ -229,6 +229,7 @@ async fn run(name: &str, description: &Path) {
             .await
             .expect("the exits within eight minutes"),
         "unpublished" => unpublished(description).await,
+        "reconnect" => reconnect(description).await,
         other => panic!("no scenario {other}"),
     }
 }
@@ -885,6 +886,91 @@ async fn clients(description: &Path) {
     served.abort();
 }
 
+/// Reconnects a session to its relays: with no way to them, the call fails
+/// and an open stream goes on; with one, that stream ends, and the next
+/// goes over a connection made since. An onion address listened on is
+/// reached again after it.
+async fn reconnect(description: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(Mutex::new(Vec::new()));
+    let (way, seen) = (Arc::clone(&closed), Arc::clone(&connected));
+    let config = on_network(description).on_relay_socket(move |_, relay| {
+        if way.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::NetworkUnreachable.into());
+        }
+        seen.lock().expect("the relays").push(relay.addr());
+        Ok(())
+    });
+    let session = Session::new(config).expect("a session");
+    // Nothing to replace before the client has started, which this does not
+    // do.
+    session.reconnect().await.expect("nothing to reconnect");
+    assert!(!session.is_started());
+
+    let net = session.net();
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let mut held = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+    echoed(&mut held, "before\n").await;
+
+    let key = OnionKey::generate().expect("a key");
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key).expect("the key");
+    let listener = TcpListener::bind(&net, &addr).await.expect("listening");
+    let served = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.write_all(b"from the onion service\n").await;
+            });
+        }
+    });
+    let answer = patiently(&session, "the onion service", || said(&net, &addr)).await;
+    assert_eq!(answer, "from the onion service\n");
+    // Retries may have renewed the circuits, but not ended the stream.
+    echoed(&mut held, "meanwhile\n").await;
+
+    closed.store(true, Ordering::SeqCst);
+    let error = session.reconnect().await.expect_err("no way to a relay");
+    assert_eq!(
+        underneath::Error::of(&error).map(underneath::Error::kind),
+        Some(ErrorKind::TorUnreachable)
+    );
+    echoed(&mut held, "still\n").await;
+
+    closed.store(false, Ordering::SeqCst);
+    connected.lock().expect("the relays").clear();
+    session.reconnect().await.expect("reconnected");
+    let ended = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0; 1]))
+        .await
+        .expect("the end of the stream");
+    assert!(ended.is_err(), "the stream ended as if in full: {ended:?}");
+    // Each trial was set up as any connection to a relay is.
+    assert!(!connected.lock().expect("the relays").is_empty());
+
+    // Every connection from before is cut, so this one is new.
+    let mut next = patiently(&session, "the echo again", || {
+        TcpStream::connect(&net, echo)
+    })
+    .await;
+    echoed(&mut next, "after\n").await;
+    // The onion address is set up again over the new connections.
+    let began = Instant::now();
+    let answer = patiently(&session, "the onion service again", || said(&net, &addr)).await;
+    assert_eq!(answer, "from the onion service\n");
+    eprintln!("figure: reached again after {:?}", began.elapsed());
+    served.abort();
+}
+
+/// Returns what the listener on `addr` writes until it ends the stream.
+async fn said(net: &Net, addr: &underneath::onion::OnionAddr) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(net, addr).await?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await?;
+    Ok(answer)
+}
+
 // The scenarios, as the lab traces them.
 
 /// What every lab scenario is allowed: the state its session keeps under
@@ -981,6 +1067,12 @@ fn a_listener_reports_its_clients_circuits_only_when_asked() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn an_address_kept_from_being_published_keeps_running() {
     proved("unpublished", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reconnect_replaces_the_connections_to_relays_it_can_reach_again() {
+    proved("reconnect", &network::relays(), &keeping_its_state());
 }
 
 #[cfg(feature = "proof-of-work")]

@@ -113,7 +113,7 @@ const GROUPS: &[Group] = &[
     Group {
         id: "lifecycle",
         summary: "Telling a session the host suspends or resumes it, or that the network changed, \
-                  and renewing its circuits.",
+                  renewing its circuits, and connecting to its relays anew.",
         rust_only: false,
         feature: None,
         items: &[
@@ -121,6 +121,8 @@ const GROUPS: &[Group] = &[
             "Session::resume",
             "Session::network_changed",
             "Session::renew_circuits",
+            "Session::reconnect",
+            "Session::blocking_reconnect",
         ],
     },
     Group {

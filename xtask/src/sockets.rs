@@ -381,10 +381,12 @@ const CALLING: &[Calling] = &[
     },
     Calling {
         file: "src/arti/relays.rs",
-        calls: &[(".connect", 1), (".bind", 0), (".listen", 0)],
-        why: "Arti's request for a connection to a relay, handed to the connector the direct \
-              module gave, which makes it; in its tests, the provider that has nothing is \
-              asked for a Unix stream, a Unix listener and a datagram socket, and refuses each",
+        calls: &[(".connect", 2), (".bind", 0), (".listen", 0)],
+        why: "Arti's request for a connection to a relay, and a reconnect's trial of a relay \
+              Arti is connected to, each handed to the connector the direct module gave, which \
+              makes it; in its tests, that connector reaches loopback, and the provider that \
+              has nothing is asked for a Unix stream, a Unix listener and a datagram socket, \
+              and refuses each",
     },
     Calling {
         file: "src/arti/listen.rs",

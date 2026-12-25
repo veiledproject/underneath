@@ -131,6 +131,7 @@ fn every_public_future_can_cross_threads(
     let mut grown = Vec::new();
     let address: std::net::SocketAddr = ([127, 0, 0, 1], 80).into();
     sent(session.start());
+    sent(session.reconnect());
     sent(net.start());
     sent(underneath::runtime::spawn(async {}));
     sent(underneath::names::lookup(net, "example.com"));

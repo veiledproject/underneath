@@ -252,6 +252,11 @@ impl Client {
         self.tor.renew_circuits();
     }
 
+    /// Has the client connect to its relays anew.
+    pub(crate) async fn reconnect(&self) -> Result<(), Error> {
+        self.tor.reconnect().await
+    }
+
     /// Puts the client to sleep, or wakes it.
     pub(crate) fn sleep(&self, asleep: bool) {
         self.tor.sleep(asleep);

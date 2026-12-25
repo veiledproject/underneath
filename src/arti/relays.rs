@@ -5,28 +5,180 @@
 //! Unix sockets. The Tor client uses neither; if a later version asked for
 //! one, the request would be refused rather than served from the system.
 
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 use crate::direct::ConnectRelay;
 
-/// Connects to the relays that Arti asks for, through the application.
+/// How long a trial connection to a relay may take.
+const TRIAL: Duration = Duration::from_secs(10);
+
+/// How long Arti is waited for to let go of a connection that was cut.
+const LET_GO: Duration = Duration::from_secs(5);
+
+/// Connects to the relays that Arti asks for, through the application, and
+/// can cut the connections it made.
 #[derive(Clone)]
 pub(crate) struct Relays {
     connect: Arc<dyn ConnectRelay>,
+    open: Arc<Mutex<Open>>,
+}
+
+/// The connections to relays that Arti holds.
+#[derive(Default)]
+struct Open {
+    /// How many have been made: the number of the next.
+    made: u64,
+    connections: HashMap<u64, Held>,
+}
+
+/// What cuts one connection, and says when it is gone.
+struct Held {
+    relay: SocketAddr,
+    cut: oneshot::Sender<()>,
+    gone: oneshot::Receiver<()>,
 }
 
 impl Relays {
     pub(crate) fn new(connect: Arc<dyn ConnectRelay>) -> Self {
-        Self { connect }
+        Self {
+            connect,
+            open: Arc::default(),
+        }
+    }
+
+    /// Holds `stream`, connected to `relay`, for as long as Arti does.
+    fn hold(&self, relay: SocketAddr, stream: tokio::net::TcpStream) -> RelayStream {
+        let (cut, cuts) = oneshot::channel();
+        let (going, gone) = oneshot::channel();
+        let mut open = crate::locked(&self.open);
+        let number = open.made;
+        open.made += 1;
+        open.connections.insert(number, Held { relay, cut, gone });
+        RelayStream {
+            stream,
+            cuts: Some(cuts),
+            _listed: Listed {
+                open: Arc::clone(&self.open),
+                number,
+                _going: going,
+            },
+        }
+    }
+
+    /// Tries a new connection to each relay that Arti is connected to, all
+    /// at once, and closes it again. Returns the open connections whose
+    /// relay was reached, by number, and the first failure.
+    ///
+    /// It runs with the crate's own runtime entered. Trials still under way
+    /// end when its future is dropped.
+    pub(crate) async fn try_again(&self) -> (Vec<u64>, Option<std::io::Error>) {
+        let open: Vec<(u64, SocketAddr)> = crate::locked(&self.open)
+            .connections
+            .iter()
+            .map(|(number, held)| (*number, held.relay))
+            .collect();
+        let relays: BTreeSet<SocketAddr> = open.iter().map(|(_, relay)| *relay).collect();
+        let mut trials = tokio::task::JoinSet::new();
+        for relay in relays {
+            let connect = Arc::clone(&self.connect);
+            trials.spawn(async move {
+                let tried = tokio::time::timeout(TRIAL, connect.connect(relay)).await;
+                let tried = tried.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+                (relay, tried.map(drop))
+            });
+        }
+        let mut reached = BTreeSet::new();
+        let mut failure = None;
+        while let Some(tried) = trials.join_next().await {
+            match tried {
+                Ok((relay, Ok(()))) => {
+                    reached.insert(relay);
+                }
+                Ok((_, Err(error))) => failure = failure.or(Some(error)),
+                Err(ended) => failure = failure.or(Some(std::io::Error::other(ended))),
+            }
+        }
+        let reached = open
+            .into_iter()
+            .filter(|(_, relay)| reached.contains(relay))
+            .map(|(number, _)| number)
+            .collect();
+        (reached, failure)
+    }
+
+    /// Cuts the connections of these numbers that are still open, and waits
+    /// for Arti to let go of them, for a few seconds at most. Arti then
+    /// makes a new connection for the next circuit.
+    ///
+    /// It runs with the crate's own runtime entered.
+    pub(crate) async fn cut(&self, numbers: &[u64]) {
+        let going: Vec<oneshot::Receiver<()>> = {
+            let mut open = crate::locked(&self.open);
+            numbers
+                .iter()
+                .filter_map(|number| open.connections.remove(number))
+                .map(|held| {
+                    let _ = held.cut.send(());
+                    held.gone
+                })
+                .collect()
+        };
+        let _ = tokio::time::timeout(LET_GO, async {
+            for gone in going {
+                // Nothing is sent: it ends when the connection is dropped.
+                let _ = gone.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// A connection's place among the open ones, given up when it is dropped.
+struct Listed {
+    open: Arc<Mutex<Open>>,
+    number: u64,
+    _going: oneshot::Sender<()>,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        crate::locked(&self.open).connections.remove(&self.number);
     }
 }
 
 /// A connection to a relay, in the form Arti reads and writes.
-pub(crate) struct RelayStream(tokio::net::TcpStream);
+pub(crate) struct RelayStream {
+    stream: tokio::net::TcpStream,
+    /// Completes when the connection is cut; `None` once it has been.
+    cuts: Option<oneshot::Receiver<()>>,
+    /// Dropped last, so the connection counts as gone once it is closed.
+    _listed: Listed,
+}
+
+impl RelayStream {
+    /// Fails once the connection has been cut, and wakes the task when it
+    /// is.
+    fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        if let Some(cuts) = &mut self.cuts {
+            if Pin::new(cuts).poll(cx).is_pending() {
+                return Ok(());
+            }
+            self.cuts = None;
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "the session reconnects to the Tor network",
+        ))
+    }
+}
 
 impl futures_io::AsyncRead for RelayStream {
     fn poll_read(
@@ -34,8 +186,9 @@ impl futures_io::AsyncRead for RelayStream {
         cx: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.check(cx)?;
         let mut read = tokio::io::ReadBuf::new(buffer);
-        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut read)
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.stream), cx, &mut read)
             .map_ok(|()| read.filled().len())
     }
 }
@@ -46,15 +199,16 @@ impl futures_io::AsyncWrite for RelayStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, data)
+        self.check(cx)?;
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, data)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 }
 
@@ -102,7 +256,10 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
         'o: 'f,
         Self: 'f,
     {
-        Box::pin(async move { self.connect.connect(*address).await.map(RelayStream) })
+        Box::pin(async move {
+            let stream = self.connect.connect(*address).await?;
+            Ok(self.hold(*address, stream))
+        })
     }
 
     fn listen<'s, 'a, 'o, 'f>(
@@ -227,6 +384,84 @@ mod tests {
     use tor_rtcompat::UdpProvider as _;
 
     use super::*;
+
+    /// Connects to loopback while the way is open, and refuses otherwise.
+    #[derive(Default)]
+    struct Way {
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ConnectRelay for Way {
+        fn connect(&self, relay: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+            Box::pin(async move {
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(std::io::ErrorKind::NetworkUnreachable.into());
+                }
+                crate::direct::relay(relay, None).await
+            })
+        }
+    }
+
+    /// A connection is cut only if a new one reaches its relay: the task
+    /// that reads it is woken with an error, and the connections that are
+    /// not cut go on.
+    #[tokio::test]
+    async fn a_connection_is_cut_only_once_its_relay_is_reached_again() {
+        use futures_io::AsyncRead as _;
+        use tor_rtcompat::NetStreamProvider as _;
+
+        let listen = || {
+            let listener =
+                crate::direct::std_listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+            let address = listener.local_addr().unwrap();
+            (listener, address)
+        };
+        let (_one, first) = listen();
+        let (two, second) = listen();
+        let way = Arc::new(Way::default());
+        let relays = Relays::new(Arc::clone(&way) as Arc<dyn ConnectRelay>);
+        let options = tor_rtcompat::TcpConnectOptions::default();
+        let mut cut = relays.connect(&first, &options).await.unwrap();
+        let kept = relays.connect(&second, &options).await.unwrap();
+
+        // No way to any relay: nothing is cut.
+        way.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (reached, failure) = relays.try_again().await;
+        assert_eq!(reached, [] as [u64; 0]);
+        assert_eq!(
+            failure.unwrap().kind(),
+            std::io::ErrorKind::NetworkUnreachable
+        );
+        way.closed.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // The second relay is gone: only the first is reached.
+        drop(two);
+        let (reached, failure) = relays.try_again().await;
+        assert_eq!(reached.len(), 1);
+        assert!(failure.is_some());
+
+        // A read that waits is woken by the cut, and the cut waits for the
+        // connection to be dropped.
+        let reading = tokio::spawn(async move {
+            let mut buffer = [0; 1];
+            std::future::poll_fn(|cx| Pin::new(&mut cut).poll_read(cx, &mut buffer)).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(4), relays.cut(&reached))
+            .await
+            .unwrap();
+        assert_eq!(
+            reading.await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(crate::locked(&relays.open).connections.len(), 1);
+        // A number whose connection is gone cuts nothing.
+        relays.cut(&reached).await;
+        drop(kept);
+        assert!(crate::locked(&relays.open).connections.is_empty());
+        let (reached, failure) = relays.try_again().await;
+        assert!(reached.is_empty() && failure.is_none());
+    }
 
     #[tokio::test]
     async fn arti_is_given_no_datagram_socket_and_no_unix_socket() {

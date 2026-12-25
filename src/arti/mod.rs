@@ -250,6 +250,8 @@ pub(crate) struct Tor {
     /// What Arti's tasks and timers run on, which ends them when the client
     /// is dropped, whoever still holds the runtime.
     runtime: runtime::Ending,
+    /// The connections to relays that Arti holds.
+    relays: relays::Relays,
     /// How many times the circuits were renewed: streams from before and
     /// after a renewal never share a circuit.
     renewed: AtomicU64,
@@ -287,6 +289,7 @@ impl Tor {
         // Both fail on this machine, not on the network, and say so.
         let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
         let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
+        let relays = relays::Relays::new(relays);
         // From here on, whatever ends this call ends the client with it,
         // whether a failure or the caller giving up, as at its own time
         // limit. Only a client that started is handed on, with its ending.
@@ -294,7 +297,7 @@ impl Tor {
         begun(Ender(held.clone()));
         let client = {
             let _entered = held.enter();
-            TorClient::with_runtime(runtime_of(&held, relays))
+            TorClient::with_runtime(runtime_of(&held, relays.clone()))
                 .config(config)
                 .create_unbootstrapped()
                 .map_err(|error| local_failure(&error))?
@@ -333,6 +336,7 @@ impl Tor {
         let tor = Self {
             client,
             runtime: ending,
+            relays,
             renewed: AtomicU64::new(0),
             asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
@@ -358,9 +362,10 @@ impl Tor {
             }
         }
         let held = runtime::Held::new().unwrap();
+        let relays = relays::Relays::new(Arc::new(NoRelays));
         let client = {
             let _entered = held.enter();
-            TorClient::with_runtime(runtime_of(&held, Arc::new(NoRelays)))
+            TorClient::with_runtime(runtime_of(&held, relays.clone()))
                 .config(config(dir, Ways::default()).unwrap())
                 .bootstrap_behavior(arti_client::BootstrapBehavior::Manual)
                 .create_unbootstrapped()
@@ -369,6 +374,7 @@ impl Tor {
         Self {
             client,
             runtime: runtime::Ending(held),
+            relays,
             renewed: AtomicU64::new(0),
             asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
@@ -888,6 +894,30 @@ impl Tor {
         self.kept_tunnels().clear();
     }
 
+    /// Has Arti connect to its relays anew: cuts the connection to each
+    /// relay that a new connection reaches, and with it the circuits and
+    /// streams it carries. Arti gives a connection that is open to every new
+    /// circuit, and offers no way to keep one for its open streams alone.
+    ///
+    /// A relay that no new connection reaches keeps the one it has, and
+    /// the first such failure is returned.
+    pub(crate) async fn reconnect(&self) -> Result<(), Error> {
+        self.unless_ended(async {
+            let (reached, failure) = self.relays.try_again().await;
+            if !reached.is_empty() {
+                // Before the cut, so no stream opened meanwhile takes a
+                // circuit about to close.
+                self.renew_circuits();
+                self.relays.cut(&reached).await;
+            }
+            self.sleep(false);
+            failure.map_or(Ok(()), |error| {
+                Err(Error::io(ErrorKind::TorUnreachable, error))
+            })
+        })
+        .await
+    }
+
     fn kept_tunnels(&self) -> MutexGuard<'_, Kept<Arc<ClientDataTunnel>>> {
         locked(&self.kept)
     }
@@ -913,7 +943,7 @@ impl Tor {
 #[cfg(unix)]
 fn runtime_of(
     held: &runtime::Held,
-    relays: Arc<dyn ConnectRelay>,
+    relays: relays::Relays,
 ) -> CompoundRuntime<
     runtime::Held,
     runtime::Held,
@@ -928,7 +958,7 @@ fn runtime_of(
         held.clone(),
         held.clone(),
         plain.clone(),
-        relays::Relays::new(relays),
+        relays,
         relays::Nothing,
         plain,
         relays::Nothing,
@@ -940,7 +970,7 @@ fn runtime_of(
 #[cfg(not(unix))]
 fn runtime_of(
     held: &runtime::Held,
-    relays: Arc<dyn ConnectRelay>,
+    relays: relays::Relays,
 ) -> CompoundRuntime<
     runtime::Held,
     runtime::Held,
@@ -955,7 +985,7 @@ fn runtime_of(
         held.clone(),
         held.clone(),
         plain.clone(),
-        relays::Relays::new(relays),
+        relays,
         plain.clone(),
         plain,
         relays::Nothing,

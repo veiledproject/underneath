@@ -974,13 +974,68 @@ impl Session {
     ///
     /// Open streams are left as they are; those whose path is gone fail.
     /// The Tor client's connections to relays are not dropped: one that no
-    /// longer works fails, and is replaced, when it is next used. Before
-    /// the client has started, this does nothing.
+    /// longer works fails, and is replaced, when it is next used.
+    /// [`Session::reconnect`] replaces them. Before the client has started,
+    /// this does nothing.
     pub fn network_changed(&self) {
         if let Some(client) = self.shared.started() {
             client.renew_circuits();
             client.sleep(false);
         }
+    }
+
+    /// Has the Tor client connect to its relays anew, for an application
+    /// that wants its traffic to follow a change of the machine's network
+    /// while the old connections still work, such as a laptop back on a
+    /// cable while its Wi-Fi stays up.
+    ///
+    /// The session never does this by itself, and does not watch the
+    /// network. Every stream through Tor on a connection that is replaced
+    /// ends with an error, so call this when the application can bear it.
+    /// Onion addresses the session listens on are reached again once the
+    /// client has set them up over the new connections.
+    ///
+    /// A trial connection is first made to each relay the client is
+    /// connected to, set up by
+    /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) like any
+    /// other, and closed again. Where it succeeds, the old connection is
+    /// closed, and the client makes a new one when it next needs it. Where
+    /// it fails within ten seconds, the old one stays in use. A trial shows
+    /// that the relay's address can be reached, not that the relay answers
+    /// as one. Through a [`Transport`](crate::bridge::Transport), it reaches
+    /// only the transport's program on this machine.
+    ///
+    /// The client keeps its set of guards, the relays it enters the Tor
+    /// network through. It counts a circuit cut as it was being built
+    /// against the guard, and may then prefer another guard of the set for
+    /// about half a minute or longer. New streams take new circuits, as after
+    /// [`Session::renew_circuits`], and the client is woken. Before the
+    /// client has started, this does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::TorUnreachable`] if the trial connection to
+    /// any relay failed, with the first failure as its source: the
+    /// connections to such relays are kept, and the others are replaced.
+    /// Fails with [`ErrorKind::Stopped`] if the session stops meanwhile, and
+    /// with [`ErrorKind::Obsolete`] if the Tor network comes to require what
+    /// the build lacks. The error holds the crate's [`Error`].
+    pub async fn reconnect(&self) -> std::io::Result<()> {
+        match self.shared.started() {
+            Some(client) => client.reconnect().await.map_err(Into::into),
+            None => Ok(()),
+        }
+    }
+
+    /// Has the Tor client connect to its relays anew, blocking the current
+    /// thread, as [`Session::reconnect`] does.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Session::reconnect`] does, and if called from inside an
+    /// async runtime.
+    pub fn blocking_reconnect(&self) -> std::io::Result<()> {
+        self.net().block_on(self.reconnect())?
     }
 
     /// Returns the network of this session: connections, listeners and
