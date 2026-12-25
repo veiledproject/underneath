@@ -1,7 +1,7 @@
 # Every check that needs no network beyond downloads, once: called by
-# `ci.yml` on every push, pull request and night, and by `release.yml` when
-# main has no tested run of the tagged commit to promote. `kind` sets its
-# scope:
+# `ci.yml` on every push and pull request, weekly and on demand, and by
+# `release.yml` when main has no tested run of the tagged commit to
+# promote. `kind` sets its scope:
 #
 # - `commit`: caches restored, and saved by main alone, so a branch or a
 #   pull request never plants a cache that main then trusts;

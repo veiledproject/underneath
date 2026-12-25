@@ -730,7 +730,7 @@ fn walk(
                     .unwrap_or_default();
                 // Another crate's item, such as the I/O traits `io`
                 // re-exports, is that crate's interface, not a feature of
-                // this one: only the companion crate's are listed.
+                // this one: only the companion crates' are listed.
                 if reexport["is_glob"] != true && from.starts_with("underneath") {
                     add(out, &path, "re-export", &from, false);
                 }

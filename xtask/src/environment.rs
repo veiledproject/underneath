@@ -8,7 +8,7 @@
 //! a file to write TLS keys to, which other libraries follow.
 //!
 //! The check reads the code that ships: the source of the crate and of its
-//! companion macro crate, without their test modules, under any `cfg`. A
+//! two companion crates, without their test modules, under any `cfg`. A
 //! variable's name must be written where it is read, either as the
 //! argument or among the string literals of the statement that passes the
 //! reading function on, so the list can hold it.

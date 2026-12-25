@@ -64,8 +64,8 @@ Tasks:
                   no other
   standalone      Check that the crate stands on its own: no phrase presents it
                   as a version of another library; its manifest takes nothing from
-                  the workspace, by a path or from a repository, but its companion
-                  crate of macros at its own version, whose manifest takes nothing
+                  the workspace, by a path or from a repository, but its two
+                  companion crates at its own version, whose manifests take nothing
                   from the workspace at all, and asks for exactly the release of
                   each of Arti's crates that is built; its copies of
                   arti-client's private parts are those of that arti-client; its
@@ -97,8 +97,8 @@ Tasks:
                   Package the crates again and fail unless each is byte for byte the
                   .crate file in the folder that SHA256SUMS lists
   release-check <tag>
-                  Fail unless the tag can be released: v and the crate's version, the
-                  companion at that version and required at exactly it, neither
+                  Fail unless the tag can be released: v and the crate's version, both
+                  companions at that version and required at exactly it, no
                   manifest kept from publishing, and a dated changelog entry
   release-notes <version>
                   Print the changelog's entry for the version

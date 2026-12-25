@@ -260,8 +260,8 @@ print_stdout = "warn"
 print_stderr = "warn"
 
 # The workspace: Underneath above is its root package, and its other
-# members are the macros, the program that uses the crate as an
-# application would, and the automation. `cargo publish` leaves this
+# members are the two companion crates, the programs that use the crate as
+# an application would, and the automation. `cargo publish` leaves this
 # part out of the package.
 [workspace]
 resolver = "3"
