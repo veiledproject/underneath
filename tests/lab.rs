@@ -13,8 +13,9 @@
 //! private network. The scenario's test then checks the record as the
 //! proof does, with the lab's relays in place of the Tor network's, so a
 //! connection to anything else fails it. A scenario through a bridge may
-//! connect only to the bridge, and the one with a transport's program may
-//! also run it and connect to where it listens. Each scenario keeps its
+//! connect only to the bridge, and those with a transport's program may
+//! also run it and connect to where it listens. The one that checks
+//! bridges may also connect to a port of the bridge where nothing listens. Each scenario keeps its
 //! state, and may leave nothing more.
 //!
 //! The scenarios need the lab's container, which `cargo xtask lab` builds
@@ -38,12 +39,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use underneath::bridge::{Bridge, Transport};
+use underneath::bridge::{Bridge, Stage, Transport};
 use underneath::names::{Source, lookup, lookup_addr};
 use underneath::net::{TcpListener, TcpStream};
 use underneath::onion::{ClientKey, Defences, OnionKey};
 use underneath::private_network::DirectoryAuthority;
-use underneath::{Config, ErrorKind, Event, Keep, Net, Session};
+use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Session};
 
 use lab::network::{self, ANSWER, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
 use support::trace::{Allowed, Printed, checked, traced};
@@ -80,6 +81,106 @@ fn scenario() {
         .build()
         .expect("a runtime")
         .block_on(run(&name, &network));
+}
+
+/// Returns the stage at which `session` finds that `line` fails.
+async fn failing(session: &Session, line: &str) -> Stage {
+    let bridge = line.parse().expect("a bridge");
+    let error = session
+        .check_bridge(&bridge)
+        .await
+        .expect_err("a bridge that fails");
+    match Error::of(&error).map(Error::kind) {
+        Some(ErrorKind::Bridge(stage)) => stage,
+        _ => panic!("not a bridge's failure: {error}"),
+    }
+}
+
+/// Returns `line` with the character at `place` of its word `word` changed.
+fn altered(line: &str, word: usize, place: usize) -> String {
+    let mut words: Vec<String> = line.split(' ').map(str::to_owned).collect();
+    let old = &words[word];
+    let new = if old[place..].starts_with('A') {
+        "B"
+    } else {
+        "A"
+    };
+    words[word] = format!("{}{new}{}", &old[..place], &old[place + 1..]);
+    words.join(" ")
+}
+
+/// Tries bridges in a session that is given none and starts no program:
+/// the lab's own, and lines that are wrong in one way each. A running
+/// client, which has no bridge, goes on carrying connections.
+async fn check_bridge(description: &Path) {
+    let session = Session::new(on_network(description).sandboxed()).expect("a session");
+    let plain = bridge(description, "bridge");
+    let obfs4 = bridge(description, "bridge-obfs4");
+    let paced: Bridge = obfs4
+        .line()
+        .replace("iat-mode=0", "iat-mode=2")
+        .parse()
+        .expect("a bridge");
+    // The bridge may still be starting.
+    patiently(&session, "the bridge", || session.check_bridge(&plain)).await;
+    for bridge in [&plain, &obfs4, &paced] {
+        let took = session.check_bridge(bridge).await.expect("a bridge");
+        eprintln!("figure: a bridge of {:?} in {took:?}", bridge.transport());
+    }
+
+    // The fingerprint, which follows the address.
+    let (line, wrapped) = (plain.line(), obfs4.line());
+    assert_eq!(
+        failing(&session, &altered(line, 1, 5)).await,
+        Stage::Identity
+    );
+    assert_eq!(
+        failing(&session, &altered(wrapped, 2, 5)).await,
+        Stage::Identity
+    );
+    // The bridge's key, in `cert=`: the bridge does not answer.
+    let place = "cert=".len() + 40;
+    assert_eq!(
+        failing(&session, &altered(wrapped, 3, place)).await,
+        Stage::Transport
+    );
+    // A port where nothing listens, and one where a relay speaks, but not
+    // obfs4.
+    let (addr, wrapped_at) = (plain.addr().to_string(), obfs4.addr().to_string());
+    let closed = line.replace(&addr, &format!("{}:9", plain.addr().ip()));
+    assert_eq!(failing(&session, &closed).await, Stage::Connection);
+    let other = wrapped.replace(&wrapped_at, &addr);
+    assert_eq!(failing(&session, &other).await, Stage::Transport);
+    // Where obfs4 is spoken, and no relay seen.
+    let bare = line.replace(&addr, &wrapped_at);
+    assert_eq!(failing(&session, &bare).await, Stage::Handshake);
+
+    let destination = DESTINATION.to_string();
+    assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+    assert_eq!(failing(&session, &closed).await, Stage::Connection);
+    session.check_bridge(&obfs4).await.expect("a bridge");
+    assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+}
+
+/// Tries bridges through a transport's program, which all of them share.
+async fn check_bridge_by_program(description: &Path) {
+    let transport = Transport::new(OBFS4, ["obfs4"]).expect("a transport");
+    let session = Session::new(on_network(description).transport(transport)).expect("a session");
+    let obfs4 = bridge(description, "bridge-obfs4");
+    patiently(&session, "the bridge", || session.check_bridge(&obfs4)).await;
+    let (one, two) = tokio::join!(session.check_bridge(&obfs4), session.check_bridge(&obfs4));
+    one.expect("a bridge");
+    two.expect("a bridge");
+    assert_eq!(
+        failing(&session, &altered(obfs4.line(), 2, 5)).await,
+        Stage::Identity
+    );
+    let closed = obfs4.line().replace(
+        &obfs4.addr().to_string(),
+        &format!("{}:9", obfs4.addr().ip()),
+    );
+    assert_eq!(failing(&session, &closed).await, Stage::Transport);
+    session.close().expect("closed");
 }
 
 /// Returns a configuration for the lab's network, from its description.
@@ -227,6 +328,8 @@ async fn run(name: &str, description: &Path) {
             .expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
+        "check-bridge" => check_bridge(description).await,
+        "check-bridge-program" => check_bridge_by_program(description).await,
         "onion" => {
             onion(
                 description,
@@ -675,7 +778,7 @@ async fn early(description: &Path) {
             .expect("a stream returned before the exit answers");
         let failed = stream.connected().await.expect_err("no connection");
         let read = stream.read(&mut [0; 8]).await.expect_err("no connection");
-        let kind = |error| underneath::Error::of(error).map(underneath::Error::kind);
+        let kind = |error| Error::of(error).map(Error::kind);
         assert_ne!(kind(&waited), None, "{nowhere}: {waited}");
         assert_eq!(kind(&failed), kind(&waited), "{nowhere}: {failed}");
         assert_eq!(kind(&read), kind(&waited), "{nowhere}: {read}");
@@ -743,7 +846,7 @@ async fn echoed(stream: &mut TcpStream, line: &str) {
 /// longer admits.
 fn turned_away(error: &std::io::Error) -> bool {
     matches!(
-        underneath::Error::of(error).map(underneath::Error::kind),
+        Error::of(error).map(Error::kind),
         Some(ErrorKind::OnionWrongKey | ErrorKind::OnionNeedsKey)
     )
 }
@@ -911,10 +1014,7 @@ async fn clients(description: &Path) {
         match greeted(&fresh, &addr).await {
             Ok(_) => admitted_fresh += 1,
             Err(error) if turned_away(&error) => {
-                break (
-                    changed.elapsed(),
-                    underneath::Error::of(&error).map(underneath::Error::kind),
-                );
+                break (changed.elapsed(), Error::of(&error).map(Error::kind));
             }
             Err(error) => eprintln!("a new client with B's key, not yet decided: {error}"),
         }
@@ -1009,7 +1109,7 @@ async fn reconnect(description: &Path) {
     closed.store(true, Ordering::SeqCst);
     let error = session.reconnect().await.expect_err("no way to a relay");
     assert_eq!(
-        underneath::Error::of(&error).map(underneath::Error::kind),
+        Error::of(&error).map(Error::kind),
         Some(ErrorKind::TorUnreachable)
     );
     echoed(&mut held, "still\n").await;
@@ -1134,6 +1234,30 @@ fn an_obfs4_bridge_is_reached_by_the_transport_built_in() {
     for scenario in ["obfs4-built-in", "obfs4-paced"] {
         proved(scenario, &HashSet::from([bridge]), &keeping_its_state());
     }
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridge_is_checked_and_fails_at_the_stage_that_is_wrong() {
+    let mut reached = network::relays();
+    reached.extend([network::bridge(), network::obfs4_bridge()]);
+    reached.insert(SocketAddr::new(network::bridge().ip(), 9));
+    proved("check-bridge", &reached, &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridge_is_checked_through_its_transports_program() {
+    let bridge = network::obfs4_bridge();
+    proved(
+        "check-bridge-program",
+        &HashSet::from([bridge, SocketAddr::new(bridge.ip(), 9)]),
+        &Allowed {
+            transport: true,
+            programs: &[OBFS4],
+            ..keeping_its_state()
+        },
+    );
 }
 
 #[test]

@@ -31,8 +31,8 @@ obfs4 = [
 
 [dependencies]
 tokio = { version = "1.55", default-features = false, features = ["io-util", "time"] }
-# X25519, HMAC-SHA256, HKDF and random bytes come from aws-lc-rs, as all of
-# Underneath's cryptography does. It has neither the cipher of obfs4's
+# X25519, HMAC-SHA256, HKDF and random bytes come from aws-lc-rs, as the
+# cryptography of Underneath's own code does elsewhere. It has neither the cipher of obfs4's
 # frames nor SipHash, which masks their lengths, and no arithmetic on the
 # points and field of Curve25519, which encoding a public key takes.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"], optional = true }

@@ -266,50 +266,57 @@ impl Config {
                 .concerning(program()));
             }
         }
-        for bridge in &self.bridges {
-            let at = || Endpoint::Inet(bridge.addr());
-            // An unspecified, broadcast or multicast address, or one that
-            // wraps a private address, would be reached on this machine or
-            // its network without the gate knowing. A bridge's address is a
-            // secret, so the error does not name it.
-            if !crate::net::zone::is_destination(bridge.addr().ip()) {
-                return Err(Error::invalid_config(
-                    "a bridge is at an address no connection can be made to",
-                ));
-            }
-            // A bridge at a private address is connected to directly, by
-            // the client or by a transport's program, which the session
-            // may refuse.
-            if let Some(exposure) = Exposure::of(crate::net::zone::zone_of(bridge.addr()))
-                && self.gate.refuses(exposure)
-            {
-                return Err(Error::invalid_config(format!(
-                    "a bridge is reached by {exposure}, which the session refuses"
-                ))
-                .concerning(at()));
-            }
-            if let Some(name) = bridge.transport()
-                && !self
-                    .transports
-                    .iter()
-                    .any(|transport| transport.serves(name))
-            {
-                // The bridge is named by its transport alone: its address
-                // is a secret, and an error's message ends up in logs.
-                match crate::arti::check_built_in(bridge) {
-                    Some(Ok(())) => {}
-                    Some(Err(mistake)) => return Err(Error::invalid_config(mistake.to_string())),
-                    None if underneath_transports::Transport::FEATURES.contains(&name) => {
-                        return Err(Error::invalid_config(format!(
-                            "no transport is given for the bridges of {name}, and the feature \
-                             `{name}` of underneath, which builds it in, is off"
-                        )));
-                    }
-                    None => {
-                        return Err(Error::invalid_config(format!(
-                            "no transport is given for the bridges of {name}"
-                        )));
-                    }
+        self.bridges
+            .iter()
+            .try_for_each(|bridge| self.check_bridge(bridge))
+    }
+
+    /// Checks that a session of this configuration can reach `bridge`.
+    pub(crate) fn check_bridge(&self, bridge: &crate::bridge::Bridge) -> Result<(), crate::Error> {
+        use crate::error::Error;
+        use crate::gate::Endpoint;
+        let at = || Endpoint::Inet(bridge.addr());
+        // An unspecified, broadcast or multicast address, or one that
+        // wraps a private address, would be reached on this machine or
+        // its network without the gate knowing. A bridge's address is a
+        // secret, so the error does not name it.
+        if !crate::net::zone::is_destination(bridge.addr().ip()) {
+            return Err(Error::invalid_config(
+                "a bridge is at an address no connection can be made to",
+            ));
+        }
+        // A bridge at a private address is connected to directly, by
+        // the client or by a transport's program, which the session
+        // may refuse.
+        if let Some(exposure) = Exposure::of(crate::net::zone::zone_of(bridge.addr()))
+            && self.gate.refuses(exposure)
+        {
+            return Err(Error::invalid_config(format!(
+                "a bridge is reached by {exposure}, which the session refuses"
+            ))
+            .concerning(at()));
+        }
+        if let Some(name) = bridge.transport()
+            && !self
+                .transports
+                .iter()
+                .any(|transport| transport.serves(name))
+        {
+            // The bridge is named by its transport alone: its address
+            // is a secret, and an error's message ends up in logs.
+            match crate::arti::check_built_in(bridge) {
+                Some(Ok(())) => {}
+                Some(Err(mistake)) => return Err(Error::invalid_config(mistake)),
+                None if underneath_transports::Transport::FEATURES.contains(&name) => {
+                    return Err(Error::invalid_config(format!(
+                        "no transport is given for the bridges of {name}, and the feature \
+                         `{name}` of underneath, which builds it in, is off"
+                    )));
+                }
+                None => {
+                    return Err(Error::invalid_config(format!(
+                        "no transport is given for the bridges of {name}"
+                    )));
                 }
             }
         }
@@ -545,7 +552,9 @@ impl Config {
     /// The Tor client starts the program when such a bridge is first
     /// needed. The program reaches the network itself, so
     /// [`Exposure::Transport`] is admitted and reported when the client
-    /// starts. A handle that refuses it starts no client and uses none.
+    /// starts, and when
+    /// [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
+    /// through it. A handle that refuses it starts no client and uses none.
     ///
     /// The Tor client reaches the program at a loopback address the program
     /// gives, which is [`Exposure::Loopback`], reported the first time for
@@ -554,9 +563,9 @@ impl Config {
     /// mode, and for one given a bridge that names a transport that is
     /// neither given nor built in.
     ///
-    /// When the session starts, the program must exist and be a file that
-    /// only the user or the system's administrator may change, as must
-    /// every folder above it. A missing program, or one in a folder its
+    /// When the session starts, or tries a bridge through it, the program
+    /// must exist and be a file that only the user or the system's
+    /// administrator may change, as must every folder above it. A missing program, or one in a folder its
     /// group may write to, as `/usr/local/bin` is on some systems, keeps the
     /// session from starting. On Windows the only check is that it is a
     /// file. The program runs with the process's environment and standard

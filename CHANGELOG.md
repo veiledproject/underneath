@@ -21,14 +21,16 @@ follows Underneath's pin, as the guide's Building section says.
 - The obfs4 pluggable transport is built in, behind the feature `obfs4`,
   which is on by default. A bridge line that names obfs4 works without a
   program, in strict and sandboxed sessions too, and its connection is set
-  up by `Config::on_relay_socket`. A program given for obfs4 with
-  `Config::transport` is used in place of the one built in. The code is in
-  a new companion crate, `underneath-transports`.
-
-### Changed
-
-- `Session::new` checks the parameters of an obfs4 bridge line when no
-  program serves it, and fails if one is missing or cannot be read.
+  up by `Config::on_relay_socket`. `Session::new` fails if the line lacks
+  a parameter obfs4 needs, has one that cannot be read, or has more than
+  510 bytes of them. A program given
+  for obfs4 with `Config::transport` is used in place of the one built in.
+  An application that turns the default features off names `obfs4` to have
+  it. The code is in a new companion crate, `underneath-transports`.
+- `Session::check_bridge`, and the blocking form: tries one bridge apart
+  from the session's Tor client, and returns how long it took to reach.
+  A bridge that does not work fails with `ErrorKind::Bridge`, which holds
+  the `bridge::Stage` it failed at.
 
 ## [0.2.5] - 2026-12-26
 

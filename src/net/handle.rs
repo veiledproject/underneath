@@ -178,10 +178,11 @@ impl Net {
     /// handle may refuse more than its session, never less.
     ///
     /// The refusal applies to this handle and to every handle, socket,
-    /// stream and listener created from it. On a session configured with a
-    /// pluggable transport, a handle that refuses [`Exposure::Transport`]
-    /// neither starts nor uses the Tor client: every call that needs the
-    /// client fails with the refusal, even if another handle has started it.
+    /// stream and listener created from it. On a session given a
+    /// [`Transport`](crate::bridge::Transport), a handle that refuses
+    /// [`Exposure::Transport`] neither starts nor uses the Tor client: every
+    /// call that needs the client fails with the refusal, even if another
+    /// handle has started it.
     ///
     /// The refusal does not apply to the session: the handle that
     /// [`Session::net`](crate::Session::net) returns refuses only what the
@@ -224,9 +225,10 @@ impl Net {
     ///
     /// Through this handle, and every handle, socket, stream and listener
     /// created from it, nothing goes anywhere except through Tor, whatever
-    /// the session admits. On a session configured with a pluggable
-    /// transport, whose program is itself an exposure, the handle reaches
-    /// nothing at all, because Tor would go through that program.
+    /// the session admits. On a session given a
+    /// [`Transport`](crate::bridge::Transport), whose program is itself an
+    /// exposure, the handle reaches nothing at all, because Tor would go
+    /// through that program.
     ///
     /// As with [`Net::refusing`], this binds code given only this handle,
     /// and does not apply to the session. Use

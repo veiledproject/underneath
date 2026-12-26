@@ -263,6 +263,9 @@
 //! # }
 //! ```
 //!
+//! [`Session::check_bridge`] tries a bridge apart from the Tor client, and
+//! says at which [`Stage`](bridge::Stage) one that does not work fails.
+//!
 //! # Onion services and client authorization
 //!
 //! A name ending in `.onion` is an onion service, which Tor finds by its

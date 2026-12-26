@@ -56,9 +56,9 @@ private-network = []
 
 [dependencies]
 # The attributes `#[main]` and `#[test]`, a companion crate released with
-# this one at the same version. It is the one crate found by its path, so
-# that the two are built and checked together; the exact version is what
-# crates.io takes once both are published.
+# this one at the same version. It is found by its path, so that the two
+# are built and checked together; the exact version is what crates.io takes
+# once they are published.
 underneath-macros = { version = "=0.2.5", path = "crates/underneath-macros", optional = true }
 # The system calls that need unsafe code, which this crate forbids in its
 # own: whether a folder's file system is in memory, the flags that keep an
@@ -89,7 +89,8 @@ underneath-transports = { version = "=0.2.5", path = "crates/underneath-transpor
 # and `ephemeral-keystore` hold the client authorization keys of onion
 # services in an in-memory key store. `bridge-client` reaches the Tor
 # network through bridges the application names, and `pt-client` through
-# the pluggable transports it names, each a program Arti starts.
+# pluggable transports: programs Arti starts, and those built in, for which
+# the crate answers.
 arti-client = { version = "=0.49.0", default-features = false, features = [
     "tokio",
     "rustls",
@@ -122,6 +123,14 @@ tor-guardmgr = { version = "=0.49.0", default-features = false, features = ["bri
 # The address a bridge line gives for a pluggable transport. Arti already
 # depends on it, at this version, through `pt-client`.
 tor-linkspec = { version = "=0.49.0", default-features = false, features = ["pt-client"] }
+# Connects to a bridge and shakes hands with it, apart from the client, to
+# learn whether the bridge works, and runs the program of its transport.
+# Arti already depends on each, at this version. `experimental-api` makes one
+# channel apart from those the manager keeps, without trying again.
+tor-chanmgr = { version = "=0.49.0", default-features = false, features = ["experimental-api", "pt-client"] }
+tor-ptmgr = { version = "=0.49.0", default-features = false, features = ["managed-pts", "tor-channel-factory"] }
+tor-config-path = { version = "=0.49.0", default-features = false }
+tor-memquota = { version = "=0.49.0", default-features = false }
 # The circuit manager and the network directory, which arti-client's
 # experimental API exposes, for circuits whose exit allows given ports.
 tor-circmgr = { version = "=0.49.0", default-features = false }

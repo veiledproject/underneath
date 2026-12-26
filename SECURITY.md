@@ -63,8 +63,9 @@ Only the latest release receives fixes.
 ## Dependencies
 
 Underneath's Tor client is Arti, the Tor Project's Tor client, and
-Underneath depends on the crates Arti brings in. A vulnerability in one
-of them is a vulnerability in Underneath.
+Underneath depends on the crates Arti brings in, and on a few of its own,
+such as the ciphers of obfs4. A vulnerability in one of them is a
+vulnerability in Underneath.
 
 - `cargo deny` checks every dependency against the RustSec advisory
   database each time the checks run, and fails on a new advisory.

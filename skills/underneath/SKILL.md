@@ -270,6 +270,11 @@ Ask the user for a bridge line, and give it to
 also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.
 
+To tell the user whether a bridge works, call
+`session.check_bridge(&bridge).await`. Try only the bridges the user
+gives, never a list of them: each one tried is seen by whoever watches the
+network.
+
 ## Find out more
 
 Don't guess an item's name or signature. The crate's package holds

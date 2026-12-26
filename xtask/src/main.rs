@@ -109,10 +109,11 @@ Tasks:
                   SQLite built in, on Linux with musl in Alpine, on the machine's own
                   architecture (needs Docker; no network once its image is built)
   emulated [target]
-                  Build the crate's tests for Linux on armv7, ppc64le and s390x with
-                  Debian's cross compilers, and run them under QEMU in a container,
-                  so the machine needs no emulator; with a target, only that one
-                  (needs Docker; no network once its image is built)
+                  Build the tests of the crate and of underneath-transports for
+                  Linux on armv7, ppc64le and s390x with Debian's cross compilers,
+                  and run them under QEMU in a container, so the machine needs no
+                  emulator; with a target, only that one (needs Docker; no network
+                  once its image is built)
   proof [name]    Trace the crate's network through the live Tor network, and fail on
                   any leak outside Tor (needs Docker and the network); with a name,
                   only the scenarios whose names hold it

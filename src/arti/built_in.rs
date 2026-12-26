@@ -15,6 +15,8 @@ use std::task::{Context, Poll, ready};
 
 use underneath_transports::{Stream, Transport};
 
+use super::trial::Progress;
+use crate::bridge::Stage as Passed;
 use crate::direct::ConnectRelay;
 
 /// Returns the address Arti is given for `transport`.
@@ -48,6 +50,8 @@ pub(super) struct Carried {
     /// The parameters of the bridge's line, once Arti has given them.
     parameters: Vec<(String, String)>,
     stage: Stage,
+    /// Where a trial of the bridge notes how far it has come.
+    progress: Option<Arc<Progress>>,
 }
 
 /// The connection to the bridge being made. The lock is never contended:
@@ -69,7 +73,11 @@ enum Stage {
 }
 
 impl Carried {
-    pub(super) fn new(transport: Transport, connect: Arc<dyn ConnectRelay>) -> Self {
+    pub(super) fn new(
+        transport: Transport,
+        connect: Arc<dyn ConnectRelay>,
+        progress: Option<Arc<Progress>>,
+    ) -> Self {
         Self {
             transport,
             connect,
@@ -77,6 +85,7 @@ impl Carried {
             answer: Vec::new(),
             parameters: Vec::new(),
             stage: Stage::Greeting,
+            progress,
         }
     }
 
@@ -146,7 +155,17 @@ impl Carried {
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
                 self.stage = Stage::Connecting(Connecting(Mutex::new(Box::pin(async move {
-                    client.carry(connect.connect(bridge)).await
+                    let connected = async {
+                        let stream = connect.connect(bridge).await?;
+                        // Each write is sent at once. Its length and the
+                        // pause after it are part of the disguise, and the
+                        // system would otherwise join small ones. It fails
+                        // only for a connection that has ended, which the
+                        // handshake finds.
+                        let _ = stream.set_nodelay(true);
+                        Ok(stream)
+                    };
+                    client.carry(connected).await
                 }))));
             }
             Stage::Connecting(_) | Stage::Open(_) => {}
@@ -156,7 +175,16 @@ impl Carried {
                 .0
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.stage = Stage::Open(ready!(connecting.as_mut().poll(cx))?);
+            let mut reached = ready!(connecting.as_mut().poll(cx));
+            // The future is done, so a read after a failure must not find it.
+            self.stage = Stage::Greeting;
+            if let Some(progress) = &self.progress {
+                reached = progress.note(reached);
+                if reached.is_ok() {
+                    progress.pass(Passed::Transport);
+                }
+            }
+            self.stage = Stage::Open(reached?);
             self.answer.extend([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         }
         Poll::Ready(Ok(()))
@@ -175,6 +203,20 @@ impl Carried {
         }
         self.asked.extend_from_slice(data);
         Poll::Ready(Ok(data.len()))
+    }
+
+    /// Writes several buffers as one, which a transport then hides the
+    /// length of once.
+    pub(super) fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Stage::Open(stream) = &mut self.stage {
+            return tokio::io::AsyncWrite::poll_write_vectored(Pin::new(stream), cx, data);
+        }
+        let first = data.iter().find(|buffer| !buffer.is_empty());
+        self.poll_write(cx, first.map_or(&[], |buffer| buffer))
     }
 
     pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

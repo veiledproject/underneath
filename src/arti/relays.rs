@@ -16,6 +16,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::built_in::Carried;
+use super::trial::{Progress, Watched};
+use crate::bridge::Stage;
 use crate::direct::ConnectRelay;
 
 /// How long a trial connection to a relay may take.
@@ -30,6 +32,8 @@ const LET_GO: Duration = Duration::from_secs(5);
 pub(crate) struct Relays {
     connect: Arc<dyn ConnectRelay>,
     open: Arc<Mutex<Open>>,
+    /// Where a trial of a bridge notes how far it has come.
+    progress: Option<Arc<Progress>>,
 }
 
 /// The connections to relays that Arti holds.
@@ -54,6 +58,20 @@ impl Relays {
         Self {
             connect,
             open: Arc::default(),
+            progress: None,
+        }
+    }
+
+    /// Connects as [`Relays::new`] does, and notes in `progress` how far a
+    /// connection has come.
+    pub(super) fn watched(connect: Arc<dyn ConnectRelay>, progress: Arc<Progress>) -> Self {
+        let connect = Watched {
+            connect,
+            progress: Arc::clone(&progress),
+        };
+        Self {
+            progress: Some(progress),
+            ..Self::new(Arc::new(connect))
         }
     }
 
@@ -236,6 +254,20 @@ impl futures_io::AsyncWrite for RelayStream {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        self.check(cx)?;
+        match &mut self.stream {
+            Carrier::Direct(stream) => {
+                tokio::io::AsyncWrite::poll_write_vectored(Pin::new(stream), cx, data)
+            }
+            Carrier::BuiltIn(carried) => carried.poll_write_vectored(cx, data),
+        }
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut self.stream {
             Carrier::Direct(stream) => tokio::io::AsyncWrite::poll_flush(Pin::new(stream), cx),
@@ -297,10 +329,15 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
     {
         Box::pin(async move {
             if let Some(transport) = super::built_in::at(*address) {
-                let carried = Carried::new(transport, Arc::clone(&self.connect));
+                let carried =
+                    Carried::new(transport, Arc::clone(&self.connect), self.progress.clone());
                 return Ok(self.hold(None, Carrier::BuiltIn(carried)));
             }
             let stream = self.connect.connect(*address).await?;
+            if let Some(progress) = &self.progress {
+                // No transport comes in between.
+                progress.pass(Stage::Transport);
+            }
             Ok(self.hold(Some(*address), Carrier::Direct(stream)))
         })
     }

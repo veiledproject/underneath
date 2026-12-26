@@ -66,7 +66,9 @@ pub enum Exposure {
     NamedPipe,
     /// A pluggable transport: a program the Tor client starts, which makes
     /// its own connections to the network, outside the crate's connections
-    /// to relays and outside what the gate can see.
+    /// to relays and outside what the gate can see. A transport built in,
+    /// such as obfs4, is not this exposure: the crate makes its connection
+    /// as it does any other to a relay.
     Transport,
     /// Multipath TCP requested on a direct connection. The system may open
     /// further subflows to addresses the far side announces, which the

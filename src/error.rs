@@ -7,12 +7,13 @@
 pub enum ErrorKind {
     /// The configuration cannot be used as given, such as an application
     /// name that is not a plain file name, or a bridge that names a
-    /// transport no [`Transport`](crate::bridge::Transport) serves.
+    /// transport that is neither built in nor served by a
+    /// [`Transport`](crate::bridge::Transport).
     ///
     /// [`Session::new`](crate::Session::new) and [`purge`](crate::purge)
     /// return it before anything is created or opened, and starting the
-    /// client returns it for a pluggable transport's program that is not
-    /// safe to run. The error's source says what is wrong, and its endpoint
+    /// client, or trying a bridge, returns it for a pluggable transport's
+    /// program that is not safe to run. The error's source says what is wrong, and its endpoint
     /// names the bridge or program at fault, if any.
     InvalidConfig,
     /// The folder the session works in while it runs could not be created.
@@ -25,6 +26,10 @@ pub enum ErrorKind {
     /// session's [`Event::Offline`](crate::Event::Offline) says which, as
     /// far as it can tell. A later call tries again.
     TorUnreachable,
+    /// A bridge that [`Session::check_bridge`](crate::Session::check_bridge)
+    /// tried does not work: it failed at the stage given. The error's
+    /// source says why, where this machine knows.
+    Bridge(crate::bridge::Stage),
     /// The session has stopped, by [`Session::stop`](crate::Session::stop)
     /// or [`Session::close`](crate::Session::close), and nothing starts its
     /// Tor client again.
@@ -134,6 +139,7 @@ impl ErrorKind {
             Self::InvalidConfig => "the configuration cannot be used",
             Self::WorkingDir => "could not make the working folder",
             Self::TorUnreachable => "could not reach the Tor network",
+            Self::Bridge(stage) => stage.failure(),
             Self::Stopped => "the session has stopped",
             Self::Obsolete => {
                 "the Tor network no longer accepts this build: a newer release is needed"
@@ -292,7 +298,7 @@ impl From<Error> for std::io::Error {
                 .as_ref()
                 .map_or(Io::Other, std::io::Error::kind),
             ErrorKind::TorUnreachable | ErrorKind::NoPath => Io::NetworkUnreachable,
-            ErrorKind::OnionNoAnswer => Io::HostUnreachable,
+            ErrorKind::OnionNoAnswer | ErrorKind::Bridge(_) => Io::HostUnreachable,
             ErrorKind::Stopped => Io::NotConnected,
             ErrorKind::Obsolete => Io::Unsupported,
             ErrorKind::InvalidConfig
@@ -343,6 +349,7 @@ mod tests {
             ErrorKind::InvalidConfig,
             ErrorKind::WorkingDir,
             ErrorKind::TorUnreachable,
+            ErrorKind::Bridge(crate::bridge::Stage::Connection),
             ErrorKind::Stopped,
             ErrorKind::Obsolete,
             ErrorKind::InvalidAddress,
@@ -389,7 +396,7 @@ mod tests {
                     ErrorKind::TimedOut => Io::TimedOut,
                     ErrorKind::Reset => Io::ConnectionReset,
                     ErrorKind::Closed => Io::ConnectionAborted,
-                    ErrorKind::OnionNoAnswer => Io::HostUnreachable,
+                    ErrorKind::OnionNoAnswer | ErrorKind::Bridge(_) => Io::HostUnreachable,
                     ErrorKind::OnionKeyInUse => Io::ResourceBusy,
                     ErrorKind::Refused(_) | ErrorKind::OnionNeedsKey | ErrorKind::OnionWrongKey => {
                         Io::PermissionDenied

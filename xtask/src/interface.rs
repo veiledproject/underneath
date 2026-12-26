@@ -401,6 +401,8 @@ const GROUPS: &[Group] = &[
             "bridge::Bridge::*",
             "bridge::BridgeError",
             "bridge::BridgeError::*",
+            "bridge::Stage",
+            "bridge::Stage::*",
             "bridge::Transport",
             "bridge::Transport::*",
             "bridge::TransportError",
@@ -409,6 +411,8 @@ const GROUPS: &[Group] = &[
             "Config::bridges",
             "Config::transport",
             "Config::transports",
+            "Session::check_bridge",
+            "Session::blocking_check_bridge",
         ],
     },
     Group {

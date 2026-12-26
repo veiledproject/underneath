@@ -717,11 +717,11 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   this handle cannot get around it. It does not affect the session:
   `Config::strict` applies to the whole session. A handle that refuses
   what the Tor client itself exposes neither starts the client nor uses
-  it, even if another handle has started it: on a session with a pluggable
-  transport, the program and the loopback address it is reached on; on a
-  session with a bridge at a private address, that address. Every call
-  that needs Tor then fails with the refusal, because Tor itself would go
-  that way.
+  it, even if another handle has started it: on a session given a
+  transport's program, that program and the loopback address it is
+  reached on; on a session with a bridge at a private address, that
+  address. Every call that needs Tor then fails with the refusal, because
+  Tor itself would go that way.
 
 - **Circuit control per handle**, all optional: `net.isolated(isolation)`
   keeps a task's streams and lookups on circuits for its own key instead
@@ -870,11 +870,12 @@ optional, for a program that wants more of Tor than private connections.
     starts the program, by that absolute path, when such a bridge is
     needed. A program given for `obfs4` is used in place of the one built
     in.
-  - When the session starts, such a the program must exist and be a file that
-    only the user or the system administrator can change, and the same
-    must hold for every folder above it. A program in a folder its group
-    can write to, as `/usr/local/bin` is on some systems, is refused, and
-    the session does not start.
+  - When the session starts, or tries a bridge through it, such a
+    program must exist and be a file that only the user or the system
+    administrator can change, and the same must hold for every folder
+    above it. A program in a folder its group can write to, as
+    `/usr/local/bin` is on some systems, is refused, and the session does
+    not start.
   - A bridge at a loopback or local network address, and the loopback
     address a transport's program reports for itself, are reached
     directly, so they are `Exposure::Loopback` or `Exposure::LocalNetwork`.
@@ -888,6 +889,18 @@ optional, for a program that wants more of Tor than private connections.
   - A `Bridge`'s debug output shows only its transport's name, and it has
     no `Display`: `Bridge::line` reveals the secret line, for an
     application that writes it back to where it keeps it.
+
+  - **A bridge can be tried** before it is used:
+    `session.check_bridge(&bridge).await` connects to it as the session
+    would, shakes hands with it, closes the connection, and returns how
+    long that took. If the bridge does not work, `ErrorKind::Bridge` says
+    at which `bridge::Stage`: the connection, the transport's handshake,
+    Tor's handshake, or the identity, when another relay answers. The
+    bridge need not be one the session is given, and the Tor client is
+    neither started nor affected. Whoever watches the machine's network
+    sees each bridge tried, and many tried at once can stand out to a
+    censor, so try only those the user means to use. The crate tries none
+    by itself, and at most four at a time in one session.
 
   ```rust,no_run
   use underneath::bridge::{Bridge, Transport};
@@ -1371,7 +1384,7 @@ address on the loopback interface. Each scenario is traced as in the
 proof, with the lab's relays as the Tor network: a stream through an
 exit, a name looked up only by the exit, a bridge as the only relay
 connected to, an obfs4 bridge reached by the transport built in and
-through obfs4proxy, onion
+through obfs4proxy, bridges that are tried and fail at each stage, onion
 services with their defences and with proof of work, an onion address
 whose clients are replaced while a client holds a stream open, and one
 kept from being published and published again while a client holds a
@@ -1433,7 +1446,9 @@ only what C Tor is built to provide.
   It does not hide that there is a connection, to which address, or how
   much it carries and when, which the paced modes a bridge line can ask
   for blur at the cost of speed. A bridge answers only a client whose
-  clock is within about an hour of its own.
+  clock is within about an hour of its own. Who blocks the answers of a
+  bridge, and watches, can tell the client from the Tor Project's own by
+  how soon it gives up: after about ten seconds, against a minute.
 
 - A pluggable transport's program is not bound by the crate's rules: it
   makes its own connections, outside the gate. The lab traces obfs4proxy
@@ -1448,7 +1463,8 @@ only what C Tor is built to provide.
   client stops it the next time the program writes to its standard output
   after the client has gone, which an idle transport does not do, or when
   the process exits. A process that creates many sessions with transports
-  leaves one program running for each until then.
+  leaves one program running for each until then, and another for each
+  that has tried bridges through one.
 
 - It does not stop Arti from writing to standard error in one case: the
   message, of a few lines, that Arti writes when the network starts
@@ -1496,13 +1512,13 @@ another, because code is compiled for one system only: clippy, the
 documentation and the tests of the workspace with the default features,
 and clippy, the library's tests and the tests of host runtimes with the
 optional features, and the interface catalogue. The shared checks run
-once, on Linux on x86_64: the formatting, clippy for the release profile, the build with the oldest
-supported Rust, the documentation and its examples without the default
-features, the checks of the crate's boundaries and dependencies, the
-network audit, and the comparison of `net` with `tokio::net`, whose
+once, on Linux on x86_64: the formatting, clippy for the release profile,
+the build with the oldest supported Rust, the documentation, its examples
+and the library's tests without the default features, the checks of the
+crate's boundaries and dependencies, the network audit, and the comparison of `net` with `tokio::net`, whose
 reviewed differences are Unix's. The oldest Rust, the release profile and
-the documentation without the default features are therefore checked for
-Linux alone.
+the build without the default features are therefore checked for Linux
+alone.
 
 Under emulation, four tests are skipped, each for a gap of QEMU's user
 mode, and each runs on the native machines: two read back a socket's

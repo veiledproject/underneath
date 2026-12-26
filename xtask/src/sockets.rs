@@ -386,6 +386,12 @@ const CALLING: &[Calling] = &[
               connector as any other to a relay, which makes it",
     },
     Calling {
+        file: "src/arti/trial.rs",
+        calls: &[(".connect", 1)],
+        why: "the connection to a bridge that is tried, handed to the same connector as any \
+              other to a relay, which makes it, to note whether it is made",
+    },
+    Calling {
         file: "src/arti/relays.rs",
         calls: &[(".connect", 2), (".bind", 0), (".listen", 0)],
         why: "Arti's request for a connection to a relay, and a reconnect's trial of a relay \
@@ -419,11 +425,14 @@ const CALLING: &[Calling] = &[
             (".poll_recv", 2),
             (".try_recv", 1),
             (".connect", 0),
+            (".accept", 0),
+            ("crate::net::TcpListener::bind", 0),
         ],
         why: "the arti module's client, which listens on an onion address, over Tor's circuits \
               and on no socket; the channel an onion address's streams arrive on, polled for \
               the next and emptied when the client ends; in its tests, that channel again, and \
-              the session's connector to relays, asked for a private address its gate refuses",
+              the session's connector to relays, asked for a private address its gate refuses, \
+              and the crate's own listener on loopback, which stands in for a bridge",
     },
     Calling {
         file: "src/stream.rs",

@@ -7,9 +7,11 @@
 //! censor does not recognize. obfs4 is built in, with the feature `obfs4`,
 //! which is on by default; any other is a program, given as a
 //! [`Transport`]. A session given bridges
-//! makes Tor's own connections to them alone. A [`Relay`] is what
+//! makes Tor's own connections to them alone.
+//! [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
+//! before it is used. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
-//! each such connection.
+//! each connection to a relay.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -91,6 +93,45 @@ impl std::fmt::Debug for Bridge {
     }
 }
 
+/// A stage of reaching a bridge, in the order they come. The one a bridge
+/// failed at is in
+/// [`ErrorKind::Bridge`](crate::ErrorKind::Bridge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Stage {
+    /// The connection to the bridge's address: the address does not answer,
+    /// or refuses, or this machine has no network.
+    Connection,
+    /// The handshake of the bridge's pluggable transport: what is at the
+    /// address does not speak it, the line's parameters are not the
+    /// bridge's, or something on the way interferes.
+    ///
+    /// A transport's program does not say how far it came, so every
+    /// failure up to Tor's handshake is this one, a program that does not
+    /// run included, and so is a bridge that never answers in Tor's
+    /// handshake.
+    Transport,
+    /// Tor's handshake: what was reached does not answer as a Tor relay, or
+    /// this machine's clock is so far ahead that the bridge's certificate
+    /// has expired by it, which the error's source then says.
+    Handshake,
+    /// The identity: a relay answered, and it is not the one whose
+    /// fingerprint is in the line.
+    Identity,
+}
+
+impl Stage {
+    /// Returns what a failure at this stage is called in messages.
+    pub(crate) fn failure(self) -> &'static str {
+        match self {
+            Self::Connection => "the bridge could not be connected to",
+            Self::Transport => "the bridge did not answer through its transport",
+            Self::Handshake => "the bridge did not answer as a Tor relay",
+            Self::Identity => "the bridge is not the one its line names",
+        }
+    }
+}
+
 /// The error returned when a bridge line cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -132,11 +173,12 @@ impl From<BridgeError> for std::io::Error {
 /// The program makes its own connections to the network, outside the
 /// crate's connections to relays and outside the exposure gate's view. It
 /// is [`Exposure::Transport`](crate::gate::Exposure::Transport), which is
-/// admitted when the client starts, or refused, as in strict mode. A handle
-/// that refuses it, such as those from
-/// [`Net::strict`](crate::Net::strict) and
-/// [`Net::refusing`](crate::Net::refusing), starts no client, and
-/// uses none on a session that has one. The Tor client reaches the program
+/// admitted when the client starts and when
+/// [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
+/// through it, or refused, as in strict mode. A handle that refuses it,
+/// such as those from [`Net::strict`](crate::Net::strict) and
+/// [`Net::refusing`](crate::Net::refusing), starts no client, and uses none
+/// on a session that has one. The Tor client reaches the program
 /// at a loopback address the program gives, which is also
 /// [`Exposure::Loopback`](crate::gate::Exposure::Loopback): a session that
 /// refuses loopback cannot use a transport, and says so when it starts.
@@ -154,7 +196,8 @@ impl From<BridgeError> for std::io::Error {
 /// program writes to its standard output after the client has gone, which
 /// an idle transport does not do, or when the process ends and its
 /// standard input closes. A process that creates many sessions with
-/// transports therefore has one program left running for each until then.
+/// transports therefore has one program left running for each until then,
+/// and another for each that has tried bridges through one.
 ///
 /// When the session starts, the program must be a file that only the user
 /// or the system's administrator may change, and so must every folder

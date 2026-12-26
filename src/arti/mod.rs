@@ -10,6 +10,7 @@ mod mistrust;
 mod protocols;
 mod relays;
 mod runtime;
+mod trial;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime};
 
+use arti_client::config::pt::TransportConfigBuilder;
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
 use arti_client::{ErrorKind as ArtiKind, HasKind, StreamPrefs, TorAddr, TorClient};
 use tor_circmgr::isolation::{IsolationHelper, StreamIsolation};
@@ -39,6 +41,7 @@ pub(crate) use listen::{
     Listening, Reach, address_of, address_of_public, client_public_of, expand, public_of,
 };
 pub(crate) use mistrust::{check_private, check_program};
+pub(crate) use trial::{Programs, try_bridge};
 
 use crate::client::{IpVersion, Opens};
 use crate::direct::ConnectRelay;
@@ -1213,20 +1216,7 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
     // Each transport by its literal path, so nothing in it is expanded,
     // started only when one of its bridges needs it.
     for transport in ways.transports {
-        let mut made = arti_client::config::pt::TransportConfigBuilder::default();
-        made.protocols(
-            transport
-                .names()
-                .map(str::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
-        )
-        .path(arti_client::config::CfgPath::new_literal(
-            transport.program(),
-        ))
-        .arguments(transport.arguments().map(str::to_owned).collect())
-        .run_on_startup(false);
-        builder.bridges().transports().push(made);
+        builder.bridges().transports().push(program(transport)?);
     }
     // The transports built in, for the bridges no program is given for.
     for transport in underneath_transports::Transport::ALL {
@@ -1239,16 +1229,42 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
         {
             continue;
         }
-        let mut made = arti_client::config::pt::TransportConfigBuilder::default();
-        made.protocols(vec![name.parse().ok()?])
-            .proxy_addr(built_in::address_of(*transport)?);
-        builder.bridges().transports().push(made);
+        builder.bridges().transports().push(built_in(name)?);
     }
     #[cfg(feature = "private-network")]
     if let Some(authorities) = ways.network {
         private_network(&mut builder, authorities)?;
     }
     builder.build().ok()
+}
+
+/// Returns Arti's configuration of `transport`, a program, or `None` if
+/// Arti rejects it.
+fn program(transport: &crate::bridge::Transport) -> Option<TransportConfigBuilder> {
+    let mut made = TransportConfigBuilder::default();
+    made.protocols(
+        transport
+            .names()
+            .map(str::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?,
+    )
+    .path(arti_client::config::CfgPath::new_literal(
+        transport.program(),
+    ))
+    .arguments(transport.arguments().map(str::to_owned).collect())
+    .run_on_startup(false);
+    Some(made)
+}
+
+/// Returns Arti's configuration of the transport built in that is called
+/// `name`, if one is.
+fn built_in(name: &str) -> Option<TransportConfigBuilder> {
+    let transport = underneath_transports::Transport::named(name)?;
+    let mut made = TransportConfigBuilder::default();
+    made.protocols(vec![name.parse().ok()?])
+        .proxy_addr(built_in::address_of(transport)?);
+    Some(made)
 }
 
 /// Puts the client on the private network of `authorities` in place of the
@@ -1439,16 +1455,32 @@ pub(crate) fn read_bridge(
 ///
 /// Returns `None` if no transport built in does, and otherwise what is wrong
 /// with the parameters, if anything is.
-pub(crate) fn check_built_in(
-    bridge: &crate::bridge::Bridge,
-) -> Option<Result<(), underneath_transports::ParametersError>> {
+pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<(), String>> {
     use arti_client::config::{ChannelMethod, HasChanMethod as _};
     let transport = underneath_transports::Transport::named(bridge.transport()?)?;
     let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
     let ChannelMethod::Pluggable(target) = read.chan_method() else {
         return None;
     };
-    Some(transport.client(target.settings()).map(drop))
+    // Arti hands them over in a name and a password of 255 bytes each, as
+    // `key=value` joined by semicolons, with a backslash before a character
+    // that would end either.
+    let escaped = |text: &str, ends: &[char]| {
+        let more = text.matches(ends).count();
+        text.len().saturating_add(more).saturating_add(1)
+    };
+    let length = target.settings().fold(0_usize, |length, (key, value)| {
+        length
+            .saturating_add(escaped(key, &['\\', ';', '=']))
+            .saturating_add(escaped(value, &['\\', ';']))
+    });
+    if length.saturating_sub(1) > 2 * 255 {
+        return Some(Err(
+            "the parameters of the bridge's line are too long".to_owned()
+        ));
+    }
+    let client = transport.client(target.settings());
+    Some(client.map(drop).map_err(|mistake| mistake.to_string()))
 }
 
 /// Where a stream on a given circuit leads: an address, or a name with its

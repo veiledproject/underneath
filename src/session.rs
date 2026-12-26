@@ -139,8 +139,9 @@ pub enum Event {
     /// Reported to the session's observer, and to the observer of the
     /// handle whose call caused it. The exposures of the client's own
     /// connections to relays at private addresses go to the session's
-    /// observer alone; those of a pluggable transport, admitted as the
-    /// client starts, go where [`Event::Starting`] goes.
+    /// observer alone, as do those of a bridge tried with
+    /// [`Session::check_bridge`]; those of a pluggable transport, admitted
+    /// as the client starts, go where [`Event::Starting`] goes.
     #[non_exhaustive]
     Exposed {
         /// What leaves Tor's protection.
@@ -346,6 +347,69 @@ pub(crate) struct Shared {
     /// The onion addresses being listened on, while any of their listeners
     /// exists, and those whose key the client's key store already holds.
     listening: Mutex<Listened>,
+    trials: Trials,
+}
+
+/// How many bridges a session tries at a time.
+const MOST_TRIALS: usize = 4;
+
+/// The trials of bridges under way, and what they share.
+struct Trials {
+    /// Taken by each trial for as long as it lasts.
+    turns: tokio::sync::Semaphore,
+    /// Ends each trial under way, by its number, and the programs.
+    under_way: Mutex<std::collections::HashMap<u64, crate::arti::Ender>>,
+    /// The number of the next trial.
+    next: std::sync::atomic::AtomicU64,
+    /// The programs of the transports, once a trial has needed one, with
+    /// the folder they work in, which is removed after they are ended.
+    programs: Mutex<Option<(Arc<crate::arti::Programs>, WorkingDir)>>,
+}
+
+impl Default for Trials {
+    fn default() -> Self {
+        Self {
+            turns: tokio::sync::Semaphore::new(MOST_TRIALS),
+            under_way: Mutex::default(),
+            next: std::sync::atomic::AtomicU64::new(0),
+            programs: Mutex::default(),
+        }
+    }
+}
+
+impl Trials {
+    /// Ends the trials under way and the programs, and lets no other begin.
+    fn end(&self) {
+        // Whoever waits for a turn learns that the session has stopped.
+        self.turns.close();
+        let under_way = std::mem::take(&mut *crate::locked(&self.under_way));
+        for ender in under_way.values() {
+            ender.end();
+        }
+        if let Some((programs, _)) = &*crate::locked(&self.programs) {
+            programs.ender().end();
+        }
+    }
+
+    /// Ends the programs, and removes the folder they worked in once what
+    /// used it has ended.
+    fn clear(&self) {
+        let programs = crate::locked(&self.programs).take();
+        if let Some((programs, folder)) = programs {
+            programs.ender().end();
+            let _ = programs.ender().wait();
+            drop(folder);
+        }
+    }
+}
+
+/// A trial's place among those under way, given up when it is dropped.
+struct UnderWay<'a>(&'a Trials, u64);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        crate::locked(&self.0.under_way).remove(&self.1);
+    }
 }
 
 /// The onion addresses a session listens on.
@@ -774,8 +838,9 @@ impl Session {
     /// [`Exposure::Loopback`], a bridge at an address no connection can be
     /// made to, a bridge that names a transport that is neither built in nor
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
-    /// line lacks what a transport built in needs, or a bridge at a private
-    /// address the session refuses. These are checked without touching the
+    /// line lacks what a transport built in needs or gives it more than 510
+    /// bytes of parameters, or a bridge at a private address the session
+    /// refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
     /// client starts.
@@ -811,6 +876,7 @@ impl Session {
                         .collect(),
                 ),
                 listening: Mutex::default(),
+                trials: Trials::default(),
                 dropped: Mutex::new(crate::net::udp::Admitted::new()),
                 config,
             }),
@@ -1037,6 +1103,84 @@ impl Session {
     /// async runtime.
     pub fn blocking_reconnect(&self) -> std::io::Result<()> {
         self.net().block_on(self.reconnect())?
+    }
+
+    /// Tries `bridge`, and returns how long it took to reach: a connection
+    /// to it, the handshake of its transport, if it names one, and Tor's
+    /// handshake, which shows that it is the bridge of the line. The
+    /// connection is then closed.
+    ///
+    /// `bridge` need not be one the session is given, so an application can
+    /// check a line before it uses it. It is reached as the session would
+    /// reach it: the gate admits or refuses it, a connection of the crate's
+    /// is set up by
+    /// [`Config::on_relay_socket`](crate::Config::on_relay_socket), and a
+    /// transport that is not built in needs its
+    /// [`Transport`](crate::bridge::Transport) in the configuration. The Tor
+    /// client is not started, and one that runs is not affected.
+    ///
+    /// The bridge, and whoever watches this machine's network, sees the
+    /// connection, as when the bridge is used. Many bridges tried in a short
+    /// time can stand out to a censor, who may then block them, so try only
+    /// those the user means to use. A session tries four at a time, and
+    /// further calls wait for their turn. A trial fails after at most 45
+    /// seconds.
+    ///
+    /// That a bridge works says nothing of how fast it is, or of whether the
+    /// network behind it can be reached.
+    ///
+    /// A transport's program that a trial starts is another than the
+    /// client's, serves every later trial, and ends as
+    /// [`Transport`](crate::bridge::Transport) says.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::Bridge`], which says at which stage, if the
+    /// bridge does not work; with [`ErrorKind::InvalidConfig`] if the
+    /// session cannot use such a bridge, such as one whose transport it is
+    /// not given, one at a private address it refuses, or one whose
+    /// transport's program is not safe to run; with
+    /// [`ErrorKind::WorkingDir`] if the folder a transport's program works
+    /// in cannot be created; with [`ErrorKind::Failed`] if this machine
+    /// cannot set up the trial; with [`ErrorKind::Stopped`] if the session has stopped or
+    /// stops meanwhile; and with [`ErrorKind::Obsolete`] if the Tor network
+    /// requires what the build lacks. The error holds the crate's [`Error`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use underneath::bridge::{Bridge, Stage};
+    /// use underneath::{Error, ErrorKind, Session};
+    ///
+    /// # async fn check(session: &Session, line: &str) -> std::io::Result<()> {
+    /// let bridge: Bridge = line.parse()?;
+    /// match session.check_bridge(&bridge).await {
+    ///     Ok(took) => println!("it works, reached in {} ms", took.as_millis()),
+    ///     Err(error) => match Error::of(&error).map(Error::kind) {
+    ///         Some(ErrorKind::Bridge(Stage::Connection)) => println!("it cannot be reached"),
+    ///         Some(ErrorKind::Bridge(_)) => println!("something else is there"),
+    ///         _ => return Err(error),
+    ///     },
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn check_bridge(&self, bridge: &crate::bridge::Bridge) -> std::io::Result<Duration> {
+        self.shared.check_bridge(bridge).await.map_err(Into::into)
+    }
+
+    /// Tries `bridge`, blocking the current thread, as
+    /// [`Session::check_bridge`] does.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Session::check_bridge`] does, and if called from inside an
+    /// async runtime.
+    pub fn blocking_check_bridge(
+        &self,
+        bridge: &crate::bridge::Bridge,
+    ) -> std::io::Result<Duration> {
+        self.net().block_on(self.check_bridge(bridge))?
     }
 
     /// Returns the network of this session: connections, listeners and
@@ -1318,6 +1462,7 @@ impl Session {
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.end_client(false);
+        self.shared.trials.end();
     }
 
     /// Ends the session: stops the client, if [`Session::stop`] has not,
@@ -1357,6 +1502,7 @@ impl Shared {
     /// or change what is being sealed.
     fn end(&self) -> std::io::Result<()> {
         let _closing = crate::locked(&self.closing);
+        self.trials.clear();
         let quiet = self.wait_for_ended();
         let Ok(mut starting) = self.starting.try_lock() else {
             // A start is in progress and working in the folder. The session
@@ -1428,12 +1574,16 @@ impl Shared {
     /// Each transport must be admitted by the gate and its program safe to
     /// run. What the configuration alone shows is checked by
     /// [`Config::check`].
-    fn admit_ways(&self) -> Result<Vec<Event>, Error> {
+    fn admit_ways(
+        &self,
+        transports: &[crate::bridge::Transport],
+        bridges: &[crate::bridge::Bridge],
+    ) -> Result<Vec<Event>, Error> {
         use crate::gate::Endpoint;
         // Each transport's program reaches the network itself, once the
         // client starts it.
         let told = Mutex::new(Vec::new());
-        for transport in self.transports() {
+        for transport in transports {
             let program = Endpoint::Program(transport.program().to_owned());
             self.config
                 .gate
@@ -1459,12 +1609,10 @@ impl Shared {
         // is connected to by the program, which the gate cannot see; it is
         // admitted and reported as the transport is. Any other bridge is
         // admitted as it is connected to.
-        for bridge in &self.config.bridges {
-            let by_program = bridge.transport().is_some_and(|name| {
-                self.transports()
-                    .iter()
-                    .any(|transport| transport.serves(name))
-            });
+        for bridge in bridges {
+            let by_program = bridge
+                .transport()
+                .is_some_and(|name| transports.iter().any(|transport| transport.serves(name)));
             if !by_program {
                 continue;
             }
@@ -1479,6 +1627,78 @@ impl Shared {
         Ok(told
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Tries `bridge`, as [`Session::check_bridge`] describes.
+    async fn check_bridge(&self, bridge: &crate::bridge::Bridge) -> Result<Duration, Error> {
+        self.may_start()?;
+        self.config.check_bridge(bridge)?;
+        // The Tor client would report it as a failed handshake.
+        if bridge.addr().port() == 0 {
+            return Err(Error::invalid_config(
+                "a bridge is at port 0, which no connection can be made to",
+            ));
+        }
+        // It fails once the session has stopped.
+        let _turn = self.trials.turns.acquire().await;
+        self.may_start()?;
+        let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
+        // Of two given for one transport, the Tor client runs the last.
+        let program = self.config.transports.iter().rfind(|transport| {
+            bridge
+                .transport()
+                .is_some_and(|name| transport.serves(name))
+        });
+        let programs = match program {
+            Some(program) => {
+                let bridge = std::slice::from_ref(bridge);
+                for event in self.admit_ways(std::slice::from_ref(program), bridge)? {
+                    self.report(&event);
+                }
+                Some(self.programs()?)
+            }
+            None => None,
+        };
+        let number = self.trials.next.fetch_add(1, Ordering::SeqCst);
+        let _under_way = UnderWay(&self.trials, number);
+        let begun = |ender: crate::arti::Ender| {
+            crate::locked(&self.trials.under_way).insert(number, ender.clone());
+            // A stop that came first found nothing to end.
+            if self.stopped.load(Ordering::SeqCst) {
+                ender.end();
+            }
+        };
+        let tried = crate::arti::try_bridge(bridge, connect, programs, begun).await;
+        // Ended with its programs, a trial fails of that.
+        if tried.is_err() {
+            self.may_start()?;
+        }
+        tried
+    }
+
+    /// Returns the programs of the transports for trials, prepared the
+    /// first time.
+    fn programs(&self) -> Result<Arc<crate::arti::Programs>, Error> {
+        let mut programs = crate::locked(&self.trials.programs);
+        if let Some((programs, _)) = &*programs {
+            return Ok(Arc::clone(programs));
+        }
+        let folder = WorkingDir::create(
+            &self.config.application,
+            self.config.working_folder.as_deref(),
+        )
+        .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
+        let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
+        let made = crate::arti::Programs::new(folder.path(), &self.config.transports, connect)?;
+        // A stop that came first found none to end, and a close no folder to
+        // remove. One that comes now waits for the lock and finds both.
+        if self.stopped.load(Ordering::SeqCst) {
+            drop(made);
+            return Err(Error::new(ErrorKind::Stopped));
+        }
+        let made = Arc::new(made);
+        *programs = Some((Arc::clone(&made), folder));
+        Ok(made)
     }
 
     /// Ends the running client, if any, and whatever a start in progress has
@@ -2063,7 +2283,7 @@ impl Shared {
     ) -> Result<(Tor, bool), Error> {
         // Checked by `Session::new` already: a second line of defence.
         self.config.check()?;
-        let admitted = self.admit_ways()?;
+        let admitted = self.admit_ways(self.transports(), &self.config.bridges)?;
         events(Event::Starting);
         for event in admitted {
             events(event);
@@ -2391,6 +2611,191 @@ mod tests {
 
     fn kind_of(error: &std::io::Error) -> Option<ErrorKind> {
         Error::of(error).map(Error::kind)
+    }
+
+    /// Returns the address of a server on loopback that hands each
+    /// connection to `answer`, and how many it has taken.
+    async fn serving<F: Future<Output = ()> + Send + 'static>(
+        answer: impl Fn(crate::net::TcpStream) -> F + Send + 'static,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let net = session().net();
+        let listener = crate::net::TcpListener::bind(&net, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let at = listener.local_addr().unwrap();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(answer(stream));
+            }
+        });
+        (at, taken)
+    }
+
+    /// Returns the plain bridge at `at`.
+    fn bridge_at(at: std::net::SocketAddr) -> crate::bridge::Bridge {
+        format!("{at} 0123456789ABCDEF0123456789ABCDEF01234567")
+            .parse()
+            .unwrap()
+    }
+
+    /// A trial says at which stage a bridge fails, starts no client, and
+    /// leaves nothing under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bridge_that_is_none_fails_at_its_stage() {
+        use crate::bridge::Stage;
+        use tokio::io::AsyncWriteExt as _;
+        let session = session();
+        let (at, taken) = serving(|mut stream| async move {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        })
+        .await;
+        let error = session.check_bridge(&bridge_at(at)).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(Stage::Handshake)));
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+
+        #[cfg(feature = "obfs4")]
+        {
+            let cert = "A".repeat(70);
+            let line = format!(
+                "obfs4 {at} 0123456789ABCDEF0123456789ABCDEF01234567 cert={cert} iat-mode=0"
+            );
+            let error = session
+                .check_bridge(&line.parse().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(Stage::Transport)));
+        }
+
+        // A port that nothing listens at any more.
+        let closed = {
+            let listener =
+                crate::direct::std_listen(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+            listener.unwrap().local_addr().unwrap()
+        };
+        let error = session.check_bridge(&bridge_at(closed)).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(Stage::Connection)));
+        assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+        assert!(session.shared.started().is_none());
+        assert!(crate::locked(&session.shared.trials.under_way).is_empty());
+    }
+
+    /// A bridge the session could not use is refused before anything is
+    /// connected to.
+    #[tokio::test]
+    async fn a_bridge_the_session_cannot_use_is_not_tried() {
+        let (at, taken) = serving(|_| async {}).await;
+        let strict = Config::new("underneath-test")
+            .keep(crate::Keep::Nothing)
+            .strict();
+        let strict = Session::new(strict).unwrap();
+        let error = strict.check_bridge(&bridge_at(at)).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+        let unserved = format!("unserved {at} 0123456789ABCDEF0123456789ABCDEF01234567");
+        let session = session();
+        let error = session
+            .check_bridge(&unserved.parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+        let mut portless = at;
+        portless.set_port(0);
+        let error = session
+            .check_bridge(&bridge_at(portless))
+            .await
+            .unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+        session.stop();
+        let error = session.check_bridge(&bridge_at(at)).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
+
+    /// A strict session tries a bridge of a transport built in, which is no
+    /// program, and the application's setup sees its connection.
+    #[cfg(feature = "obfs4")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_strict_session_tries_a_bridge_of_a_transport_built_in() {
+        let config = Config::new("underneath-test")
+            .keep(crate::Keep::Nothing)
+            .strict()
+            .on_relay_socket(|_, relay| {
+                assert_eq!(relay.addr(), "192.0.2.7:443".parse().unwrap());
+                Err(std::io::Error::other("the tests reach no relay"))
+            });
+        let bridge = "obfs4 192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567 iat-mode=0 \
+                      cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA";
+        let error = Session::new(config)
+            .unwrap()
+            .check_bridge(&bridge.parse().unwrap())
+            .await
+            .unwrap_err();
+        let stage = crate::bridge::Stage::Connection;
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
+        assert!(error.to_string().contains("reach no relay"), "{error}");
+    }
+
+    /// Of two programs given for one transport, the one that would run is
+    /// the one that is checked first.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_program_a_trial_would_run_is_the_one_checked() {
+        let missing = "/nonexistent/transport";
+        let transport = |program| crate::bridge::Transport::new(program, ["other"]).unwrap();
+        let config = Config::new("underneath-test")
+            .keep(crate::Keep::Nothing)
+            .transport(transport(crate::bridge::A_PROGRAM))
+            .transport(transport(missing));
+        let session = Session::new(config).unwrap();
+        let bridge = "other 192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+        let error = session
+            .check_bridge(&bridge.parse().unwrap())
+            .await
+            .unwrap_err();
+        let error = Error::of(&error).unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidConfig);
+        let program = crate::gate::Endpoint::Program(missing.into());
+        assert_eq!(error.endpoint(), Some(&program));
+    }
+
+    /// No more bridges are tried at a time than the limit, a trial that is
+    /// given up makes room for the next, and a stop ends those under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trials_are_limited_and_end_with_the_session() {
+        let (at, taken) = serving(|stream| async move {
+            // It never answers.
+            std::future::pending::<()>().await;
+            drop(stream);
+        })
+        .await;
+        let session = session();
+        let trial = || {
+            let session = session.clone();
+            tokio::spawn(async move { session.check_bridge(&bridge_at(at)).await })
+        };
+        let mut trials: Vec<_> = (0..=MOST_TRIALS).map(|_| trial()).collect();
+        let taken = || taken.load(Ordering::SeqCst);
+        assert!(eventually(|| taken() == MOST_TRIALS).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(taken(), MOST_TRIALS);
+        // One of those that wait for an answer, or the one that waits for
+        // its turn: with both gone, a new one is tried at once.
+        for trial in trials.drain(..2) {
+            trial.abort();
+        }
+        trials.push(trial());
+        assert!(eventually(|| taken() > MOST_TRIALS).await);
+        let stopped = std::time::Instant::now();
+        session.stop();
+        for trial in trials {
+            let error = trial.await.unwrap().unwrap_err();
+            assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+        }
+        assert!(stopped.elapsed() < Duration::from_secs(2));
+        assert!(crate::locked(&session.shared.trials.under_way).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2949,6 +3354,18 @@ mod tests {
                 .unwrap()
             };
             assert!(made(config().strict().bridge(built_in("192.0.2.7:443"))));
+            // The client could not pass on parameters of more than 510
+            // bytes; those above have 86.
+            let more = |length| {
+                let line = built_in("192.0.2.7:443").line().to_owned();
+                let line = format!("{line} more={}", "x".repeat(length));
+                config().bridge(line.parse().unwrap())
+            };
+            assert!(made(more(510 - 86 - 6)));
+            assert_eq!(
+                mistake(more(510 - 86 - 5)),
+                (ErrorKind::InvalidConfig, None)
+            );
             assert!(made(config().sandboxed().bridge(built_in("192.0.2.7:443"))));
             assert_eq!(
                 mistake(config().strict().bridge(built_in("10.1.1.1:443"))),
@@ -3033,7 +3450,11 @@ mod tests {
                 .bridge(bridge.clone())
                 .transport(crate::bridge::Transport::new(program, ["obfs4"]).unwrap())
         };
-        let ways = |config: Config| Session::new(config).unwrap().shared.admit_ways();
+        let ways = |config: Config| {
+            let session = Session::new(config).unwrap();
+            let shared = &session.shared;
+            shared.admit_ways(shared.transports(), shared.bridges())
+        };
         assert_eq!(
             ways(config(&program)).unwrap(),
             [Event::Exposed {
