@@ -11,7 +11,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-underneath = { version = "0.2.4", path = "../.." }
+underneath = { version = "0.2.5", path = "../.." }
 # TLS over a stream through Underneath, as a program would speak it to a
 # web server: the library built on tokio's I/O traits that most programs
 # use for TLS. Arti does not bring it in. It uses rustls's aws-lc-rs
