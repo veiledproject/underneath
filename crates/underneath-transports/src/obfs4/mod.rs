@@ -162,8 +162,9 @@ fn unanswered() -> Error {
 /// How many bytes are read from the connection at once.
 const READ: usize = 16 * 1024;
 
-/// How many bytes of data are sealed at once: sixteen full frames.
-const BURST: usize = 16 * 1427;
+/// How many bytes of data are sealed at once, with one padding after them:
+/// as many as lyrebird reads at once.
+const BURST: usize = 32 * 1024;
 
 /// The longest pause after a write, in steps of 100 microseconds.
 const LONGEST_PAUSE: u16 = 100;
@@ -177,6 +178,8 @@ pub(super) struct Shaped<S> {
     opener: Opener,
     /// The payload that was opened and is not read yet.
     opened: Bytes,
+    /// Whether a frame could not be opened, after which none is.
+    broken: bool,
     sealer: Sealer,
     /// The frames that are not written yet.
     sealed: BytesMut,
@@ -241,6 +244,7 @@ impl<S> Shaped<S> {
             received,
             opener: Opener::new(&material.from_bridge),
             opened: Bytes::new(),
+            broken: false,
             sealer: Sealer::new(&material.to_bridge),
             sealed: BytesMut::new(),
             writing: 0,
@@ -255,7 +259,14 @@ impl<S> Shaped<S> {
 
     /// Opens frames until one holds data. Returns whether one did.
     fn open(&mut self) -> Result<bool> {
-        while let Some(packet) = self.opener.open(&mut self.received)? {
+        if self.broken {
+            return Err(frame::not_obfs4());
+        }
+        while let Some(packet) = self
+            .opener
+            .open(&mut self.received)
+            .inspect_err(|_| self.broken = true)?
+        {
             match packet.kind {
                 frame::DATA if !packet.payload.is_empty() => {
                     self.opened = packet.payload;
@@ -411,6 +422,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Shaped<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Shaped<S> {
+    /// Takes what several buffers hold as one, so that they share their
+    /// padding: TLS writes each of its records from a buffer of its own.
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize>> {
+        let mut filled = data.iter().filter(|buffer| !buffer.is_empty());
+        let first: &[u8] = filled.next().map_or(&[], |buffer| buffer);
+        if filled.next().is_none() || first.len() >= BURST {
+            return self.poll_write(cx, first);
+        }
+        let this = self.get_mut();
+        ready!(this.poll_write_out(cx))?;
+        let mut joined = Vec::new();
+        for buffer in data {
+            let room = BURST.saturating_sub(joined.len());
+            joined.extend(buffer.iter().take(room));
+        }
+        Pin::new(this).poll_write(cx, &joined)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_write_out(cx))?;

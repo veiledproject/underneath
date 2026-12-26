@@ -22,8 +22,7 @@ const CODE: usize = 16;
 /// the identity key's secret.
 const HEAD: usize = 64;
 
-/// The least padding of a request, which makes the shortest one as long as
-/// the shortest answer with the frame that follows it.
+/// The least padding of a request, as the specification has it.
 const LEAST_PADDING: u16 = 85;
 
 /// The most padding of a request.
@@ -116,6 +115,9 @@ impl Asked {
             .get(..ended)
             .and_then(|answer| answer.split_at_checked(marked))
         else {
+            if received.len() >= LONGEST {
+                return Err(not_obfs4());
+            }
             // Its code is still to come: the mark is found again then.
             self.searched = from;
             return Ok(None);

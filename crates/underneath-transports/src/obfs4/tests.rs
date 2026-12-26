@@ -118,6 +118,28 @@ async fn data_crosses_whole_at_every_pace() {
     }
 }
 
+/// Several buffers written at once go out as one, as far as one write
+/// holds, with one padding after them.
+#[tokio::test]
+async fn buffers_written_at_once_share_their_padding() {
+    let (mut client, mut bridge) = connected(Pace::AtOnce, 1 << 20).await;
+    let parts: [&[u8]; 4] = [b"some", b"", b" data", b"!"];
+    let parts = parts.map(std::io::IoSlice::new);
+    assert_eq!(client.write_vectored(&parts).await.unwrap(), 10);
+    let mut read = [0; 20];
+    assert_eq!(bridge.read(&mut read).await.unwrap(), 10);
+    assert_eq!(&read[..10], b"some data!");
+
+    let (one, two) = (vec![1; BURST - 1], vec![2; 9]);
+    let parts = [&one, &two].map(|part| std::io::IoSlice::new(part));
+    assert_eq!(client.write_vectored(&parts).await.unwrap(), BURST);
+    assert_eq!(client.write_vectored(&[]).await.unwrap(), 0);
+    let mut read = vec![0; BURST];
+    bridge.read_exact(&mut read).await.unwrap();
+    assert_eq!(read[..BURST - 1], one);
+    assert_eq!(read[BURST - 1], 2);
+}
+
 /// The client takes the lengths of the bridge's seed, and only the first
 /// seed.
 #[tokio::test]
@@ -268,6 +290,9 @@ async fn a_changed_or_cut_frame_is_an_error() {
         // Enough after it for the longest length a changed one can have.
         frames.extend_from_slice(&[0; 1448]);
         bridge.stream.write_all(&frames).await.unwrap();
+        let error = client.read(&mut [0; 10]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{place}");
+        // Whatever comes after it, the stream has failed.
         let error = client.read(&mut [0; 10]).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{place}");
     }

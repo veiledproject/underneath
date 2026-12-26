@@ -118,6 +118,10 @@ impl Client {
     /// What takes a while to compute is computed before `connecting` is
     /// polled, so that the pause does not show on the connection.
     ///
+    /// The stream `connecting` returns must send each write at once, as a
+    /// TCP connection does with `TCP_NODELAY`: the lengths and pauses of the
+    /// writes are part of what hides the connection.
+    ///
     /// It runs inside a tokio runtime with its timers enabled, as the
     /// stream returned does.
     ///
@@ -212,6 +216,18 @@ impl AsyncWrite for Stream {
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.0).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, data)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
