@@ -1,6 +1,7 @@
 //! Arti, the Tor client. This is the only module that may use it, and
 //! nothing of Arti leaves it: no type, error, configuration or log line.
 
+mod again;
 mod early;
 mod ending;
 mod listen;
@@ -102,6 +103,9 @@ struct Apart {
     /// How many times the session's circuits had been renewed.
     renewed: u64,
     key: Arc<str>,
+    /// Which attempt to connect to an onion service they are for, one that
+    /// had no answer being tried again on circuits of its own.
+    attempt: u32,
 }
 
 impl std::fmt::Debug for Apart {
@@ -262,6 +266,8 @@ pub(crate) struct Tor {
     asleep: AtomicBool,
     /// The circuits kept for later streams.
     kept: Mutex<Kept<Arc<ClientDataTunnel>>>,
+    /// The attempts to connect to onion services that wait for an answer.
+    attempts: Mutex<again::Attempts>,
     /// The folder of client keys that an onion address kept from being
     /// published reads, which is empty.
     admitted: std::path::PathBuf,
@@ -342,6 +348,7 @@ impl Tor {
             renewed: AtomicU64::new(0),
             asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
         };
         // What the consensus taken by this start requires is read here,
@@ -380,6 +387,7 @@ impl Tor {
             renewed: AtomicU64::new(0),
             asleep: AtomicBool::new(false),
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
         }
     }
@@ -610,7 +618,8 @@ impl Tor {
 
     /// Connects to port `port` of the onion service `host`, by name, on the
     /// circuit of `isolation`. The name is never looked up: Tor finds the
-    /// service itself.
+    /// service itself. An attempt with no answer is tried again beside it,
+    /// as [`again`] describes.
     pub(crate) async fn connect_onion(
         &self,
         isolation: &str,
@@ -619,9 +628,17 @@ impl Tor {
     ) -> Result<Stream, Error> {
         let target =
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
-        let mut prefs = self.prefs(isolation);
-        prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
-        self.open(target, prefs, false, Opens::Confirmed).await
+        let service = service_of(host).ok_or_else(|| Error::new(ErrorKind::InvalidOnion))?;
+        let toward = (isolation.to_owned(), service);
+        self.unless_ended(again::answered(&self.attempts, &toward, |attempt| {
+            let mut apart = self.apart(isolation);
+            apart.attempt = attempt;
+            let mut prefs = StreamPrefs::new();
+            prefs.set_isolation(apart);
+            prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
+            self.open(target.clone(), prefs, false, Opens::Confirmed)
+        }))
+        .await
     }
 
     /// Connects to port `port` of `host` through Tor, on the circuit of
@@ -936,6 +953,7 @@ impl Tor {
     pub(crate) fn renew_circuits(&self) {
         self.renewed.fetch_add(1, Ordering::SeqCst);
         self.kept_tunnels().clear();
+        locked(&self.attempts).clear();
     }
 
     /// Has Arti connect to its relays anew: cuts the connection to each
@@ -971,6 +989,7 @@ impl Tor {
         Apart {
             renewed: self.renewed.load(Ordering::SeqCst),
             key: Arc::from(isolation),
+            attempt: 0,
         }
     }
 
@@ -1560,14 +1579,19 @@ impl Exit {
     }
 }
 
-/// Returns whether `host` names a valid onion service, judged by its last
-/// two labels, as Tor reads it.
+/// Returns whether `host` names a valid onion service.
 pub(crate) fn is_onion_address(host: &str) -> bool {
+    service_of(host).is_some()
+}
+
+/// Returns the onion service `host` names, if it is valid, judged by its
+/// last two labels, as Tor reads it.
+fn service_of(host: &str) -> Option<HsId> {
     let service = host
         .rmatch_indices('.')
         .nth(1)
         .map_or(host, |(at, _)| &host[at + 1..]);
-    service.parse::<HsId>().is_ok()
+    service.parse().ok()
 }
 
 #[cfg(test)]

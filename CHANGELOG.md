@@ -23,6 +23,14 @@ follows Underneath's pin, as the guide's Building section says.
   so the first data saves about one round trip. `TcpStream::connected`
   waits for the outcome, and fails as `connect` would have.
 
+### Fixed
+
+- A connection to an onion service that has no answer after twenty seconds
+  is tried again on circuits of its own beside the first attempt, up to
+  three attempts in all, and the first to connect is used. One lost answer,
+  most likely just after `Session::reconnect`, could hold the connection,
+  and every later one on the same handle, for more than eight minutes.
+
 ## [0.2.4] - 2026-12-26
 
 ### Changed

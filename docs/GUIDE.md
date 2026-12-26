@@ -1064,8 +1064,11 @@ application that must turn such a client away does so in its own
 protocol.
 
 `TcpStream::connect(&net, "xyz….onion:80")` reaches an onion address like
-any host. For a service that requires client authorization, supply its
-key:
+any host. If the service does not answer within twenty seconds, the client
+asks it again beside the first attempt, on circuits of its own, up to
+three times in all, and uses the first connection made. The first attempt
+can go on for many minutes, so set a time limit of your own. For a service that requires client authorization,
+supply its key:
 
 ```rust,no_run
 use underneath::onion::ClientKey;
