@@ -544,17 +544,31 @@ fn inside_image_with(
         "UNDERNEATH_PROOF_TRACE".to_owned(),
         "--env".to_owned(),
         "UNDERNEATH_LAB_TRACE".to_owned(),
-        // How much debug information a build keeps, and whether it is
-        // incremental, which CI turns down to keep its caches small and
-        // readable; unset, Cargo's defaults hold.
-        "--env".to_owned(),
-        "CARGO_INCREMENTAL".to_owned(),
-        "--env".to_owned(),
-        "CARGO_PROFILE_DEV_DEBUG".to_owned(),
-        "--env".to_owned(),
-        "CARGO_PROFILE_TEST_DEBUG".to_owned(),
     ]);
+    for name in SMALL_BUILD {
+        arguments.push("--env".to_owned());
+        arguments.push(small_build(name, std::env::var_os(name).is_some()));
+    }
     arguments
+}
+
+/// Cargo's settings for how much debug information a build keeps and
+/// whether it is incremental. Both take most of a build volume, and a
+/// container has no use for either.
+const SMALL_BUILD: [&str; 3] = [
+    "CARGO_INCREMENTAL",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+];
+
+/// Returns what `--env` takes for the setting `name`: its name alone, which
+/// passes on the caller's value, when it `is_set`, and otherwise zero.
+fn small_build(name: &str, is_set: bool) -> String {
+    if is_set {
+        name.to_owned()
+    } else {
+        format!("{name}=0")
+    }
 }
 
 /// Returns `--platform` and the platform of `image`, if it has one.
@@ -672,7 +686,10 @@ fn docker(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EMULATION_GAPS, UNDERNEATH, inside_image_with, names_a_test, traced_tests};
+    use super::{
+        EMULATION_GAPS, SMALL_BUILD, UNDERNEATH, inside_image_with, names_a_test, small_build,
+        traced_tests,
+    };
     use std::path::Path;
 
     #[test]
@@ -758,6 +775,20 @@ mod tests {
         );
         assert_eq!(shared(&proof, &lab), ["/checkout:/src:ro"]);
         assert!(proof.contains(&"CARGO_TARGET_DIR=/target".to_owned()));
+    }
+
+    #[test]
+    fn a_container_builds_small_unless_the_caller_says_otherwise() {
+        assert_eq!(
+            small_build("CARGO_INCREMENTAL", false),
+            "CARGO_INCREMENTAL=0"
+        );
+        assert_eq!(small_build("CARGO_INCREMENTAL", true), "CARGO_INCREMENTAL");
+        let lab = inside_image_with(Path::new("/checkout"), &UNDERNEATH, "lab", None);
+        for name in SMALL_BUILD {
+            let expected = small_build(name, std::env::var_os(name).is_some());
+            assert!(lab.contains(&expected), "{name}");
+        }
     }
 
     /// Each test skipped under emulation is still a test of the file it
