@@ -5166,7 +5166,7 @@ dependencies = [
 
 [[package]]
 name = "underneath"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "arti-client",
  "aws-lc-rs",
@@ -5213,11 +5213,11 @@ dependencies = [
 
 [[package]]
 name = "underneath-macros"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "underneath-system"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
@@ -5225,7 +5225,7 @@ dependencies = [
 
 [[package]]
 name = "underneath-transports"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aws-lc-rs",
  "bytes",
