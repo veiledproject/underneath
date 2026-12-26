@@ -82,6 +82,11 @@ const FROM_STD: &str = "a conversion cannot take the session's handle, which the
 const CIRCUITS: &str = "a client of an onion address is anonymous and has no address; code that \
                         keys on the peer address may ask for its circuit's in its place";
 
+/// Why a stream can be returned before its connection is confirmed.
+const EARLY: &str = "a connection through Tor takes a round trip through its circuit to confirm, \
+                     which a client that speaks first need not wait for; no system socket gives \
+                     a stream before it is connected";
+
 /// Why a stream or listener gives out no descriptor.
 const NO_FD: &str = "a stream or listener through Tor has no descriptor of its own, so neither \
                      type can give one out";
@@ -193,6 +198,17 @@ const REVIEWED: &[Reviewed] = &[
         reason: "a stream through Tor leaves through an exit relay, and a protocol such as \
                  FTP needs a second connection from the same address; no system socket has \
                  an exit to share",
+    },
+    Reviewed {
+        difference: "TcpStream::connect_early: only in underneath, async fn(impl ToSocketAddrs) \
+                     -> Result<TcpStream>",
+        systems: Systems::All,
+        reason: EARLY,
+    },
+    Reviewed {
+        difference: "TcpStream::connected: only in underneath, async fn(&self) -> Result<()>",
+        systems: Systems::All,
+        reason: EARLY,
     },
     // A type tokio documents as hidden.
     Reviewed {

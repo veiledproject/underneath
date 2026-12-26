@@ -142,6 +142,7 @@ async fn a_connection_or_lookup_given_too_much_fails_at_once() {
     let invalid =
         |error: std::io::Error| assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
     invalid(TcpStream::connect(&net, huge()).await.unwrap_err());
+    invalid(TcpStream::connect_early(&net, huge()).await.unwrap_err());
     invalid(
         TcpStream::connect(&net, (huge().as_str(), 80))
             .await

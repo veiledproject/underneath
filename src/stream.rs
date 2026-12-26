@@ -49,6 +49,23 @@ pub(crate) struct Stream(Arc<Core>, u64);
 /// that TCP stacks and servers linger on a connection they have closed.
 const LINGER: Duration = Duration::from_secs(30);
 
+/// Whether the connection of a stream returned before it was confirmed was
+/// made: nothing until that is known, and then its outcome for good.
+#[derive(Default)]
+pub(crate) struct Opening(std::sync::OnceLock<Result<(), ErrorKind>>);
+
+impl Opening {
+    /// Records the outcome. The first one stands.
+    pub(crate) fn settle(&self, outcome: Result<(), ErrorKind>) {
+        let _ = self.0.set(outcome);
+    }
+
+    /// Returns the outcome, once it is known.
+    pub(crate) fn outcome(&self) -> Option<Result<(), ErrorKind>> {
+        self.0.get().copied()
+    }
+}
+
 struct Core {
     state: Mutex<State>,
     /// The tasks waiting on the stream.
@@ -65,6 +82,9 @@ struct Core {
     /// The circuit of a stream through an exit relay, for more streams
     /// through the same exit.
     exit: std::sync::OnceLock<crate::arti::Exit>,
+    /// Whether the connection was made, for a stream returned before that
+    /// was known. Any other was made before it was returned.
+    opening: std::sync::OnceLock<Arc<Opening>>,
     /// The number of handles on the stream. The task that continues a flush
     /// also holds the stream, but is not counted.
     handles: AtomicUsize,
@@ -387,6 +407,18 @@ impl State {
         }
     }
 
+    /// Reads once and drops what comes, on a stream whose reading was shut
+    /// down or which has ended.
+    fn discard(&mut self, waker: &Waker) -> Poll<std::io::Result<()>> {
+        let mut room = [0; 512];
+        Pin::new(&mut self.io)
+            .poll_read(
+                &mut Context::from_waker(waker),
+                &mut ReadBuf::new(&mut room),
+            )
+            .map_err(own)
+    }
+
     /// Copies as much of the held data into `buffer` as fits, consumes it
     /// unless `peek`, and returns how much.
     fn give(&mut self, buffer: &mut ReadBuf<'_>, peek: bool) -> usize {
@@ -474,6 +506,7 @@ impl Stream {
                 peer: std::sync::OnceLock::new(),
                 circuit: std::sync::OnceLock::new(),
                 exit: std::sync::OnceLock::new(),
+                opening: std::sync::OnceLock::new(),
                 handles: AtomicUsize::new(1),
             }),
             new_id(),
@@ -499,6 +532,57 @@ impl Stream {
     /// Returns the circuit of a stream through an exit relay, if it is one.
     pub(crate) fn exit(&self) -> Option<&crate::arti::Exit> {
         self.0.exit.get()
+    }
+
+    /// Records that the stream was returned before its connection was
+    /// confirmed, and that `opening` learns the outcome as it is read.
+    pub(crate) fn opens_by(&self, opening: Arc<Opening>) {
+        let _ = self.0.opening.set(opening);
+    }
+
+    /// Waits until the stream's connection is made, or fails as making it
+    /// did. A stream returned once it was made is ready at once.
+    pub(crate) async fn connected(&self) -> std::io::Result<()> {
+        let Some(opening) = self.0.opening.get() else {
+            return Ok(());
+        };
+        let wait = Wait::new(&self.0.waiting);
+        std::future::poll_fn(|cx| self.connected_with(opening, (wait.0, cx.waker()))).await
+    }
+
+    /// Reads ahead until the outcome of `opening` is known. What is read is
+    /// held for the next read, unless reading was shut down.
+    fn connected_with(
+        &self,
+        opening: &Opening,
+        waiter: (u64, &Waker),
+    ) -> Poll<std::io::Result<()>> {
+        let known = |outcome: Result<(), ErrorKind>| {
+            Poll::Ready(outcome.map_err(|kind| Error::new(kind).into()))
+        };
+        let mut state = self.state(Side::Read, Some(waiter));
+        if let Some(outcome) = opening.outcome() {
+            return state.settle(known(outcome));
+        }
+        let read = if state.ended {
+            state.discard(&self.0.waker)
+        } else {
+            state.fill(&self.0.waker)
+        };
+        let poll = match (opening.outcome(), read) {
+            (Some(outcome), _) => known(outcome),
+            (None, Poll::Ready(Err(error))) => Poll::Ready(Err(error)),
+            // The stream was ended here before the outcome was known.
+            (None, Poll::Ready(Ok(()))) => known(Err(ErrorKind::Closed)),
+            (None, Poll::Pending) => Poll::Pending,
+        };
+        let poll = state.settle(poll);
+        drop(state);
+        if poll.is_ready() {
+            // Any other task waiting finds the outcome, and what was read.
+            self.0.waiting.wake_by_ref();
+        }
+        poll
     }
 
     /// Records that the stream was accepted on an onion address, from the

@@ -229,6 +229,10 @@
 //! - **One exit for each host**: [`Net::keeping_exit`], for servers such as
 //!   sites that expect a client's connections from one address, by name or
 //!   by address.
+//! - **A round trip saved**:
+//!   [`TcpStream::connect_early`](net::TcpStream::connect_early) returns a
+//!   stream that can be written before its connection is confirmed, for
+//!   protocols whose client speaks first.
 //!
 //! # Bridges and pluggable transports
 //!

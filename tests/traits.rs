@@ -138,7 +138,9 @@ fn every_public_future_can_cross_threads(
     sent(underneath::names::lookup_addr(net, address.ip()));
     sent(net::lookup_host(net, "example.com:80"));
     sent(net::TcpStream::connect(net, "example.com:80"));
+    sent(net::TcpStream::connect_early(net, "example.com:80"));
     sent(stream.ready(underneath::io::Interest::READABLE));
+    sent(stream.connected());
     sent(stream.readable());
     sent(stream.writable());
     sent(stream.async_io(underneath::io::Interest::READABLE, || Ok(())));

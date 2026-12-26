@@ -69,6 +69,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use underneath::net::blocking;
@@ -163,8 +164,42 @@ async fn fetch(mut stream: TcpStream, host: &str) -> String {
     String::from_utf8_lossy(&answer[..read]).into_owned()
 }
 
+/// How many connections of each kind the proof times.
+const TIMED: usize = 9;
+
+/// Fetches from one host over connections that wait and connections that
+/// do not, in turn, and prints the median time each takes from the call to
+/// the first byte of the answer. The times are the network's, so nothing is
+/// asserted of them.
+async fn early(session: &Session) {
+    const HOST: &str = "example.com:80";
+    // Starts the client and builds the host's path, which both kinds use.
+    through_tor(session, HOST).await;
+    let net = session.net();
+    let mut times = [Vec::new(), Vec::new()];
+    for _ in 0..TIMED {
+        for (early, times) in times.iter_mut().enumerate() {
+            let started = Instant::now();
+            let stream = if early == 1 {
+                TcpStream::connect_early(&net, HOST).await
+            } else {
+                TcpStream::connect(&net, HOST).await
+            }
+            .expect("a stream");
+            assert!(fetch(stream, "example.com").await.starts_with("HTTP/"));
+            times.push(started.elapsed());
+        }
+    }
+    let [waited, early] = times.map(|mut times| {
+        times.sort_unstable();
+        times[TIMED / 2]
+    });
+    eprintln!("the first byte, median of {TIMED}: {waited:?} waiting, {early:?} early");
+}
+
 async fn run(name: &str) {
     match name {
+        "early" => early(&session(Config::new("proof"))).await,
         "by-name" => {
             let session = session(Config::new("proof"));
             let stream = through_tor(&session, "example.com:80").await;
@@ -505,6 +540,18 @@ fn relays() -> &'static HashSet<SocketAddr> {
 #[ignore = "needs the Tor network, strace and Linux"]
 fn a_stream_to_a_name_through_tor() {
     proved("by-name", &Allowed::default());
+}
+
+#[test]
+#[ignore = "needs the Tor network, strace and Linux"]
+fn an_early_stream_goes_through_tor_alone() {
+    let run = traced(SCENARIO, "early", &[]);
+    for line in String::from_utf8_lossy(&run.output.stderr).lines() {
+        if line.contains("the first byte, median") {
+            eprintln!("{line}");
+        }
+    }
+    checked(&run, relays(), &Allowed::default());
 }
 
 #[test]

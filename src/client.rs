@@ -20,6 +20,15 @@ pub enum IpVersion {
     V6,
 }
 
+/// When a connection through an exit relay is returned to its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opens {
+    /// Once the exit relay has confirmed that it is made.
+    Confirmed,
+    /// As soon as it is asked for.
+    Early,
+}
+
 impl IpVersion {
     /// Returns whether `address` is of this version.
     pub(crate) fn admits(self, address: IpAddr) -> bool {
@@ -142,8 +151,9 @@ impl Client {
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
-        self.tor.connect(isolation, address).await
+        self.tor.connect(isolation, address, opens).await
     }
 
     /// Connects to port `port` of `host` through Tor, by name, on the
@@ -164,8 +174,11 @@ impl Client {
         host: &str,
         port: u16,
         version: IpVersion,
+        opens: Opens,
     ) -> Result<Stream, Error> {
-        self.tor.connect_host(isolation, host, port, version).await
+        self.tor
+            .connect_host(isolation, host, port, version, opens)
+            .await
     }
 
     /// Connects to `address` through Tor like [`Client::connect`], but on a
@@ -203,8 +216,9 @@ impl Client {
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
-        self.tor.connect_beside(isolation, address).await
+        self.tor.connect_beside(isolation, address, opens).await
     }
 
     /// Connects to `address` through Tor on the circuit kept for
@@ -221,8 +235,9 @@ impl Client {
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
-        self.tor.connect_keeping(isolation, address).await
+        self.tor.connect_keeping(isolation, address, opens).await
     }
 
     /// Connects to port `port` of `host` through Tor as
@@ -240,9 +255,10 @@ impl Client {
         host: &str,
         port: u16,
         version: IpVersion,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         self.tor
-            .connect_host_keeping(isolation, host, port, version)
+            .connect_host_keeping(isolation, host, port, version, opens)
             .await
     }
 

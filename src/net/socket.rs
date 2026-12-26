@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::{Route, TcpListener, TcpStream, unsupported};
 use crate::Net;
+use crate::client::Opens;
 use crate::gate::Exposure;
 
 /// A TCP socket that has not yet been converted to a [`TcpStream`] or
@@ -542,7 +543,7 @@ impl TcpSocket {
             }
             Route::Tor(target) => {
                 let isolation = net.isolation_of(&target);
-                TcpStream::through(&net, &target, &isolation).await
+                TcpStream::through(&net, &target, &isolation, Opens::Confirmed).await
             }
         }
     }

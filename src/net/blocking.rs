@@ -43,6 +43,7 @@ pub use std::net::{
 };
 
 use crate::Net;
+use crate::client::Opens;
 use crate::net::target::Target;
 use crate::net::target::sealed::Targets;
 use crate::net::{Route, TorTarget, unsupported};
@@ -160,8 +161,9 @@ enum Inner {
 ///
 /// # Additions
 ///
-/// [`TcpStream::onion_circuit`], as the async
-/// [`TcpStream`](crate::net::TcpStream) has it.
+/// [`TcpStream::onion_circuit`], [`TcpStream::connect_beside`],
+/// [`TcpStream::connect_early`] and [`TcpStream::connected`], as the async
+/// [`TcpStream`](crate::net::TcpStream) has them.
 pub struct TcpStream {
     inner: Inner,
 }
@@ -216,9 +218,48 @@ impl TcpStream {
         reason = "the standard library's signature, which takes the addresses by value"
     )]
     pub fn connect<A: ToSocketAddrs>(net: &Net, addr: A) -> std::io::Result<TcpStream> {
+        Self::open(net, &addr, Opens::Confirmed)
+    }
+
+    /// Opens a TCP connection to `addr`, and returns a stream through Tor
+    /// before its connection is confirmed, so the first data leaves with the
+    /// request to connect, as the async
+    /// [`TcpStream::connect_early`](crate::net::TcpStream::connect_early)
+    /// does. See there what it saves and what it costs.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the async `connect_early` does.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the same signature as `connect`, which takes the addresses by value"
+    )]
+    pub fn connect_early<A: ToSocketAddrs>(net: &Net, addr: A) -> std::io::Result<TcpStream> {
+        Self::open(net, &addr, Opens::Early)
+    }
+
+    /// Blocks until the stream is connected, as the async
+    /// [`TcpStream::connected`](crate::net::TcpStream::connected) waits for
+    /// it: at once, unless the stream is one of
+    /// [`TcpStream::connect_early`]. The read timeout does not apply.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the async `connected` does, and if called from inside an
+    /// async runtime.
+    pub fn connected(&self) -> std::io::Result<()> {
+        match &self.inner {
+            Inner::Tor(halves, net) => net.block_on(halves.stream.connected())?,
+            Inner::Direct(_) => Ok(()),
+        }
+    }
+
+    /// Opens a connection to `addr`, trying each address in turn, and
+    /// returns a stream through Tor as `opens` says.
+    fn open(net: &Net, addr: &impl ToSocketAddrs, opens: Opens) -> std::io::Result<TcpStream> {
         let mut last = None;
-        for target in net.targets(&addr)? {
-            match Self::to(net, target, None) {
+        for target in net.targets(addr)? {
+            match Self::to(net, target, None, opens) {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last = Some(error),
             }
@@ -247,10 +288,15 @@ impl TcpStream {
         if timeout.is_zero() {
             return Err(zero_timeout());
         }
-        Self::to(net, Target::Address(*addr), Some(timeout))
+        Self::to(net, Target::Address(*addr), Some(timeout), Opens::Confirmed)
     }
 
-    fn to(net: &Net, target: Target, timeout: Option<Duration>) -> std::io::Result<Self> {
+    fn to(
+        net: &Net,
+        target: Target,
+        timeout: Option<Duration>,
+        opens: Opens,
+    ) -> std::io::Result<Self> {
         match crate::net::route(target)? {
             Route::Direct(address, exposure) => {
                 net.admit(exposure, address)?;
@@ -262,7 +308,7 @@ impl TcpStream {
             }
             Route::Tor(target) => {
                 let isolation = net.isolation_of(&target);
-                let connecting = target.connect(net, &isolation);
+                let connecting = target.connect(net, &isolation, opens);
                 let stream = net.block_on(async {
                     match timeout {
                         Some(timeout) => tokio::time::timeout(timeout, connecting)

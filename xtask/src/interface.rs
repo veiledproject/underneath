@@ -283,6 +283,19 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        id: "early_connections",
+        summary: "A stream through Tor returned before its connection is confirmed, so the first \
+                  data saves a round trip, and the wait for the outcome.",
+        rust_only: false,
+        feature: None,
+        items: &[
+            "net::TcpStream::connect_early",
+            "net::TcpStream::connected",
+            "net::blocking::TcpStream::connect_early",
+            "net::blocking::TcpStream::connected",
+        ],
+    },
+    Group {
         id: "onion_services",
         summary: "Onion addresses of the application's own: keys made, read and written in C \
                   Tor's formats, listened on, published or held back, and kept.",

@@ -152,6 +152,8 @@ pub(crate) fn proof(workspace: &Path, only: Option<&str>) -> Result<(), String> 
             "--ignored",
             // One Tor client at a time, with output in order.
             "--test-threads=1",
+            // Shows the times the proof measures.
+            "--nocapture",
         ]
         .map(str::to_owned),
     );

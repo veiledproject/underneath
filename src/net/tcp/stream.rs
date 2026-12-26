@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf, Ready};
 
 use super::split::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf};
 use crate::Net;
+use crate::client::Opens;
 use crate::net::{Route, TorTarget, unsupported};
 
 /// The kind of stream: through Tor, or direct to a private address.
@@ -62,6 +63,9 @@ enum Inner {
 ///   exit relay a stream leaves through, on the same circuit, for a
 ///   protocol whose server accepts a second connection only from the
 ///   address of the first, such as FTP's data connections.
+/// - [`TcpStream::connect_early`] returns a stream through Tor that can be
+///   written before its connection is confirmed, which saves a round trip,
+///   and [`TcpStream::connected`] waits for the outcome.
 pub struct TcpStream {
     inner: Inner,
 }
@@ -116,6 +120,97 @@ impl TcpStream {
         net: &Net,
         addr: A,
     ) -> std::io::Result<TcpStream> {
+        Self::open(net, addr, Opens::Confirmed).await
+    }
+
+    /// Opens a TCP connection to `addr` as [`TcpStream::connect`] does, but
+    /// returns a stream through Tor before its connection is confirmed, so
+    /// the first data leaves with the request to connect.
+    ///
+    /// This saves about one round trip through Tor, for a protocol whose
+    /// client speaks first, such as TLS. The cost is that the destination
+    /// may not have been reached when this returns:
+    ///
+    /// - [`TcpStream::connected`] waits for the outcome. A failure that
+    ///   `connect` would have returned is returned there, and by every read
+    ///   and write once it is known.
+    /// - Data written to a connection that then fails is lost, and the
+    ///   program cannot tell how much of it arrived. Write only what is
+    ///   safe to send again until the connection is confirmed.
+    /// - Once an address was asked for, no other is tried. If `addr` yields
+    ///   several, the next is tried only if the one before failed on this
+    ///   side.
+    /// - On a handle of [`Net::keeping_exit`] or [`Net::sharing_exit`], a
+    ///   kept exit relay that refuses the port fails the connection, where
+    ///   `connect` takes another path.
+    ///
+    /// A stream may also be connected already when this returns it. It
+    /// always is to an onion service or a private address, and on a handle
+    /// of [`Net::exit_allowing`], and it is where a connection sets up the
+    /// path that a handle of [`Net::keeping_exit`] keeps.
+    ///
+    /// # Errors
+    ///
+    /// Returns what failed before the exit relay was asked, as
+    /// [`TcpStream::connect`] says, and for the streams it waits for, all
+    /// that `connect` returns.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use underneath::io::AsyncWriteExt as _;
+    /// use underneath::net::TcpStream;
+    /// use underneath::{Config, Session};
+    ///
+    /// # async fn connect() -> std::io::Result<()> {
+    /// let session = Session::new(Config::new("myapp"))?;
+    /// let mut stream = TcpStream::connect_early(&session.net(), "example.com:80").await?;
+    /// stream.write_all(b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n").await?;
+    /// // Whether example.com was reached.
+    /// stream.connected().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect_early<A: crate::net::ToSocketAddrs>(
+        net: &Net,
+        addr: A,
+    ) -> std::io::Result<TcpStream> {
+        Self::open(net, addr, Opens::Early).await
+    }
+
+    /// Waits until the stream is connected.
+    ///
+    /// A stream of [`TcpStream::connect_early`] may not be when it is
+    /// returned. Any other stream is, and this returns at once. It can be
+    /// called at any time, by several tasks and again after it returned,
+    /// and dropping it before it returns loses nothing. Data that arrives
+    /// meanwhile is kept for the next read.
+    ///
+    /// The outcome is that of making the connection, and does not change
+    /// when the connection ends later.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error [`TcpStream::connect`] would have returned for the
+    /// connection, such as one of
+    /// [`ErrorKind::ConnectionRefused`](crate::ErrorKind::ConnectionRefused),
+    /// or of [`ErrorKind::TimedOut`](crate::ErrorKind::TimedOut) if no
+    /// answer came in time. If the session stops first, this fails as a
+    /// read of an open stream then does.
+    pub async fn connected(&self) -> std::io::Result<()> {
+        match &self.inner {
+            Inner::Tor(tor) => tor.connected().await,
+            Inner::Direct(_) => Ok(()),
+        }
+    }
+
+    /// Opens a connection to `addr`, trying each address in turn, and
+    /// returns a stream through Tor as `opens` says.
+    async fn open<A: crate::net::ToSocketAddrs>(
+        net: &Net,
+        addr: A,
+        opens: Opens,
+    ) -> std::io::Result<TcpStream> {
         crate::net::each(net, addr, |target| async {
             match crate::net::route(target)? {
                 Route::Direct(address, exposure) => {
@@ -127,7 +222,7 @@ impl TcpStream {
                 }
                 Route::Tor(target) => {
                     let isolation = net.isolation_of(&target);
-                    Self::through(net, &target, &isolation).await
+                    Self::through(net, &target, &isolation, opens).await
                 }
             }
         })
@@ -138,8 +233,9 @@ impl TcpStream {
         net: &Net,
         target: &TorTarget,
         isolation: &str,
+        opens: Opens,
     ) -> std::io::Result<Self> {
-        let stream = target.connect(net, isolation).await?;
+        let stream = target.connect(net, isolation, opens).await?;
         if let TorTarget::Address(peer) | TorTarget::Given(_, peer) = target {
             stream.opened_to(*peer);
         }

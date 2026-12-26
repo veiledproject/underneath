@@ -14,6 +14,15 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- `TcpStream::connect_early`, and the blocking form: a stream through Tor
+  that can be written before the exit relay has confirmed its connection,
+  so the first data saves about one round trip. `TcpStream::connected`
+  waits for the outcome, and fails as `connect` would have.
+
 ## [0.2.4] - 2026-12-26
 
 ### Changed

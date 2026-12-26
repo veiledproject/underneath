@@ -757,6 +757,21 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   any other, used with `TcpStream::connect` and
   `lookup_host`.
 
+- **Writing before the connection is confirmed**:
+  `TcpStream::connect_early(&net, addr)` returns a stream through Tor as
+  soon as its connection is asked for. What is written at once, such as a
+  TLS ClientHello, leaves with the request, which saves about one round
+  trip through Tor. `stream.connected()` waits for the outcome, and fails
+  as `connect` would have; so does every read and write once a failure is
+  known. Data written to a connection that then fails is lost, and the
+  program cannot tell how much of it arrived, so write only what is safe
+  to send again until the connection is confirmed. Once an exit relay was
+  asked, no other address and no other path is tried: it suits a
+  destination that answered a moment ago. A connection to an onion
+  service or a private address, one on a handle of `exit_allowing`, and
+  one that sets up the path a handle of `keeping_exit` keeps are made
+  before they are returned, as by `connect`.
+
 - **Connecting to Tor in advance**: `Session::start()` connects the
   session to the Tor network and waits until connections through it can
   be made, as the first connection through Tor would, so the application

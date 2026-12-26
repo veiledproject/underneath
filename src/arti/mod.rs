@@ -1,6 +1,7 @@
 //! Arti, the Tor client. This is the only module that may use it, and
 //! nothing of Arti leaves it: no type, error, configuration or log line.
 
+mod early;
 mod ending;
 mod listen;
 mod mistrust;
@@ -37,15 +38,16 @@ pub(crate) use listen::{
 };
 pub(crate) use mistrust::{check_private, check_program};
 
-use crate::client::IpVersion;
+use crate::client::{IpVersion, Opens};
 use crate::direct::ConnectRelay;
 use crate::error::{Error, ErrorKind};
 use crate::locked;
 use crate::onion::ClientKey;
-use crate::stream::Stream;
+use crate::stream::{Opening, Stream};
 
-/// How long a stream on a circuit chosen for its exit's ports may take to
-/// open: Arti's own default for every stream.
+/// How long a stream may take to open where Arti sets no limit itself, on a
+/// circuit chosen for its exit or returned before its connection is
+/// confirmed: Arti's own default for every stream.
 const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How many circuits are kept for later streams at once. Most of them are
@@ -560,11 +562,13 @@ impl Tor {
         .await
     }
 
-    /// Connects to `address` through Tor, on the circuit of `isolation`.
+    /// Connects to `address` through Tor, on the circuit of `isolation`,
+    /// returning the stream as `opens` says.
     pub(crate) async fn connect(
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         let target = TorAddr::dangerously_from(address)
             .map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
@@ -575,25 +579,31 @@ impl Tor {
         } else {
             prefs.ipv4_only();
         }
-        self.open(target, &prefs, true).await
+        self.open(target, prefs, true, opens).await
     }
 
     /// Opens a stream to `target` as `prefs` say, unless the client ends
     /// first. A stream through an exit relay keeps its circuit, for
-    /// [`Exit::connect`].
+    /// [`Exit::connect`], and is returned as `opens` says. Arti returns one
+    /// to an onion service only once it is confirmed, whatever `prefs` say,
+    /// so `opens` is then [`Opens::Confirmed`].
     async fn open(
         &self,
         target: TorAddr,
-        prefs: &StreamPrefs,
+        mut prefs: StreamPrefs,
         through_exit: bool,
+        opens: Opens,
     ) -> Result<Stream, Error> {
+        if opens == Opens::Early {
+            prefs.optimistic();
+        }
         self.unless_ended(async {
             let stream = self
                 .client
-                .connect_with_prefs(target, prefs)
+                .connect_with_prefs(target, &prefs)
                 .await
                 .map_err(|error| failure(error.kind()))?;
-            Ok(wrapped(stream, through_exit))
+            wrapped(stream, through_exit, opens)
         })
         .await
     }
@@ -611,18 +621,21 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
         let mut prefs = self.prefs(isolation);
         prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
-        self.open(target, &prefs, false).await
+        self.open(target, prefs, false, Opens::Confirmed).await
     }
 
     /// Connects to port `port` of `host` through Tor, on the circuit of
     /// `isolation`. The exit relay looks the name up, or Tor finds the
-    /// onion service it names; the name is never looked up here.
+    /// onion service it names; the name is never looked up here. A stream
+    /// through an exit relay is returned as `opens` says, and one to an
+    /// onion service once it is confirmed.
     pub(crate) async fn connect_host(
         &self,
         isolation: &str,
         host: &str,
         port: u16,
         version: IpVersion,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         if crate::net::names_onion(host) {
             return self.connect_onion(isolation, host, port).await;
@@ -631,7 +644,7 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
-        self.open(target, &prefs, true).await
+        self.open(target, prefs, true, opens).await
     }
 
     /// Connects to `address` through Tor, on a circuit of `isolation` whose
@@ -654,7 +667,7 @@ impl Tor {
             .await?
         {
             Some(stream) => stream,
-            None => self.connect(isolation, address).await,
+            None => self.connect(isolation, address, Opens::Confirmed).await,
         }
     }
 
@@ -662,21 +675,27 @@ impl Tor {
     /// [`Tor::connect_with_ports`] or [`Tor::connect_keeping`] kept for
     /// `isolation` and that address, if it is still kept and open and its
     /// exit relay allows the port; otherwise as [`Tor::connect`] does.
+    ///
+    /// A stream returned early on the kept circuit is returned before the
+    /// exit relay could refuse the port, so it then fails with that.
     pub(crate) async fn connect_beside(
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         self.wake();
         let key = (isolation.to_owned(), Toward::Address(address.ip()));
         let kept = self.kept_tunnels().get(&key, Instant::now());
         if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed())
-            && let Ok(stream) = self.begin(&tunnel, &Leading::Address(address)).await?
+            && let Ok(stream) = self
+                .begin(&tunnel, &Leading::Address(address), opens)
+                .await?
         {
             self.kept_tunnels().used(&key, Instant::now());
             return Ok(stream);
         }
-        self.connect(isolation, address).await
+        self.connect(isolation, address, opens).await
     }
 
     /// Connects to `address` through Tor on the circuit kept for `isolation`
@@ -685,20 +704,28 @@ impl Tor {
     ///
     /// If the kept circuit has closed, a new one is kept in its place. If its
     /// exit relay refuses the port, this connects as [`Tor::connect`] does
-    /// and the kept circuit stays.
+    /// and the kept circuit stays. A stream is returned as `opens` says,
+    /// under the terms of [`Tor::keeping`].
     pub(crate) async fn connect_keeping(
         &self,
         isolation: &str,
         address: SocketAddr,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         let leading = Leading::Address(address);
         let ports = [target_port(address.is_ipv6(), address.port())];
         match self
-            .keeping(isolation, Toward::Address(address.ip()), &leading, &ports)
+            .keeping(
+                isolation,
+                Toward::Address(address.ip()),
+                &leading,
+                &ports,
+                opens,
+            )
             .await?
         {
             Some(stream) => stream,
-            None => self.connect(isolation, address).await,
+            None => self.connect(isolation, address, opens).await,
         }
     }
 
@@ -713,6 +740,7 @@ impl Tor {
         host: &str,
         port: u16,
         version: IpVersion,
+        opens: Opens,
     ) -> Result<Stream, Error> {
         if crate::net::names_onion(host) {
             return self.connect_onion(isolation, host, port).await;
@@ -722,39 +750,52 @@ impl Tor {
         // An address written as a name is kept as the address.
         if let Some(ip) = target.as_ip_address() {
             return self
-                .connect_keeping(isolation, SocketAddr::new(*ip, port))
+                .connect_keeping(isolation, SocketAddr::new(*ip, port), opens)
                 .await;
         }
         let name = host.to_ascii_lowercase();
         let leading = Leading::Name(&name, port, version);
         let ports = [target_port(version == IpVersion::V6, port)];
         if let Some(stream) = self
-            .keeping(isolation, Toward::Name(name.clone()), &leading, &ports)
+            .keeping(
+                isolation,
+                Toward::Name(name.clone()),
+                &leading,
+                &ports,
+                opens,
+            )
             .await?
         {
             return stream;
         }
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
-        self.open(target, &prefs, true).await
+        self.open(target, prefs, true, opens).await
     }
 
     /// Opens a stream to `leading` on the circuit kept for `isolation` and
     /// `toward`, or on a new one whose exit relay allows `ports`, which is
     /// then kept. Returns `None` where the stream should take its usual
     /// path instead.
+    ///
+    /// On a circuit already kept, the stream is returned as `opens` says.
+    /// One returned early fails with a refusal of its exit relay's, since
+    /// that comes too late to take the usual path. On a new circuit it is
+    /// confirmed first, so that only a circuit that carried a stream is
+    /// kept.
     async fn keeping(
         &self,
         isolation: &str,
         toward: Toward,
         leading: &Leading<'_>,
         ports: &[TargetPort],
+        opens: Opens,
     ) -> Result<Option<Result<Stream, Error>>, Error> {
         self.wake();
         let key = (isolation.to_owned(), toward);
         let kept = self.kept_tunnels().get(&key, Instant::now());
         if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed()) {
-            return Ok(match self.begin(&tunnel, leading).await? {
+            return Ok(match self.begin(&tunnel, leading, opens).await? {
                 Ok(stream) => {
                     self.kept_tunnels().used(&key, Instant::now());
                     Some(Ok(stream))
@@ -787,29 +828,31 @@ impl Tor {
         let Some(tunnel) = self.tunnel_for(isolation, ports).await else {
             return Ok(None);
         };
-        Ok(match self.begin(&tunnel, leading).await? {
-            Ok(stream) => {
-                let mut kept = self.kept_tunnels();
-                // A circuit chosen before the circuits were renewed is not
-                // kept for the streams after. The count is read under the
-                // lock that the renewal clears the kept circuits under.
-                if self.renewed.load(Ordering::SeqCst) == renewed {
-                    kept.keep(
-                        (isolation.to_owned(), toward),
-                        tunnel,
-                        Instant::now(),
-                        |kept| kept.is_closed(),
-                    );
+        Ok(
+            match self.begin(&tunnel, leading, Opens::Confirmed).await? {
+                Ok(stream) => {
+                    let mut kept = self.kept_tunnels();
+                    // A circuit chosen before the circuits were renewed is not
+                    // kept for the streams after. The count is read under the
+                    // lock that the renewal clears the kept circuits under.
+                    if self.renewed.load(Ordering::SeqCst) == renewed {
+                        kept.keep(
+                            (isolation.to_owned(), toward),
+                            tunnel,
+                            Instant::now(),
+                            |kept| kept.is_closed(),
+                        );
+                    }
+                    Some(Ok(stream))
                 }
-                Some(Ok(stream))
-            }
-            // The destination itself refused, so it would on another
-            // circuit too.
-            Err(Some(ArtiKind::RemoteConnectionRefused)) => {
-                Some(Err(Error::new(ErrorKind::ConnectionRefused)))
-            }
-            Err(_) => None,
-        })
+                // The destination itself refused, so it would on another
+                // circuit too.
+                Err(Some(ArtiKind::RemoteConnectionRefused)) => {
+                    Some(Err(Error::new(ErrorKind::ConnectionRefused)))
+                }
+                Err(_) => None,
+            },
+        )
     }
 
     /// Returns a circuit whose exit relay allows every one of `ports`,
@@ -846,8 +889,9 @@ impl Tor {
         &self,
         tunnel: &ClientDataTunnel,
         leading: &Leading<'_>,
+        opens: Opens,
     ) -> Result<Result<Stream, Option<ArtiKind>>, Error> {
-        self.unless_ended(async { Ok(begin(tunnel, leading).await) })
+        self.unless_ended(async { Ok(begin(tunnel, leading, opens).await) })
             .await
     }
 
@@ -1399,10 +1443,12 @@ fn target_port(ipv6: bool, port: u16) -> TargetPort {
 }
 
 /// Opens a stream to `leading` on `tunnel` as Arti opens one, within its
-/// time limit. A failure carries its kind, if Arti reports one.
+/// time limit, and returns it as `opens` says. A failure carries its kind,
+/// if Arti reports one.
 async fn begin(
     tunnel: &ClientDataTunnel,
     leading: &Leading<'_>,
+    opens: Opens,
 ) -> Result<Stream, Option<ArtiKind>> {
     let (host, port) = match leading {
         Leading::Address(address) => {
@@ -1419,34 +1465,52 @@ async fn begin(
         // is a name for the exit relay to look up.
         Leading::Name(name, port, _) => ((*name).to_owned(), *port),
     };
-    let parameters = match leading {
-        Leading::Name(_, _, version) => version.preference().map(|preference| {
-            let mut parameters = StreamParameters::new();
-            parameters.ip_version(preference);
-            parameters
-        }),
-        Leading::Address(_) => None,
-    };
-    let opening = tunnel.begin_stream(&host, port, parameters);
+    let mut parameters = StreamParameters::new();
+    if let Leading::Name(_, _, version) = leading
+        && let Some(preference) = version.preference()
+    {
+        parameters.ip_version(preference);
+    }
+    parameters.optimistic(opens == Opens::Early);
+    let opening = tunnel.begin_stream(&host, port, Some(parameters));
     match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-        Ok(Ok(stream)) => Ok(wrapped(stream, true)),
+        Ok(Ok(stream)) => wrapped(stream, true, opens).map_err(|_| None),
         Ok(Err(error)) => Err(Some(error.kind())),
         Err(_) => Err(None),
     }
 }
 
 /// Wraps Arti's `stream` as the crate's, keeping its circuit if it
-/// leaves `through_exit` relay.
-fn wrapped(stream: tor_proto::client::stream::DataStream, through_exit: bool) -> Stream {
-    let exit = stream
-        .client_stream_ctrl()
-        .filter(|_| through_exit)
-        .map(|ctrl| Exit(Mutex::new(Arc::clone(ctrl))));
-    let stream = ending::stream(stream);
-    if let Some(exit) = exit {
-        stream.left_through(exit);
+/// leaves `through_exit` relay. One that Arti `opens` early learns whether
+/// its connection is made.
+///
+/// Fails only if Arti gives no way to tell, which it always does with the
+/// features the crate is built with.
+fn wrapped(
+    stream: tor_proto::client::stream::DataStream,
+    through_exit: bool,
+    opens: Opens,
+) -> Result<Stream, Error> {
+    let ctrl = stream.client_stream_ctrl().map(Arc::clone);
+    let wrapped = match opens {
+        Opens::Confirmed => ending::stream(stream),
+        Opens::Early => {
+            let ctrl = ctrl.clone().ok_or_else(|| Error::new(ErrorKind::Failed))?;
+            let opening = Arc::new(Opening::default());
+            let wrapped = ending::stream(early::Early::new(
+                stream,
+                move || ctrl.is_connected(),
+                STREAM_TIMEOUT,
+                Arc::clone(&opening),
+            ));
+            wrapped.opens_by(opening);
+            wrapped
+        }
+    };
+    if let Some(ctrl) = ctrl.filter(|_| through_exit) {
+        wrapped.left_through(Exit(Mutex::new(ctrl)));
     }
-    stream
+    Ok(wrapped)
 }
 
 /// The circuit a stream through an exit relay was opened on. It does not
@@ -1489,7 +1553,7 @@ impl Exit {
         let host = address.ip().to_string();
         let opening = tunnel.begin_stream(&host, address.port(), Some(parameters));
         match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-            Ok(Ok(stream)) => Ok(wrapped(stream, true)),
+            Ok(Ok(stream)) => wrapped(stream, true, Opens::Confirmed),
             Ok(Err(error)) => Err(failure(error.kind())),
             Err(_) => Err(Error::new(ErrorKind::TimedOut)),
         }
@@ -1613,6 +1677,7 @@ mod tests {
                 Toward::Address(address.ip()),
                 &Leading::Address(address),
                 &[target_port(false, 80)],
+                Opens::Early,
             )
             .await
             .unwrap();
@@ -1792,7 +1857,8 @@ mod tests {
         assert_eq!(failed.kind(), ErrorKind::Stopped);
         let limit = std::time::Duration::from_secs(5);
         let address = "192.0.2.7:443".parse().unwrap();
-        let connected = tokio::time::timeout(limit, tor.connect("a", address)).await;
+        let connected =
+            tokio::time::timeout(limit, tor.connect("a", address, Opens::Confirmed)).await;
         assert_eq!(
             connected.expect("it waits").map(|_| ()).unwrap_err().kind(),
             ErrorKind::Stopped
@@ -1806,7 +1872,8 @@ mod tests {
         // Ended because the network left the build behind, it says so.
         let obsolete = Tor::unstarted(&dir);
         obsolete.end_obsolete();
-        let connected = tokio::time::timeout(limit, obsolete.connect("a", address)).await;
+        let connected =
+            tokio::time::timeout(limit, obsolete.connect("a", address, Opens::Confirmed)).await;
         assert_eq!(
             connected.expect("it waits").map(|_| ()).unwrap_err().kind(),
             ErrorKind::Obsolete

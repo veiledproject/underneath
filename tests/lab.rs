@@ -228,6 +228,7 @@ async fn run(name: &str, description: &Path) {
         "exits" => tokio::time::timeout(Duration::from_secs(480), exits(description))
             .await
             .expect("the exits within eight minutes"),
+        "early" => early(description).await,
         "unpublished" => unpublished(description).await,
         "reconnect" => reconnect(description).await,
         other => panic!("no scenario {other}"),
@@ -606,6 +607,64 @@ async fn exits(description: &Path) {
     reading.read_exact(&mut back).await.expect("the echo");
     written.await.expect("the writer").expect("the write");
     assert_eq!(&back, b"in halves\n");
+}
+
+/// A stream returned before its connection is confirmed carries what is
+/// written at once, on its own path and on a kept one, by address and by
+/// name, and one that fails says why as a connection that waits does.
+async fn early(description: &Path) {
+    let session = Session::new(on_network(description).without_hosts_file()).expect("a session");
+    let net = session.net();
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    // Builds the paths, so nothing below fails for want of one.
+    let keeping = session.net().isolated("kept").keeping_exit();
+    for net in [&net, &keeping] {
+        patiently(&session, "the echo", || TcpStream::connect(net, echo)).await;
+    }
+    let by_name = format!("{DESTINATION_NAME}:{ECHO_PORT}");
+    patiently(&session, "the echo by name", || {
+        TcpStream::connect(&net, &by_name)
+    })
+    .await;
+
+    for net in [&net, &keeping] {
+        let mut stream = TcpStream::connect_early(net, echo)
+            .await
+            .expect("an early stream");
+        stream.write_all(b"at once\n").await.expect("a write");
+        let mut back = [0; 8];
+        stream.read_exact(&mut back).await.expect("the echo");
+        assert_eq!(&back, b"at once\n");
+        stream.connected().await.expect("connected");
+        assert_eq!(stream.peer_addr().expect("the address"), echo);
+    }
+    let mut stream = TcpStream::connect_early(&net, &by_name)
+        .await
+        .expect("an early stream by name");
+    stream.write_all(b"by name\n").await.expect("a write");
+    stream.connected().await.expect("connected");
+    let mut back = [0; 8];
+    stream.read_exact(&mut back).await.expect("the echo");
+    assert_eq!(&back, b"by name\n");
+
+    // Nothing listens on the port, and no one has the name. The exit's
+    // answer is read as the same failure either way.
+    let closed = format!("{}:9", DESTINATION.ip());
+    for nowhere in [closed.as_str(), "missing.example.net:80"] {
+        let waited = TcpStream::connect(&net, nowhere)
+            .await
+            .expect_err("a connection to nowhere");
+        let mut stream = TcpStream::connect_early(&net, nowhere)
+            .await
+            .expect("a stream returned before the exit answers");
+        let failed = stream.connected().await.expect_err("no connection");
+        let read = stream.read(&mut [0; 8]).await.expect_err("no connection");
+        let kind = |error| underneath::Error::of(error).map(underneath::Error::kind);
+        assert_ne!(kind(&waited), None, "{nowhere}: {waited}");
+        assert_eq!(kind(&failed), kind(&waited), "{nowhere}: {failed}");
+        assert_eq!(kind(&read), kind(&waited), "{nowhere}: {read}");
+        eprintln!("figure: {nowhere} fails with {:?}", kind(&failed));
+    }
 }
 
 /// Serves each stream on the onion address `listener` listens on: a line
@@ -1015,6 +1074,12 @@ fn a_name_is_looked_up_by_the_exit_alone() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn the_exit_options_keep_their_exits_and_a_stream_through_one_is_a_tcp_stream() {
     proved("exits", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_early_stream_carries_data_at_once_and_says_why_it_failed() {
+    proved("early", &network::relays(), &keeping_its_state());
 }
 
 #[test]

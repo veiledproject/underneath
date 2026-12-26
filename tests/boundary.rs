@@ -61,6 +61,27 @@ async fn a_connection_to_loopback_goes_directly_and_is_reported() {
 }
 
 #[tokio::test]
+async fn an_early_connection_to_loopback_is_direct_admitted_and_already_made() {
+    let (session, events) = session(Config::new("test"));
+    let net = session.net();
+    let listener = TcpListener::bind(&net, "127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stream = TcpStream::connect_early(&net, address).await.unwrap();
+    stream.connected().await.unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), address);
+    assert_eq!(exposed(&events), [Exposure::Loopback, Exposure::Loopback]);
+    drop(listener);
+    // Nothing listens any more, which it finds before it returns.
+    let refused = TcpStream::connect_early(&net, address).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+    let strict = TcpStream::connect_early(&net.strict(), address)
+        .await
+        .unwrap_err();
+    assert_eq!(strict.kind(), ErrorKind::PermissionDenied);
+    assert!(!session.is_started());
+}
+
+#[tokio::test]
 async fn localhost_is_loopback_and_never_looked_up() {
     let (session, _) = session(Config::new("test"));
     let net = session.net();

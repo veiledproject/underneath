@@ -80,6 +80,7 @@ pub use unix::stream::UnixStream;
 pub(crate) use zone::{Zone, is_destination, localhost};
 
 use crate::Net;
+use crate::client::Opens;
 use crate::gate::Exposure;
 use handle::Circuit;
 use target::Target;
@@ -105,11 +106,14 @@ impl TorTarget {
         }
     }
 
-    /// Connects to this target through Tor, on the circuit of `isolation`.
+    /// Connects to this target through Tor, on the circuit of `isolation`,
+    /// and returns the stream as `opens` says where it leaves through an
+    /// exit relay, on a circuit not chosen anew to be kept.
     pub(crate) async fn connect(
         &self,
         net: &Net,
         isolation: &str,
+        opens: Opens,
     ) -> std::io::Result<crate::Stream> {
         // Refused before the client is started for it.
         if let Circuit::WithPorts(ports) = &net.circuit
@@ -137,22 +141,22 @@ impl TorTarget {
         };
         let stream = match self {
             Self::Address(address) | Self::Given(_, address) => match &net.circuit {
-                Circuit::Own => client.connect(isolation, *address).await,
+                Circuit::Own => client.connect(isolation, *address, opens).await,
                 Circuit::WithPorts(ports) => {
                     client.connect_with_ports(isolation, *address, ports).await
                 }
-                Circuit::Beside => client.connect_beside(isolation, *address).await,
-                Circuit::Keep => client.connect_keeping(isolation, *address).await,
+                Circuit::Beside => client.connect_beside(isolation, *address, opens).await,
+                Circuit::Keep => client.connect_keeping(isolation, *address, opens).await,
             },
             Self::Host(host, port) => match &net.circuit {
                 Circuit::Keep => {
                     client
-                        .connect_host_keeping(isolation, host, *port, net.version)
+                        .connect_host_keeping(isolation, host, *port, net.version, opens)
                         .await
                 }
                 Circuit::Own | Circuit::WithPorts(_) | Circuit::Beside => {
                     client
-                        .connect_host(isolation, host, *port, net.version)
+                        .connect_host(isolation, host, *port, net.version, opens)
                         .await
                 }
             },
