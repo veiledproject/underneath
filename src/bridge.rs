@@ -3,8 +3,10 @@
 //!
 //! A bridge is a relay that is not listed in the Tor network's directory,
 //! through which a client reaches the network where the listed relays are
-//! blocked. A pluggable transport is a program that carries connections to
-//! bridges in a form a censor does not recognize. A session given bridges
+//! blocked. A pluggable transport carries connections to bridges in a form a
+//! censor does not recognize. obfs4 is built in, with the feature `obfs4`,
+//! which is on by default; any other is a program, given as a
+//! [`Transport`]. A session given bridges
 //! makes Tor's own connections to them alone. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
 //! each such connection.
@@ -20,8 +22,8 @@ use std::str::FromStr;
 ///
 /// A bridge without a transport is reached like any relay, through the
 /// crate's own connections. A bridge that names a transport, such as
-/// `obfs4`, is reached through the [`Transport`] the session has for that
-/// name.
+/// `obfs4`, is reached through the [`Transport`] the session is given for
+/// that name or, without one, through the transport built in.
 ///
 /// A bridge line is a secret shared with those who need it: anyone who
 /// learns it can have the bridge blocked. The `Debug` form shows only that
@@ -38,7 +40,7 @@ pub struct Bridge {
 
 impl Bridge {
     /// Returns the address of the bridge: where Tor's connection goes or,
-    /// with a transport, where the transport's program connects.
+    /// with a transport that is a program, where the program connects.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -123,6 +125,9 @@ impl From<BridgeError> for std::io::Error {
 
 /// A pluggable transport: a program the Tor client starts to carry the
 /// connections to bridges that name one of its transports.
+///
+/// A bridge of a transport built in, which is obfs4, needs no program. One
+/// given for it all the same is used in place of the one built in.
 ///
 /// The program makes its own connections to the network, outside the
 /// crate's connections to relays and outside the exposure gate's view. It

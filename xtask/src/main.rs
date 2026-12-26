@@ -64,7 +64,7 @@ Tasks:
                   no other
   standalone      Check that the crate stands on its own: no phrase presents it
                   as a version of another library; its manifest takes nothing from
-                  the workspace, by a path or from a repository, but its two
+                  the workspace, by a path or from a repository, but its
                   companion crates at its own version, whose manifests take nothing
                   from the workspace at all, and asks for exactly the release of
                   each of Arti's crates that is built; its copies of
@@ -88,7 +88,7 @@ Tasks:
                   tests under Wine; elsewhere they are built only (needs Docker;
                   Wine is not Windows)
   package [--keep <folder>]
-                  Package the three crates as cargo publish does, unpack them, and
+                  Package the four crates as cargo publish does, unpack them, and
                   build, test and document the unpacked crate against the unpacked
                   companions, with a program that uses it; with --keep, put the
                   .crate files and their SHA256SUMS in the folder (needs no network
@@ -97,7 +97,7 @@ Tasks:
                   Package the crates again and fail unless each is byte for byte the
                   .crate file in the folder that SHA256SUMS lists
   release-check <tag>
-                  Fail unless the tag can be released: v and the crate's version, both
+                  Fail unless the tag can be released: v and the crate's version, its
                   companions at that version and required at exactly it, no
                   manifest kept from publishing, and a dated changelog entry
   release-notes <version>
@@ -206,6 +206,18 @@ const CI_STEPS: &[(Scope, Step)] = &[
             "--package",
             "underneath",
             "--doc",
+            "--no-default-features",
+            "--locked",
+        ]),
+    ),
+    // Without the transports built in, which leaves out other code.
+    (
+        Scope::Shared,
+        Step::Cargo(&[
+            "test",
+            "--package",
+            "underneath",
+            "--lib",
             "--no-default-features",
             "--locked",
         ]),

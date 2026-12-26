@@ -13,8 +13,8 @@
 //! private network. The scenario's test then checks the record as the
 //! proof does, with the lab's relays in place of the Tor network's, so a
 //! connection to anything else fails it. A scenario through a bridge may
-//! connect only to the bridge, and the one with a transport may also run
-//! its program and connect to where it listens. Each scenario keeps its
+//! connect only to the bridge, and the one with a transport's program may
+//! also run it and connect to where it listens. Each scenario keeps its
 //! state, and may leave nothing more.
 //!
 //! The scenarios need the lab's container, which `cargo xtask lab` builds
@@ -207,6 +207,22 @@ async fn run(name: &str, description: &Path) {
                 on_network(description)
                     .bridge(bridge(description, "bridge-obfs4"))
                     .transport(transport),
+            )
+            .expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        // The transport built in, at once and paced, in a session that
+        // starts no program.
+        "obfs4-built-in" | "obfs4-paced" => {
+            let mut line = bridge(description, "bridge-obfs4").line().to_owned();
+            if name == "obfs4-paced" {
+                assert!(line.contains("iat-mode=0"), "{line}");
+                line = line.replace("iat-mode=0", "iat-mode=2");
+            }
+            let session = Session::new(
+                on_network(description)
+                    .sandboxed()
+                    .bridge(line.parse().expect("a bridge")),
             )
             .expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
@@ -1108,6 +1124,16 @@ fn an_obfs4_bridge_is_reached_through_its_transport_alone() {
             ..keeping_its_state()
         },
     );
+}
+
+/// No program is allowed, and no connection but to the bridge.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_obfs4_bridge_is_reached_by_the_transport_built_in() {
+    let bridge = network::obfs4_bridge();
+    for scenario in ["obfs4-built-in", "obfs4-paced"] {
+        proved(scenario, &HashSet::from([bridge]), &keeping_its_state());
+    }
 }
 
 #[test]

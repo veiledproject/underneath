@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+use super::built_in::Carried;
 use crate::direct::ConnectRelay;
 
 /// How long a trial connection to a relay may take.
@@ -41,7 +42,9 @@ struct Open {
 
 /// What cuts one connection, and says when it is gone.
 struct Held {
-    relay: SocketAddr,
+    /// The relay it is connected to; `None` until Arti has said which
+    /// bridge a transport built in is to reach.
+    relay: Option<SocketAddr>,
     cut: oneshot::Sender<()>,
     gone: oneshot::Receiver<()>,
 }
@@ -55,7 +58,7 @@ impl Relays {
     }
 
     /// Holds `stream`, connected to `relay`, for as long as Arti does.
-    fn hold(&self, relay: SocketAddr, stream: tokio::net::TcpStream) -> RelayStream {
+    fn hold(&self, relay: Option<SocketAddr>, stream: Carrier) -> RelayStream {
         let (cut, cuts) = oneshot::channel();
         let (going, gone) = oneshot::channel();
         let mut open = crate::locked(&self.open);
@@ -65,7 +68,7 @@ impl Relays {
         RelayStream {
             stream,
             cuts: Some(cuts),
-            _listed: Listed {
+            listed: Listed {
                 open: Arc::clone(&self.open),
                 number,
                 _going: going,
@@ -83,7 +86,7 @@ impl Relays {
         let open: Vec<(u64, SocketAddr)> = crate::locked(&self.open)
             .connections
             .iter()
-            .map(|(number, held)| (*number, held.relay))
+            .filter_map(|(number, held)| Some((*number, held.relay?)))
             .collect();
         let relays: BTreeSet<SocketAddr> = open.iter().map(|(_, relay)| *relay).collect();
         let mut trials = tokio::task::JoinSet::new();
@@ -148,19 +151,36 @@ struct Listed {
     _going: oneshot::Sender<()>,
 }
 
+impl Listed {
+    /// Notes that the connection is one to `relay`.
+    fn reaches(&self, relay: SocketAddr) {
+        if let Some(held) = crate::locked(&self.open).connections.get_mut(&self.number) {
+            held.relay = Some(relay);
+        }
+    }
+}
+
 impl Drop for Listed {
     fn drop(&mut self) {
         crate::locked(&self.open).connections.remove(&self.number);
     }
 }
 
+/// What carries a connection to a relay.
+enum Carrier {
+    /// The connection itself.
+    Direct(tokio::net::TcpStream),
+    /// A transport built in, over the connection to a bridge.
+    BuiltIn(Carried),
+}
+
 /// A connection to a relay, in the form Arti reads and writes.
 pub(crate) struct RelayStream {
-    stream: tokio::net::TcpStream,
+    stream: Carrier,
     /// Completes when the connection is cut; `None` once it has been.
     cuts: Option<oneshot::Receiver<()>>,
     /// Dropped last, so the connection counts as gone once it is closed.
-    _listed: Listed,
+    listed: Listed,
 }
 
 impl RelayStream {
@@ -188,8 +208,16 @@ impl futures_io::AsyncRead for RelayStream {
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
         let mut read = tokio::io::ReadBuf::new(buffer);
-        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.stream), cx, &mut read)
-            .map_ok(|()| read.filled().len())
+        let this = &mut *self;
+        match &mut this.stream {
+            Carrier::Direct(stream) => {
+                tokio::io::AsyncRead::poll_read(Pin::new(stream), cx, &mut read)
+            }
+            Carrier::BuiltIn(carried) => {
+                carried.poll_read(cx, &mut read, |bridge| this.listed.reaches(bridge))
+            }
+        }
+        .map_ok(|()| read.filled().len())
     }
 }
 
@@ -200,15 +228,26 @@ impl futures_io::AsyncWrite for RelayStream {
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, data)
+        match &mut self.stream {
+            Carrier::Direct(stream) => {
+                tokio::io::AsyncWrite::poll_write(Pin::new(stream), cx, data)
+            }
+            Carrier::BuiltIn(carried) => carried.poll_write(cx, data),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
+        match &mut self.stream {
+            Carrier::Direct(stream) => tokio::io::AsyncWrite::poll_flush(Pin::new(stream), cx),
+            Carrier::BuiltIn(carried) => carried.poll_flush(cx),
+        }
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
+        match &mut self.stream {
+            Carrier::Direct(stream) => tokio::io::AsyncWrite::poll_shutdown(Pin::new(stream), cx),
+            Carrier::BuiltIn(carried) => carried.poll_shutdown(cx),
+        }
     }
 }
 
@@ -257,8 +296,12 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
         Self: 'f,
     {
         Box::pin(async move {
+            if let Some(transport) = super::built_in::at(*address) {
+                let carried = Carried::new(transport, Arc::clone(&self.connect));
+                return Ok(self.hold(None, Carrier::BuiltIn(carried)));
+            }
             let stream = self.connect.connect(*address).await?;
-            Ok(self.hold(*address, stream))
+            Ok(self.hold(Some(*address), Carrier::Direct(stream)))
         })
     }
 

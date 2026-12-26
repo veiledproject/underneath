@@ -380,6 +380,12 @@ const CALLING: &[Calling] = &[
               exit fall back to; in its tests, a channel's receiver",
     },
     Calling {
+        file: "src/arti/built_in.rs",
+        calls: &[(".connect", 1)],
+        why: "the connection to a bridge that a transport built in carries, handed to the same \
+              connector as any other to a relay, which makes it",
+    },
+    Calling {
         file: "src/arti/relays.rs",
         calls: &[(".connect", 2), (".bind", 0), (".listen", 0)],
         why: "Arti's request for a connection to a relay, and a reconnect's trial of a relay \

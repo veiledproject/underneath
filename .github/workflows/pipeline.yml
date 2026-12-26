@@ -11,7 +11,7 @@
 # differ between systems on each of the six runners; what is the same
 # everywhere, once; Linux with musl on both architectures; Windows with
 # MinGW; the lab on a private Tor network; Linux on armv7, ppc64le and
-# s390x under QEMU; and the three crates packaged as `cargo publish`
+# s390x under QEMU; and the four crates packaged as `cargo publish`
 # packages them, rehearsed, and kept as the run's artifact `crates`, which
 # a release publishes byte for byte. The live proof reaches the Tor
 # network, so it is a workflow of its own.
@@ -185,7 +185,7 @@ jobs:
             !${{ runner.temp }}/container-cache/*/registry/src
           key: ${{ matrix.key }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'xtask/*/Dockerfile', 'container/Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
 
-  # The three crates packaged in one call, as `cargo publish` packages them,
+  # The four crates packaged in one call, as `cargo publish` packages them,
   # unpacked and built, tested and documented against each other, with a
   # program that depends on them. The `.crate` files and their SHA-256 are
   # the artifact a release publishes, after checking that packaging the

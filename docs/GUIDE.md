@@ -160,8 +160,9 @@ theirs are looked for there alone. The folder must exist already, and on
 Windows its permissions are the application's to choose, since the
 working folder inherits them. A host that forbids starting programs, such as the App Sandbox on
 macOS, wants `Config::sandboxed()`: the machine is then identified only
-through the system's own interfaces and files, and a pluggable
-transport, which is a program, is a mistake in the configuration. On iOS
+through the system's own interfaces and files, and a `Transport`, which
+is a program, is a mistake in the configuration. obfs4, which is built
+in, works there. On iOS
 every session is sandboxed.
 
 ### With a coding agent
@@ -613,7 +614,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   application that wants another provider installs it before the session
   starts. The kept state is sealed with the same library as the TLS.
   Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
-  Rust crates of its own beside it.
+  Rust crates of its own beside it, and so does what obfs4 needs and
+  aws-lc-rs lacks: XSalsa20, Poly1305, SipHash and arithmetic on
+  Curve25519.
 
 ## Advanced use
 
@@ -852,14 +855,22 @@ optional, for a program that wants more of Tor than private connections.
 - **Bridges**: `Config::bridge(line.parse()?)` takes a `Bridge` parsed
   from a Tor bridge line, and the session then reaches the Tor network
   only through the given bridges, for networks that block the listed
-  relays. Tor's connections to a bridge without a transport are set up by
-  `Config::on_relay_socket` like any other relay connection; a bridge that
-  names a transport is reached by that transport's program. Pluggable
-  transports are supported too:
-  `Config::transport(Transport::new("/usr/bin/obfs4proxy", ["obfs4"])?)`
-  serves the bridges whose lines name `obfs4`, and the Tor client starts
-  the program, by that absolute path, when such a bridge is needed.
-  - When the session starts, the program must exist and be a file that
+  relays. A bridge that names a pluggable transport is reached in a form
+  a censor does not recognize:
+  - **obfs4 is built in**, behind the feature `obfs4`, which is on by
+    default. A bridge line that names it needs nothing else. The crate
+    connects to the bridge itself, so `Config::on_relay_socket` sets up
+    the connection as it does any other to a relay, and no program is
+    started: it works in a strict session, in a sandboxed one and on a
+    phone. `Session::new` fails for a line without the `cert` and
+    `iat-mode` that obfs4 needs.
+  - **Any other transport is a program**:
+    `Config::transport(Transport::new("/usr/bin/lyrebird", ["webtunnel"])?)`
+    serves the bridges whose lines name `webtunnel`, and the Tor client
+    starts the program, by that absolute path, when such a bridge is
+    needed. A program given for `obfs4` is used in place of the one built
+    in.
+  - When the session starts, such a the program must exist and be a file that
     only the user or the system administrator can change, and the same
     must hold for every folder above it. A program in a folder its group
     can write to, as `/usr/local/bin` is on some systems, is refused, and
@@ -870,10 +881,10 @@ optional, for a program that wants more of Tor than private connections.
     The client reports a bridge it connects to the first time for each
     address. A bridge that a transport's program connects to is admitted
     and reported as the client starts, since the gate cannot see the
-    program's connections. A transport needs loopback and
+    program's connections. A program needs loopback and
     `Exposure::Transport` admitted, and a bridge needs its zone admitted
-    and, if it names a transport, a `Transport` that serves it:
-    otherwise `Session::new` fails.
+    and, if it names a transport, one that is built in or a `Transport`
+    that serves it: otherwise `Session::new` fails.
   - A `Bridge`'s debug output shows only its transport's name, and it has
     no `Display`: `Bridge::line` reveals the secret line, for an
     application that writes it back to where it keeps it.
@@ -884,10 +895,18 @@ optional, for a program that wants more of Tor than private connections.
 
   fn bridged() -> Result<Session, Box<dyn std::error::Error>> {
       let bridge: Bridge = "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-                            cert=abc iat-mode=0"
+                            iat-mode=0 \
+                            cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
           .parse()?;
-      let obfs4 = Transport::new("/usr/bin/obfs4proxy", ["obfs4"])?;
-      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(obfs4))?)
+      Ok(Session::new(Config::new("myapp").bridge(bridge))?)
+  }
+
+  fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
+      let bridge: Bridge = "webtunnel 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                            url=https://example.com/path"
+          .parse()?;
+      let webtunnel = Transport::new("/usr/bin/lyrebird", ["webtunnel"])?;
+      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(webtunnel))?)
   }
   ```
 
@@ -1351,7 +1370,8 @@ the exits and a resolver that gives the exits its name, each on its own
 address on the loopback interface. Each scenario is traced as in the
 proof, with the lab's relays as the Tor network: a stream through an
 exit, a name looked up only by the exit, a bridge as the only relay
-connected to, an obfs4 bridge reached only through obfs4proxy, onion
+connected to, an obfs4 bridge reached by the transport built in and
+through obfs4proxy, onion
 services with their defences and with proof of work, an onion address
 whose clients are replaced while a client holds a stream open, and one
 kept from being published and published again while a client holds a
@@ -1408,6 +1428,12 @@ only what C Tor is built to provide.
   Multipath TCP settings are known. Relay connections never use
   Multipath TCP, unless the machine is configured to make every TCP
   connection Multipath, which is outside the crate's control.
+
+- obfs4 hides from whoever watches the network that a connection is Tor's.
+  It does not hide that there is a connection, to which address, or how
+  much it carries and when, which the paced modes a bridge line can ask
+  for blur at the cost of speed. A bridge answers only a client whose
+  clock is within about an hour of its own.
 
 - A pluggable transport's program is not bound by the crate's rules: it
   makes its own connections, outside the gate. The lab traces obfs4proxy
@@ -1541,6 +1567,9 @@ Cargo features:
 - `macros`, on by default, adds `#[underneath::main]` and
   `#[underneath::test]`, from the companion crate `underneath-macros`,
   which is released with this one at the same version.
+- `obfs4`, on by default, builds in the pluggable transport of that name,
+  from the companion crate `underneath-transports`, which is released with
+  this one at the same version.
 - `static-sqlite` compiles SQLite into the build instead of linking the
   system's.
 - `proof-of-work` builds in Tor's proof of work for onion services, both

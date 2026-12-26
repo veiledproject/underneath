@@ -475,6 +475,7 @@ const AUTOMATION: &str = "xtask";
 const OWN_LINTS: &[&str] = &[
     "Cargo.toml",
     "crates/underneath-macros/Cargo.toml",
+    "crates/underneath-transports/Cargo.toml",
     crate::system::MANIFEST,
 ];
 
@@ -1094,7 +1095,7 @@ fn outside_the_rust_files(workspace: &Path, members: &[String]) -> Result<Vec<St
                 .map(|problem| format!("{shown}: {problem}")),
         );
         let is_root = *manifest == workspace.join("Cargo.toml");
-        // `underneath` and its macros stand alone with their own lints,
+        // `underneath` and its companions stand alone with their own lints,
         // which the check above holds to the same rules.
         let own_lints = OWN_LINTS.iter().any(|own| *manifest == workspace.join(own));
         let lines: Vec<&str> = text.lines().map(str::trim).collect();

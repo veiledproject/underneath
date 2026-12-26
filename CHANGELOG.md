@@ -6,13 +6,29 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Before 1.0, as Cargo reads versions, a release that changes the interface
 in a way that breaks code raises the minor version (0.1 to 0.2), and a
 patch release (0.1.0 to 0.1.1) breaks nothing. Underneath,
-`underneath-macros` and `underneath-system` are released together, at one
-version. Raising the
+`underneath-macros`, `underneath-system` and `underneath-transports` are
+released together, at one version. Raising the
 oldest supported Rust is not counted as breaking. Moving to a new release
 of the Tor client is a patch release unless it changes Underneath's own
 interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
+
+## [Unreleased]
+
+### Added
+
+- The obfs4 pluggable transport is built in, behind the feature `obfs4`,
+  which is on by default. A bridge line that names obfs4 works without a
+  program, in strict and sandboxed sessions too, and its connection is set
+  up by `Config::on_relay_socket`. A program given for obfs4 with
+  `Config::transport` is used in place of the one built in. The code is in
+  a new companion crate, `underneath-transports`.
+
+### Changed
+
+- `Session::new` checks the parameters of an obfs4 bridge line when no
+  program serves it, and fails if one is missing or cannot be read.
 
 ## [0.2.5] - 2026-12-26
 

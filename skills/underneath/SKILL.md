@@ -262,6 +262,14 @@ is needed; a strict configuration refuses it. Use
 between runs. Don't let the test suite depend on the live Tor
 network.
 
+## Networks that block Tor
+
+Ask the user for a bridge line, and give it to
+`Config::bridge(line.parse()?)`. A plain line and one that begins with
+`obfs4` need nothing else: obfs4 is built in. A line of another transport
+also needs a program the application ships, given with
+`Config::transport`. Never write a bridge line to a log: it is a secret.
+
 ## Find out more
 
 Don't guess an item's name or signature. The crate's package holds

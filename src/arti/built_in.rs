@@ -1,0 +1,326 @@
+//! The way from Arti to the transports built into the crate.
+//!
+//! Arti reaches a pluggable transport at an address, where it asks for the
+//! bridge in the SOCKS protocol. For a transport built in, that address is
+//! one nothing can listen at, port 0 on loopback, and Arti's runtime
+//! answers the request itself: no socket is opened but the one to the
+//! bridge, and nothing listens on this machine.
+
+use std::future::Future;
+use std::io::{Error, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+
+use underneath_transports::{Stream, Transport};
+
+use crate::direct::ConnectRelay;
+
+/// Returns the address Arti is given for `transport`.
+pub(super) fn address_of(transport: Transport) -> Option<SocketAddr> {
+    let place = Transport::ALL.iter().position(|each| *each == transport)?;
+    let host = u8::try_from(place).ok()?.checked_add(1)?;
+    Some(SocketAddr::from((Ipv4Addr::new(127, 0, 0, host), 0)))
+}
+
+/// Returns the transport whose address is `address`, if it is one's.
+pub(super) fn at(address: SocketAddr) -> Option<Transport> {
+    Transport::ALL
+        .iter()
+        .copied()
+        .find(|transport| address_of(*transport) == Some(address))
+}
+
+/// The longest message Arti may write before the bridge is reached. The
+/// longest it has is a name and a password of 255 bytes each.
+const LONGEST_MESSAGE: usize = 1024;
+
+/// A connection to a bridge through a transport built in, from Arti's
+/// request for it on.
+pub(super) struct Carried {
+    transport: Transport,
+    connect: Arc<dyn ConnectRelay>,
+    /// What Arti has written and is not yet answered.
+    asked: Vec<u8>,
+    /// The answer Arti has not yet read.
+    answer: Vec<u8>,
+    /// The parameters of the bridge's line, once Arti has given them.
+    parameters: Vec<(String, String)>,
+    stage: Stage,
+}
+
+/// The connection to the bridge being made. The lock is never contended:
+/// it only lets the connection be shared between threads, as Arti asks.
+struct Connecting(Mutex<Pin<Box<dyn Future<Output = std::io::Result<Stream>> + Send>>>);
+
+/// What comes next, in the order it comes.
+enum Stage {
+    /// Arti offers the ways it can log in by.
+    Greeting,
+    /// Arti logs in, with the bridge's parameters as its name.
+    Credentials,
+    /// Arti names the bridge.
+    Request,
+    /// The bridge is being reached.
+    Connecting(Connecting),
+    /// The bridge has been reached.
+    Open(Stream),
+}
+
+impl Carried {
+    pub(super) fn new(transport: Transport, connect: Arc<dyn ConnectRelay>) -> Self {
+        Self {
+            transport,
+            connect,
+            asked: Vec::new(),
+            answer: Vec::new(),
+            parameters: Vec::new(),
+            stage: Stage::Greeting,
+        }
+    }
+
+    /// Reads what Arti waits for: the answer to its request and, once the
+    /// bridge is reached, what it sends. `reaching` is told the address of
+    /// the bridge before a connection to it is made.
+    pub(super) fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+        reaching: impl FnOnce(SocketAddr),
+    ) -> Poll<std::io::Result<()>> {
+        if let Stage::Open(stream) = &mut self.stage
+            && self.answer.is_empty()
+        {
+            return tokio::io::AsyncRead::poll_read(Pin::new(stream), cx, buffer);
+        }
+        if self.answer.is_empty() {
+            ready!(self.poll_answer(cx, reaching))?;
+        }
+        let length = self.answer.len().min(buffer.remaining());
+        buffer.put_slice(&self.answer[..length]);
+        self.answer.drain(..length);
+        Poll::Ready(Ok(()))
+    }
+
+    /// Answers what Arti has asked, which it writes whole before it reads
+    /// the answer.
+    fn poll_answer(
+        &mut self,
+        cx: &mut Context<'_>,
+        reaching: impl FnOnce(SocketAddr),
+    ) -> Poll<std::io::Result<()>> {
+        let asked = std::mem::take(&mut self.asked);
+        match &mut self.stage {
+            Stage::Greeting => {
+                let [5, count, methods @ ..] = asked.as_slice() else {
+                    return Poll::Ready(Err(unasked()));
+                };
+                if methods.len() != usize::from(*count) {
+                    return Poll::Ready(Err(unasked()));
+                }
+                // By name if Arti offers it, which it does when the bridge
+                // has parameters.
+                let (method, stage) = if methods.contains(&2) {
+                    (2, Stage::Credentials)
+                } else {
+                    (0, Stage::Request)
+                };
+                self.stage = stage;
+                self.answer.extend([5, method]);
+                return Poll::Ready(Ok(()));
+            }
+            Stage::Credentials => {
+                self.parameters = credentials(&asked).ok_or_else(unasked)?;
+                self.stage = Stage::Request;
+                self.answer.extend([1, 0]);
+                return Poll::Ready(Ok(()));
+            }
+            Stage::Request => {
+                let bridge = target(&asked).ok_or_else(unasked)?;
+                reaching(bridge);
+                let parameters = std::mem::take(&mut self.parameters);
+                let client = self
+                    .transport
+                    .client(parameters.iter().map(|(key, value)| (&**key, &**value)))
+                    .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
+                let connect = Arc::clone(&self.connect);
+                self.stage = Stage::Connecting(Connecting(Mutex::new(Box::pin(async move {
+                    client.carry(connect.connect(bridge)).await
+                }))));
+            }
+            Stage::Connecting(_) | Stage::Open(_) => {}
+        }
+        if let Stage::Connecting(connecting) = &mut self.stage {
+            let connecting = connecting
+                .0
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stage = Stage::Open(ready!(connecting.as_mut().poll(cx))?);
+            self.answer.extend([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(super) fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Stage::Open(stream) = &mut self.stage {
+            return tokio::io::AsyncWrite::poll_write(Pin::new(stream), cx, data);
+        }
+        if self.asked.len().saturating_add(data.len()) > LONGEST_MESSAGE {
+            return Poll::Ready(Err(unasked()));
+        }
+        self.asked.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.stage {
+            Stage::Open(stream) => tokio::io::AsyncWrite::poll_flush(Pin::new(stream), cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.stage {
+            Stage::Open(stream) => tokio::io::AsyncWrite::poll_shutdown(Pin::new(stream), cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// The error for a request that is not the one Arti makes.
+fn unasked() -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        "not a request for a bridge that a built-in transport answers",
+    )
+}
+
+/// Reads the bridge's parameters from the user name and password that
+/// carry them.
+fn credentials(asked: &[u8]) -> Option<Vec<(String, String)>> {
+    let (&[1, length], rest) = asked.split_first_chunk()? else {
+        return None;
+    };
+    let (name, rest) = rest.split_at_checked(length.into())?;
+    let (&[length], password) = rest.split_first_chunk()?;
+    if password.len() != usize::from(length) {
+        return None;
+    }
+    // A password of one zero byte says that there is no more.
+    let more = if password == [0] { &[] } else { password };
+    parameters(std::str::from_utf8(&[name, more].concat()).ok()?)
+}
+
+/// Reads parameters written as `key=value;key=value`, where a backslash
+/// stands before a character that would otherwise end the key or value.
+fn parameters(text: &str) -> Option<Vec<(String, String)>> {
+    let mut read = Vec::new();
+    let mut key = None;
+    let mut part = String::new();
+    let mut rest = text.chars();
+    while let Some(next) = rest.next() {
+        match next {
+            '\\' => part.push(rest.next()?),
+            '=' if key.is_none() => key = Some(std::mem::take(&mut part)),
+            ';' => read.push((key.take()?, std::mem::take(&mut part))),
+            _ => part.push(next),
+        }
+    }
+    read.push((key?, part));
+    Some(read)
+}
+
+/// Reads the bridge's address from the request to connect to it.
+fn target(asked: &[u8]) -> Option<SocketAddr> {
+    let (&[5, 1, 0, kind], rest) = asked.split_first_chunk()? else {
+        return None;
+    };
+    let (address, port) = rest.split_last_chunk()?;
+    let address = match kind {
+        1 => IpAddr::from(Ipv4Addr::from(<[u8; 4]>::try_from(address).ok()?)),
+        4 => IpAddr::from(Ipv6Addr::from(<[u8; 16]>::try_from(address).ok()?)),
+        _ => return None,
+    };
+    Some(SocketAddr::new(address, u16::from_be_bytes(*port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_are_read_as_arti_writes_them() {
+        let pairs = |pairs: &[(&str, &str)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        };
+        let long = "x".repeat(400);
+        for (written, expected) in [
+            (
+                "cert=ab+/;iat-mode=0",
+                pairs(&[("cert", "ab+/"), ("iat-mode", "0")]),
+            ),
+            ("a=b=c", pairs(&[("a", "b=c")])),
+            (r"a\=b=c\;d;e=f\\", pairs(&[("a=b", "c;d"), ("e", r"f\")])),
+            ("a=", pairs(&[("a", "")])),
+            (&format!("a={long}"), pairs(&[("a", &long)])),
+            ("a", None),
+            ("a=b;", None),
+            ("a=b;c", None),
+            (r"a=b\", None),
+        ] {
+            // The name holds the first 255 bytes and the password the rest,
+            // or a zero byte if there is none.
+            let (name, password) = written.split_at(written.len().min(255));
+            let password = if password.is_empty() { "\0" } else { password };
+            let mut asked = vec![1, u8::try_from(name.len()).unwrap()];
+            asked.extend(name.as_bytes());
+            asked.push(u8::try_from(password.len()).unwrap());
+            asked.extend(password.as_bytes());
+            assert_eq!(credentials(&asked), expected, "{written}");
+            // Cut short or with more after it, it is not a login.
+            assert_eq!(credentials(&asked[..asked.len() - 1]), None);
+            asked.push(0);
+            assert_eq!(credentials(&asked), None);
+        }
+        assert_eq!(credentials(&[]), None);
+    }
+
+    #[test]
+    fn the_bridge_named_is_read_and_only_a_connection_is_made() {
+        let v4 = [5, 1, 0, 1, 192, 0, 2, 7, 1, 187];
+        assert_eq!(target(&v4), Some("192.0.2.7:443".parse().unwrap()));
+        let mut v6 = vec![5, 1, 0, 4];
+        v6.extend(Ipv6Addr::LOCALHOST.octets());
+        v6.extend([0, 80]);
+        assert_eq!(target(&v6), Some("[::1]:80".parse().unwrap()));
+        for length in 0..v4.len() {
+            assert_eq!(target(&v4[..length]), None);
+        }
+        // To bind an address, and to connect to a name.
+        assert_eq!(target(&[5, 2, 0, 1, 192, 0, 2, 7, 1, 187]), None);
+        assert_eq!(target(&[5, 1, 0, 3, 2, b'a', b'b', 1, 187]), None);
+    }
+
+    /// The addresses given to Arti are of no server, since none has port 0,
+    /// and each leads back to its transport.
+    #[test]
+    fn a_built_in_transport_is_at_an_address_of_its_own() {
+        for transport in Transport::ALL {
+            let address = address_of(*transport).unwrap();
+            assert!(address.ip().is_loopback() && address.port() == 0);
+            assert_eq!(at(address), Some(*transport));
+        }
+        assert_eq!(at("127.0.0.1:443".parse().unwrap()), None);
+        assert_eq!(at("127.0.0.250:0".parse().unwrap()), None);
+    }
+}

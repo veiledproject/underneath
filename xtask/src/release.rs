@@ -11,6 +11,7 @@ use std::process::Command;
 /// at the same version. Each is published before the crate.
 const COMPANIONS: &[(&str, &str)] = &[
     ("underneath-system", crate::system::CRATE),
+    ("underneath-transports", "crates/underneath-transports"),
     ("underneath-macros", "crates/underneath-macros"),
 ];
 

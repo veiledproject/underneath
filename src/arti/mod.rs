@@ -2,6 +2,7 @@
 //! nothing of Arti leaves it: no type, error, configuration or log line.
 
 mod again;
+mod built_in;
 mod early;
 mod ending;
 mod listen;
@@ -1227,6 +1228,22 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
         .run_on_startup(false);
         builder.bridges().transports().push(made);
     }
+    // The transports built in, for the bridges no program is given for.
+    for transport in underneath_transports::Transport::ALL {
+        let name = transport.name();
+        if ways.transports.iter().any(|given| given.serves(name))
+            || !ways
+                .bridges
+                .iter()
+                .any(|bridge| bridge.transport() == Some(name))
+        {
+            continue;
+        }
+        let mut made = arti_client::config::pt::TransportConfigBuilder::default();
+        made.protocols(vec![name.parse().ok()?])
+            .proxy_addr(built_in::address_of(*transport)?);
+        builder.bridges().transports().push(made);
+    }
     #[cfg(feature = "private-network")]
     if let Some(authorities) = ways.network {
         private_network(&mut builder, authorities)?;
@@ -1415,6 +1432,23 @@ pub(crate) fn read_bridge(
         _ => return Err(malformed),
     };
     Ok((addr, transport, bridge.to_string()))
+}
+
+/// Checks the parameters of `bridge`'s line for the transport built in that
+/// carries it.
+///
+/// Returns `None` if no transport built in does, and otherwise what is wrong
+/// with the parameters, if anything is.
+pub(crate) fn check_built_in(
+    bridge: &crate::bridge::Bridge,
+) -> Option<Result<(), underneath_transports::ParametersError>> {
+    use arti_client::config::{ChannelMethod, HasChanMethod as _};
+    let transport = underneath_transports::Transport::named(bridge.transport()?)?;
+    let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
+    let ChannelMethod::Pluggable(target) = read.chan_method() else {
+        return None;
+    };
+    Some(transport.client(target.settings()).map(drop))
 }
 
 /// Where a stream on a given circuit leads: an address, or a name with its
@@ -2027,6 +2061,62 @@ mod tests {
         assert!(!none.bridges_enabled());
     }
 
+    /// A bridge of a transport built in is connected to by the crate's own
+    /// connection to a relay, at the bridge's address, and nothing else is
+    /// reached.
+    #[cfg(feature = "obfs4")]
+    #[tokio::test]
+    async fn a_built_in_transport_reaches_its_bridge_alone() {
+        struct Way(Mutex<Vec<SocketAddr>>);
+        impl ConnectRelay for Way {
+            fn connect(&self, relay: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+                locked(&self.0).push(relay);
+                Box::pin(async move { crate::direct::relay(relay, None).await })
+            }
+        }
+        struct Local;
+        impl crate::direct::Inbound for Local {
+            fn takes(&self, from: SocketAddr) -> bool {
+                from.ip().is_loopback()
+            }
+        }
+        let listener = crate::direct::std_listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let address = listener.local_addr().unwrap();
+        let bridge: crate::bridge::Bridge = format!(
+            "obfs4 {address} 4352E58420E68F5E40BF7C74FADDCCD9D1349413 iat-mode=0 \
+             cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
+        )
+        .parse()
+        .unwrap();
+        let dir = folder("built-in-transport");
+        let way = Arc::new(Way(Mutex::default()));
+        let relays = Arc::clone(&way) as Arc<dyn ConnectRelay>;
+        let start = tokio::spawn({
+            let dir = dir.clone();
+            async move {
+                let ways = Ways {
+                    bridges: &[bridge],
+                    ..Ways::default()
+                };
+                Tor::start(&dir, relays, ways, &|_| {}).await.map(drop)
+            }
+        });
+        // The shortest request obfs4 makes, of random bytes.
+        let mut asked = [0; 149];
+        let accepted = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let (mut stream, _) = crate::direct::std_accept(&listener, &Local, false).unwrap();
+            stream.read_exact(&mut asked).unwrap();
+            asked
+        });
+        let asked = tokio::time::timeout(LONG, accepted).await.unwrap().unwrap();
+        start.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing of Tor's own greeting, in TLS, is on the connection.
+        assert_ne!(asked[..3], [22, 3, 1]);
+        assert!(locked(&way.0).iter().all(|reached| *reached == address));
+    }
+
     #[test]
     fn transports_given_are_the_ones_arti_starts() {
         use tor_guardmgr::GuardMgrConfig as _;
@@ -2057,17 +2147,22 @@ mod tests {
         assert!(written.contains("lyrebird"), "{written}");
         assert!(written.contains("-enableLogging"), "{written}");
         assert!(written.contains("obfs4"), "{written}");
-        // Arti rejects a bridge whose transport is not given.
-        assert!(
-            config(
+        // Arti rejects a bridge whose transport is neither given nor built
+        // in.
+        let unknown = format!("webtunnel 192.0.2.7:443 {fingerprint} url=https://example.com/");
+        for (line, built_in) in [
+            (bridges[0].line(), cfg!(feature = "obfs4")),
+            (&unknown, false),
+        ] {
+            let made = config(
                 Path::new("/nonexistent"),
                 Ways {
-                    bridges: &bridges,
+                    bridges: &[line.parse().unwrap()],
                     ..Ways::default()
                 },
-            )
-            .is_none()
-        );
+            );
+            assert_eq!(made.is_some(), built_in, "{line}");
+        }
     }
 
     /// A private network's authorities are the only ones Arti trusts, and

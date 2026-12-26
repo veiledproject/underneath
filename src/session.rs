@@ -772,8 +772,9 @@ impl Session {
     /// can be made to, a pluggable transport given to a sandboxed session
     /// or while the session refuses [`Exposure::Transport`] or
     /// [`Exposure::Loopback`], a bridge at an address no connection can be
-    /// made to, a bridge that names a transport no
-    /// [`Transport`](crate::bridge::Transport) serves, or a bridge at a private
+    /// made to, a bridge that names a transport that is neither built in nor
+    /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
+    /// line lacks what a transport built in needs, or a bridge at a private
     /// address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
@@ -1456,9 +1457,15 @@ impl Shared {
         }
         // A bridge at a private address that a transport's program reaches
         // is connected to by the program, which the gate cannot see; it is
-        // admitted and reported as the transport is.
+        // admitted and reported as the transport is. Any other bridge is
+        // admitted as it is connected to.
         for bridge in &self.config.bridges {
-            if bridge.transport().is_none() {
+            let by_program = bridge.transport().is_some_and(|name| {
+                self.transports()
+                    .iter()
+                    .any(|transport| transport.serves(name))
+            });
+            if !by_program {
                 continue;
             }
             if let Some(exposure) = Exposure::of(crate::net::zone::zone_of(bridge.addr())) {
@@ -2916,7 +2923,8 @@ mod tests {
                 .refuse(Exposure::LocalNetwork)
                 .bridge(bridge("127.0.0.1:9001"))
         ));
-        // A bridge that names a transport needs one that serves it.
+        // A bridge that names a transport needs one that serves it, or one
+        // built in that its line has the parameters for.
         let obfs4: crate::bridge::Bridge = format!("obfs4 192.0.2.7:443 {fingerprint} cert=abc")
             .parse()
             .unwrap();
@@ -2928,6 +2936,25 @@ mod tests {
         let transport =
             || crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["obfs4"]).unwrap();
         assert!(made(config().bridge(obfs4).transport(transport())));
+        // One built in is no program, so no refusal but that of the
+        // bridge's own address keeps a session from using it.
+        #[cfg(feature = "obfs4")]
+        {
+            let built_in = |address: &str| -> crate::bridge::Bridge {
+                format!(
+                    "obfs4 {address} {fingerprint} iat-mode=0 \
+                     cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
+                )
+                .parse()
+                .unwrap()
+            };
+            assert!(made(config().strict().bridge(built_in("192.0.2.7:443"))));
+            assert!(made(config().sandboxed().bridge(built_in("192.0.2.7:443"))));
+            assert_eq!(
+                mistake(config().strict().bridge(built_in("10.1.1.1:443"))),
+                (ErrorKind::InvalidConfig, inet("10.1.1.1:443"))
+            );
+        }
         // A bridge's address is checked whether or not a transport's program
         // is what connects to it.
         let private_obfs4: crate::bridge::Bridge =
@@ -3245,7 +3272,20 @@ mod tests {
         let error = Session::new(config().bridge(bridge)).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the configuration cannot be used: no transport is given for the bridges of obfs4"
+            if cfg!(feature = "obfs4") {
+                "the configuration cannot be used: the cert of an obfs4 bridge line cannot be read"
+            } else {
+                "the configuration cannot be used: no transport is given for the bridges of \
+                 obfs4, and the feature `obfs4` of underneath, which builds it in, is off"
+            }
+        );
+        let unknown = format!("webtunnel 192.0.2.7:443 {fingerprint} url=https://example.com/")
+            .parse()
+            .unwrap();
+        let error = Session::new(config().bridge(unknown)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the configuration cannot be used: no transport is given for the bridges of webtunnel"
         );
     }
 

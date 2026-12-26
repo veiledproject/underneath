@@ -237,8 +237,10 @@
 //! # Bridges and pluggable transports
 //!
 //! On a network that blocks Tor, the session reaches it through bridges.
-//! A bridge that names a transport, such as obfs4, is reached through the
-//! program of a [`Transport`](bridge::Transport) that serves it:
+//! A bridge that names a transport is reached in a form a censor does not
+//! recognize. obfs4 is built in, with the feature `obfs4`, which is on by
+//! default. For any other, the application gives a program, as a
+//! [`Transport`](bridge::Transport):
 //!
 //! ```no_run
 //! use underneath::bridge::{Bridge, Transport};
@@ -246,10 +248,16 @@
 //!
 //! # fn bridged() -> Result<(), Box<dyn std::error::Error>> {
 //! let bridge: Bridge = "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-//!                       cert=abc iat-mode=0"
+//!                       iat-mode=0 \
+//!                       cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
 //!     .parse()?;
-//! let obfs4 = Transport::new("/usr/bin/obfs4proxy", ["obfs4"])?;
-//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(obfs4))?;
+//! let session = Session::new(Config::new("myapp").bridge(bridge))?;
+//!
+//! let bridge: Bridge = "webtunnel 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+//!                       url=https://example.com/path"
+//!     .parse()?;
+//! let webtunnel = Transport::new("/usr/bin/lyrebird", ["webtunnel"])?;
+//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(webtunnel))?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -328,6 +336,8 @@
 //!   #[underneath::main]
 //!   fn main() {}
 //!   ```
+//! - `obfs4`, on by default: the obfs4 transport built in, for bridges
+//!   whose line names it. Without it, they need a program.
 //! - `static-sqlite`: compiles SQLite, which holds the Tor client's
 //!   directory cache, into the build instead of linking the system's.
 //! - `proof-of-work`: Tor's proof of work for onion services, both requested

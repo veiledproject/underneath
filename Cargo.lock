@@ -2651,6 +2651,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.2",
+ "universal-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "polyval"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3136,6 +3147,16 @@ dependencies = [
  "either",
  "fluid-let",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "salsa20"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
+dependencies = [
+ "cfg-if",
+ "cipher 0.5.3",
 ]
 
 [[package]]
@@ -5181,6 +5202,7 @@ dependencies = [
  "tracing",
  "underneath-macros",
  "underneath-system",
+ "underneath-transports",
  "webpki-roots",
  "zeroize",
 ]
@@ -5195,6 +5217,22 @@ version = "0.2.5"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "underneath-transports"
+version = "0.2.5"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "curve25519-dalek",
+ "fiat-crypto",
+ "poly1305",
+ "salsa20",
+ "siphasher",
+ "subtle",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # Releases Underneath when a version tag such as v0.1.0 is pushed: checks
 # the tag against the manifests and the changelog, finds main's successful
 # pipeline run of the tagged commit and promotes its crates, runs the live
-# proof, publishes the three crates byte for byte as that run packaged and
+# proof, publishes the four crates byte for byte as that run packaged and
 # tested them, makes a GitHub release and starts the rebuild of the site,
 # underneath.dev. It builds nothing again: only when main has no such run,
 # or its crates have expired, does it run the pipeline once itself.
@@ -139,7 +139,7 @@ jobs:
       # The companions go first, and Cargo waits until crates.io has each,
       # since the crate requires each at exactly its version. crates.io
       # takes only the trusted-publishing token for all three.
-      - run: cargo publish --locked --package underneath-system --package underneath-macros --package underneath
+      - run: cargo publish --locked --package underneath-system --package underneath-transports --package underneath-macros --package underneath
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 

@@ -35,10 +35,13 @@ include = [
 ]
 
 [features]
-default = ["macros"]
+default = ["macros", "obfs4"]
 # `#[underneath::main]` and `#[underneath::test]`, which run an `async fn`
 # on the crate's runtime.
 macros = ["dep:underneath-macros"]
+# The obfs4 transport built in, for bridges whose line begins with `obfs4`.
+# Without it, such a bridge needs a program (`Config::transport`).
+obfs4 = ["underneath-transports/obfs4"]
 # Compiles SQLite, which holds Arti's directory cache, into the build
 # instead of linking the system's.
 static-sqlite = ["arti-client/static-sqlite"]
@@ -63,6 +66,9 @@ underneath-macros = { version = "=0.2.5", path = "crates/underneath-macros", opt
 # companion crate released with this one at the same version, found by its
 # path for the same reason.
 underneath-system = { version = "=0.2.5", path = "crates/underneath-system" }
+# The pluggable transports built in, each behind a feature of the same name
+# as Underneath's: a companion crate, like the one above.
+underneath-transports = { version = "=0.2.5", path = "crates/underneath-transports" }
 # Each Arti crate is pinned to exactly one release. The crate copies
 # private parts of that arti-client and relies on others, which a later
 # release in the same series may change without notice, and an
@@ -260,12 +266,12 @@ print_stdout = "warn"
 print_stderr = "warn"
 
 # The workspace: Underneath above is its root package, and its other
-# members are the two companion crates, the programs that use the crate as
+# members are the three companion crates, the programs that use the crate as
 # an application would, and the automation. `cargo publish` leaves this
 # part out of the package.
 [workspace]
 resolver = "3"
-members = ["crates/underneath-macros", "crates/underneath-system", "checks/standalone", "xtask"]
+members = ["crates/underneath-macros", "crates/underneath-system", "crates/underneath-transports", "checks/standalone", "xtask"]
 
 [workspace.package]
 version = "0.0.0"

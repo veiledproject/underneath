@@ -26,11 +26,12 @@ const OTHER_MEMBERS: &[&str] = &["crates", "checks", "xtask"];
 const MACROS: &str = "crates/underneath-macros";
 const MACROS_NAME: &str = "underneath-macros";
 
-/// The companion crates, by their folder and name: the macros, and the
-/// system calls that need unsafe code.
+/// The companion crates, by their folder and name: the macros, the system
+/// calls that need unsafe code, and the pluggable transports built in.
 const COMPANIONS: &[(&str, &str)] = &[
     (MACROS, MACROS_NAME),
     (crate::system::CRATE, "underneath-system"),
+    ("crates/underneath-transports", "underneath-transports"),
 ];
 
 /// The programs that use the crate as an application would, relative to

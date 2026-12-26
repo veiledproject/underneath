@@ -8,7 +8,7 @@
 //! a file to write TLS keys to, which other libraries follow.
 //!
 //! The check reads the code that ships: the source of the crate and of its
-//! two companion crates, without their test modules, under any `cfg`. A
+//! three companion crates, without their test modules, under any `cfg`. A
 //! variable's name must be written where it is read, either as the
 //! argument or among the string literals of the statement that passes the
 //! reading function on, so the list can hold it.
@@ -17,12 +17,13 @@ use std::collections::BTreeSet;
 
 use crate::source::{How, Lexed, Path, Token, paths, resolutions, test_code, tokens};
 
-/// The folders whose files are checked: the source of the three crates that
+/// The folders whose files are checked: the source of the four crates that
 /// are published.
-pub(crate) const SOURCES: [&str; 3] = [
+pub(crate) const SOURCES: [&str; 4] = [
     "src/",
     "crates/underneath-macros/src/",
     "crates/underneath-system/src/",
+    "crates/underneath-transports/src/",
 ];
 
 /// The module in which every item reads the environment, except its

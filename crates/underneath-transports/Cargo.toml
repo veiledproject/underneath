@@ -1,0 +1,77 @@
+[package]
+name = "underneath-transports"
+description = "Internal: the pluggable transports built into Underneath, a networking library for Rust in which every connection is anonymous by default. Depend on underneath instead."
+version = "0.2.5"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+keywords = ["networking"]
+categories = ["network-programming"]
+readme = "README.md"
+repository = "https://github.com/veiledproject/underneath"
+homepage = "https://underneath.dev"
+documentation = "https://docs.rs/underneath-transports"
+include = ["/src/**/*.rs", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+[features]
+default = []
+# The obfs4 transport. The features of the crate are those of Underneath
+# with the same names.
+obfs4 = [
+    "dep:aws-lc-rs",
+    "dep:bytes",
+    "dep:curve25519-dalek",
+    "dep:fiat-crypto",
+    "dep:poly1305",
+    "dep:salsa20",
+    "dep:siphasher",
+    "dep:subtle",
+    "dep:zeroize",
+]
+
+[dependencies]
+tokio = { version = "1.55", default-features = false, features = ["io-util", "time"] }
+# X25519, HMAC-SHA256, HKDF and random bytes come from aws-lc-rs, as all of
+# Underneath's cryptography does. It has neither the cipher of obfs4's
+# frames nor SipHash, which masks their lengths, and no arithmetic on the
+# points and field of Curve25519, which encoding a public key takes.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"], optional = true }
+bytes = { version = "1", optional = true }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
+fiat-crypto = { version = "0.3", default-features = false, optional = true }
+poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
+salsa20 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
+siphasher = { version = "1", default-features = false, optional = true }
+subtle = { version = "2.6", default-features = false, optional = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["io-util", "macros", "rt", "test-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+as_conversions = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+match_same_arms = "allow"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+allow_attributes = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

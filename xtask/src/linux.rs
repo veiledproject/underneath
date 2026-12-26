@@ -402,8 +402,9 @@ pub(crate) fn musl(workspace: &Path) -> Result<(), String> {
 /// each target of [`EMULATED_TARGETS`] (or `only`, which must be one of
 /// them) and run under QEMU's user mode, in a container with no network.
 ///
-/// Only the crate's own tests run, with SQLite built in: the other members
-/// are tools of the repository, built for the machine that runs them.
+/// Only the tests of the crate and of its transports run, with SQLite built
+/// in: most other members are tools of the repository, built for the
+/// machine that runs them.
 /// Under emulation a test runs several times slower, so a test that waits
 /// by the clock may need a wider margin there, never a narrower check. The
 /// tests in [`EMULATION_GAPS`] are skipped, each for a gap of QEMU's. Every
@@ -438,8 +439,10 @@ pub(crate) fn emulated(workspace: &Path, only: Option<&str>) -> Result<(), Strin
                 "test",
                 "--package",
                 "underneath",
+                "--package",
+                "underneath-transports",
                 "--features",
-                "static-sqlite",
+                "underneath/static-sqlite",
                 "--locked",
                 "--offline",
                 "--target",

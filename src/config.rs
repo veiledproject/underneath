@@ -296,9 +296,21 @@ impl Config {
             {
                 // The bridge is named by its transport alone: its address
                 // is a secret, and an error's message ends up in logs.
-                return Err(Error::invalid_config(format!(
-                    "no transport is given for the bridges of {name}"
-                )));
+                match crate::arti::check_built_in(bridge) {
+                    Some(Ok(())) => {}
+                    Some(Err(mistake)) => return Err(Error::invalid_config(mistake.to_string())),
+                    None if underneath_transports::Transport::FEATURES.contains(&name) => {
+                        return Err(Error::invalid_config(format!(
+                            "no transport is given for the bridges of {name}, and the feature \
+                             `{name}` of underneath, which builds it in, is off"
+                        )));
+                    }
+                    None => {
+                        return Err(Error::invalid_config(format!(
+                            "no transport is given for the bridges of {name}"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -476,10 +488,11 @@ impl Config {
     ///
     /// With any bridge, Tor's own connections go to the bridges alone and
     /// never to a relay listed in the directory, for networks that block
-    /// those. A bridge without a transport is reached like any of Tor's
-    /// connections, set up by [`Config::on_relay_socket`]; a bridge that names
-    /// a transport is reached by the program of the [`Config::transport`]
-    /// that serves it. A bridge is still a relay: its operator sees the
+    /// those. A bridge without a transport, or with one that is built in, is
+    /// reached like any of Tor's connections, set up by
+    /// [`Config::on_relay_socket`]; a bridge whose transport is served by a
+    /// [`Config::transport`] is reached by that program. A bridge is still a
+    /// relay: its operator sees the
     /// address the application connects from, as a first relay's operator
     /// does.
     #[must_use]
@@ -538,8 +551,8 @@ impl Config {
     /// gives, which is [`Exposure::Loopback`], reported the first time for
     /// each address. [`Session::new`](crate::Session::new) fails for a
     /// session given a transport that refuses either exposure, as in strict
-    /// mode, and for one given a bridge that names a transport no given
-    /// transport serves.
+    /// mode, and for one given a bridge that names a transport that is
+    /// neither given nor built in.
     ///
     /// When the session starts, the program must exist and be a file that
     /// only the user or the system's administrator may change, as must
@@ -743,8 +756,9 @@ impl Config {
     }
 
     /// Makes the session start no program: the machine is identified only
-    /// through the system's own interfaces and files, and pluggable
-    /// transports, which are programs, are a mistake in the configuration.
+    /// through the system's own interfaces and files, and a
+    /// [`Config::transport`], which is a program, is a mistake in the
+    /// configuration. A transport built in works as in any session.
     /// For a host that forbids starting programs, such as the App Sandbox
     /// on macOS. On iOS, tvOS, watchOS and visionOS every session is
     /// sandboxed.
