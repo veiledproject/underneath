@@ -923,6 +923,7 @@ impl UdpSocket {
     ///
     /// Returns any error from the system.
     #[deprecated(
+        since = "0.1.0",
         note = "`tos` related methods have been renamed `tos_v4` since they are IPv4-specific."
     )]
     #[doc(hidden)]
@@ -945,6 +946,7 @@ impl UdpSocket {
     ///
     /// Returns any error from the system.
     #[deprecated(
+        since = "0.1.0",
         note = "`tos` related methods have been renamed `tos_v4` since they are IPv4-specific."
     )]
     #[doc(hidden)]

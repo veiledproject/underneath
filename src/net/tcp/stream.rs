@@ -576,7 +576,10 @@ impl TcpStream {
     /// # Errors
     ///
     /// Returns `io::ErrorKind::Unsupported` for a stream through Tor.
-    #[deprecated = "`SO_LINGER` causes the socket to block the thread on drop"]
+    #[deprecated(
+        since = "0.1.0",
+        note = "`SO_LINGER` causes the socket to block the thread on drop"
+    )]
     pub fn set_linger(&self, dur: Option<Duration>) -> std::io::Result<()> {
         match &self.inner {
             Inner::Tor(_) => Err(through_tor("SO_LINGER")),

@@ -255,7 +255,10 @@ impl TcpSocket {
     /// # Errors
     ///
     /// Returns any error from the system.
-    #[deprecated = "`SO_LINGER` causes the socket to block the thread on drop"]
+    #[deprecated(
+        since = "0.1.0",
+        note = "`SO_LINGER` causes the socket to block the thread on drop"
+    )]
     pub fn set_linger(&self, dur: Option<Duration>) -> std::io::Result<()> {
         self.touch();
         #[expect(deprecated, reason = "the same call, kept for the same shape")]
@@ -384,6 +387,7 @@ impl TcpSocket {
     ///
     /// Returns any error from the system.
     #[deprecated(
+        since = "0.1.0",
         note = "`tos` related methods have been renamed `tos_v4` since they are IPv4-specific."
     )]
     #[doc(hidden)]
@@ -406,6 +410,7 @@ impl TcpSocket {
     ///
     /// Returns any error from the system.
     #[deprecated(
+        since = "0.1.0",
         note = "`tos` related methods have been renamed `tos_v4` since they are IPv4-specific."
     )]
     #[doc(hidden)]
