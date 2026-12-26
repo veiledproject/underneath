@@ -106,7 +106,7 @@ jobs:
           rustup toolchain install "$oldest" --profile minimal
       # The release of cargo-deny that this release of the action names, so
       # Dependabot's update of the action moves it.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny
       # The oldest Rust and the mirror build in target folders of their own,

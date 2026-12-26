@@ -202,6 +202,8 @@ proc-macro-crate programs: Command::new=src/lib.rs*1
   | Runs `cargo locate-project` for a derive macro that asks where the workspace's manifest is, inside the compiler, as the build is made.
 wasm-bindgen-shared programs: Command::new=build.rs*1
   | Its build script asks `git` for the revision of its own repository, for WebAssembly builds, which are no target of the crate's.
+js-sys: .listen(=src/futures/tokio/host.rs*4
+  | Its own private method, which watches the descriptor of a tokio event loop for wake-ups and opens no socket. The file is compiled only for WebAssembly with Emscripten, under a `cfg` of its own, and js-sys itself only for WebAssembly, no target of the crate's.
 autocfg programs: Command::new=src/rustc.rs*5
   | Asks the compiler for its version and tries small programs on it, for the build scripts that use it. Nothing runs in an application.
 rustc_version programs: Command::new=src/lib.rs*2
