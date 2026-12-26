@@ -14,6 +14,13 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [0.2.4] - 2026-12-26
+
+### Changed
+
+- The deprecation warnings of `set_linger`, `tos` and `set_tos` name the
+  version that deprecated each method, 0.1.0.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added
