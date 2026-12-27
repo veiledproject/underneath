@@ -1,8 +1,8 @@
 # Using Underneath
 
 This guide describes how to use Underneath: how a program runs on it,
-what it guarantees, how it is configured, Tor's own features, what it
-leaves on the machine and what it does not do. The
+what it guarantees, how it is configured, how it reaches the Tor network,
+Tor's own features, what it leaves on the machine and what it does not do. The
 [README](../README.md) introduces it.
 
 **Using a coding agent?** Set it up first, as
@@ -855,6 +855,365 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   - `close` takes `&self` and blocks while it seals the state. From async
     code, call it on a thread of its own, as with `std::thread::spawn`.
 
+## Reaching the Tor network
+
+A session connects to the Tor network when it is first needed, or when
+`Session::start` is called. By default it uses the relays that the network
+lists publicly. Where those are blocked, or where using them would be noticed,
+it goes through bridges: relays that are not listed. `Config::reach` takes a
+`Reach`, which says what the session may try.
+
+### Choosing a `Reach`
+
+| What the application wants | `Reach` | Also needed |
+|---|---|---|
+| The ordinary case: nothing blocks Tor | `Reach::direct()`, the default | |
+| To connect wherever the user is, without settings | `Reach::automatic()` | |
+| The user's bridges first, and anything that works after them | `Reach::automatic().prefer(bridges)` | Bridges |
+| The user's bridges and nothing else | `Reach::bridges(bridges)`, or `Config::bridge` for each | Bridges |
+| Never to be seen connecting to a listed relay | `Reach::automatic().never_direct()` | Bridges to prefer, or a meek bridge to ask through |
+| Automatic, without asking the Tor Project | `Reach::automatic().without_fetching()` | |
+
+A failed try of the relays shows whoever watches the network that the user
+reached for Tor, and so does an open request for bridges. In an application
+whose users may be where that is dangerous, ask before the first start, and use
+`Reach::bridges` or `never_direct`.
+
+```rust,no_run
+use underneath::bridge::Bridge;
+use underneath::{Config, Reach, Session};
+
+/// The user's bridges if they work, and Tor's relays if not, unless the
+/// user wants no one to see a connection to those.
+fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
+    let reach = if hidden {
+        Reach::bridges(bridges)
+    } else {
+        Reach::automatic().prefer(bridges).into()
+    };
+    Session::new(Config::new("myapp").reach(reach))
+}
+```
+
+### The order of the ways
+
+| `Reach` | 1st | 2nd | 3rd | 4th |
+|---|---|---|---|---|
+| `Reach::direct()` | the relays | | | |
+| `Reach::bridges([…])` | the bridges | | | |
+| `Reach::automatic()` | the relays | kept | fetched | |
+| `Reach::automatic().prefer([…])` | the bridges | the relays | kept | fetched |
+| `Reach::automatic().never_direct()` | kept | fetched | | |
+| `Reach::automatic().never_direct().prefer([…])` | the bridges | kept | fetched | |
+
+| Way | `Way` | What it is | Passed over |
+|---|---|---|---|
+| The relays | `Way::Relays` | The relays the network lists, without a bridge | |
+| The bridges | `Way::Bridges` | The bridges given. They count as one way: the Tor client goes from one to another by itself | |
+| Kept | `Way::Kept` | Bridges the Tor Project gave earlier, in this run or in the state of one before | If there are none, or with `without_fetching` |
+| Fetched | `Way::Fetched` | Bridges the Tor Project is asked for now | With `without_fetching`, without the feature `fetch-bridges`, or if the session refuses the lookup of the service's name and has no address for it |
+
+An automatic session that keeps its state begins with the way that worked last,
+if it is given the same bridges as then, and tries the others in the order of
+the table.
+
+### How a start goes
+
+| What happens | What the session does |
+|---|---|
+| A way gets nowhere for 30 seconds | Leaves it for the next |
+| A way has not reached the Tor network after five minutes | Leaves it for the next |
+| The machine has no network | Ends the start: every way needs one |
+| The machine's clock proves wrong | Tries the other ways, but asks for no bridges, since none helps |
+| No way is left | Ends the start with `ErrorKind::TorUnreachable`, and with it the connection it was made for |
+| The application cuts the start short, as with a timeout | Goes on with the same way at the next call. Give each call at least ten seconds: shorter ones, made far apart, never get beyond the first way |
+
+The session does not start again by itself. The next call does, from the first
+way.
+
+These events report it:
+
+| Event | When |
+|---|---|
+| `Event::Trying` | A way is begun |
+| `Event::NotReached` | A way was left, with a `Blockage` that says why |
+| `Event::Ready` | The session has reached the Tor network, with the way in use, which `Session::way` returns too |
+| `Event::Offline`, `Event::Online` | A session that had started lost the Tor network, or has it again |
+
+| `Blockage` | What it means | What helps |
+|---|---|---|
+| `NoNetwork` | The machine has no network | Connect it to one |
+| `Filtered` | Connections are made and fail as they start: the network seems to block Tor | Bridges |
+| `TorUnreachable` | No connection is made, or the way is too slow | Bridges, or another network |
+| `ClockSkewed` | The machine's clock is too far off | Set the clock |
+| `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
+
+### Changing the way while the session runs
+
+`Session::set_reach` says anew how Tor is reached, such as when the user enters
+a bridge.
+
+| When | What happens |
+|---|---|
+| The way in use is among those allowed | Nothing changes, and the call returns at once |
+| It is not | The Tor client ends, and another starts by a way that is allowed. The call returns once it has started, or fails as `Session::start` does. The change goes on if the call is cut short |
+| The way in use has carried nothing for three minutes while connections were tried | An automatic session with more than one way goes to another by itself. Any other goes on with the way it has |
+
+What becomes of what the session has open:
+
+| | After a change |
+|---|---|
+| The session, its handles, keys and settings | They stay |
+| Connections through Tor | They end, with an error or an end of the stream |
+| Calls that were waiting | They fail with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`): make them again |
+| Listeners on onion addresses | They go on accepting, without the clients they had. The address answers once it is published again: `Event::Unreachable`, then `Event::Reachable` |
+| Direct connections | They are not affected |
+
+### Bridges
+
+A `Bridge` is parsed from a line of the form Tor gives out. One without a
+transport can be recognized as a relay by how it talks. A pluggable transport
+gives the connection another form.
+
+| Transport | In a bridge line | Provided by | What the network sees | Tested against, in the lab |
+|---|---|---|---|---|
+| None | The address first | The crate | Tor's own protocol | C Tor |
+| obfs4 | `obfs4` | The crate, feature `obfs4`, on by default | Bytes without a pattern | obfs4proxy, as the bridge's side |
+| webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | A visit to a website | The Tor Project's server |
+| meek | `meek_lite` | The crate, feature `meek`, on by default | A visit to a large website, whose servers pass it on | The Tor Project's server |
+| snowflake | `snowflake` | A program: its own client, or lyrebird | A call between browsers | Its own client, broker, volunteer and server |
+| conjure | `conjure` | A program: its own client | | Not tested |
+| Any other pluggable transport | The name it has | A program: its own client | | obfs4proxy, as the client's side |
+| dnstt | It has none | A program the application runs itself, as below | Questions to a DNS resolver | Its own client and server |
+
+What the difference means to an application:
+
+| | Built in | A program |
+|---|---|---|
+| To ship | Nothing | The program, given with `Config::transport` |
+| Strict mode | Works | Refused, as `Exposure::Transport` |
+| Sandboxed session | Works | Refused by `Session::new` |
+| `Config::on_relay_socket` | Sets up its connections | Does not reach them |
+| `Config::without_bridge_lookup` | Binds it | Does not |
+| `Session::check_bridge` | Tries it | Tries it, through the program |
+| At the end of the session | Ends with it | May run on, as `Transport` says |
+
+The crate ships no program and no list of bridges. A `Bridge`'s debug output
+shows only its transport's name, and it has no `Display`: `Bridge::line` returns
+the secret line, for an application that writes it back to where it keeps it.
+
+```rust,no_run
+use underneath::bridge::{Bridge, Transport};
+use underneath::{Config, Session};
+
+fn bridged() -> Result<Session, Box<dyn std::error::Error>> {
+    let bridge: Bridge = "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                          iat-mode=0 \
+                          cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
+        .parse()?;
+    Ok(Session::new(Config::new("myapp").bridge(bridge))?)
+}
+
+fn like_a_website() -> Result<Session, Box<dyn std::error::Error>> {
+    let bridge: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                          url=https://example.com/path"
+        .parse()?;
+    Ok(Session::new(Config::new("myapp").bridge(bridge))?)
+}
+
+fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
+    let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                          url=https://example.com/path"
+        .parse()?;
+    let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
+    Ok(Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?)
+}
+```
+
+#### The transports built in
+
+| | obfs4 | webtunnel | meek |
+|---|---|---|---|
+| The line must have | `cert`, `iat-mode` | `url`, which is `https` | `url`, which is `https` |
+| It may have | | `servername`, `cert` | `front`, `cert` |
+| Has no effect | | | `utls`, which has other clients imitate a browser's TLS |
+| The placeholder for an address | None: the line has the bridge's own | In `2001:db8::/32` | In `192.0.2.0/24` |
+| The name looked up for a placeholder | | That of the `url` | The `front` |
+| The name the connection shows | None | The `servername`, or else that of the `url` | The `front` |
+| Use it | Where the network lets unknown protocols through | Where only the web gets through | Where nothing else works: it is slow, and its operator pays for each byte |
+
+A line that lacks what it must have fails in `Session::new`.
+
+The lookup of a placeholder's server is made with the system's resolver,
+outside Tor, for up to eight seconds, and leads to a public address or to none.
+
+| To | Do this |
+|---|---|
+| Look nothing up for one bridge | Give the server's address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if it has none |
+| Refuse every such lookup | `Config::without_bridge_lookup`: `Session::new` and `check_bridge` then fail for a bridge that needs one, and say so |
+
+Give the address where the resolver's answers are blocked or false, for a server
+on the local network, and in an application that takes the machine's traffic
+into a tunnel of its own or keeps Tor's connections to one interface: the system
+asks by its own ways, which `Config::on_relay_socket` does not set up, and a
+question under way can outlast the session by some seconds.
+
+#### Transports that are programs
+
+`Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)` serves
+the bridges whose lines name `snowflake`. The Tor client starts the program, by
+that absolute path, when such a bridge is needed. A program given for a
+transport that is built in is used in its place.
+
+| The program must | Or else |
+|---|---|
+| Exist, and be a file that only the user or the administrator can change, as must every folder above it. A folder its group can write to, as `/usr/local/bin` is on some systems, is refused | The session does not start, and `check_bridge` fails |
+| Have loopback and `Exposure::Transport` admitted, since the client talks to it there | `Session::new` fails |
+
+| | snowflake | dnstt |
+|---|---|---|
+| Carries Tor | Through the machines of volunteers, so no address of a bridge can be blocked | In questions to a DNS resolver, for a network that lets nothing else out |
+| Who starts the program | The session | The application, which stops it too: it is no pluggable transport |
+| The bridge line | As Tor gives it out, with a placeholder | Without a transport: the loopback address the program listens at, and the fingerprint of the bridge behind dnstt's server |
+| It connects to | A broker, STUN servers and the volunteers, and looks up their names with the system's resolver | The DNS resolver it is given |
+| Not in strict mode, because of | `Exposure::Transport` | `Exposure::Loopback` |
+| Beware | `Config::on_relay_socket` and `Config::without_bridge_lookup` do not reach it | Any program on the machine can use what listens there. It is slow, and with `-udp` in place of `-doh` it can be recognized as a tunnel |
+
+For dnstt, the program and the line that goes with it are:
+
+```text
+dnstt-client -doh https://resolver.example/dns-query -pubkey-file server.pub t.example.com 127.0.0.1:7000
+
+127.0.0.1:7000 4352E58420E68F5E40BF7C74FADDCCD9D1349413
+```
+
+A bridge at a loopback or local network address, and the loopback address a
+transport's program reports for itself, are reached directly, so they are
+`Exposure::Loopback` or `Exposure::LocalNetwork`, and `Session::new` fails if
+the gate refuses them. A bridge the client connects to is reported the first
+time for each address. One that a program connects to is reported as the client
+starts, since the gate cannot see the program's connections.
+
+### Fetching bridges
+
+The Tor Project has a service that knows which bridges work in which country. An
+automatic session asks it by itself, and `Session::fetch_bridges` returns what
+it gives, for an application to show or use. Both need the feature
+`fetch-bridges`, which is on by default.
+
+**The program has one list of these bridges, good for an hour.** Bridges are
+few, a censor who collects them blocks them, and the service gives a network the
+same ones for a day or so, so to ask sooner gains nothing.
+
+| | Is the service asked? | The bridges come from |
+|---|---|---|
+| The first `fetch_bridges` | Yes, once | The answer |
+| A later one within the hour, in any session, whatever the `Request` says | No | The program's list |
+| One after an automatic session has asked by itself | No | The program's list |
+| One after an hour, or after the program was started again | Yes, once | The answer |
+| One after a call that failed | Yes, once | The answer |
+| An automatic session, while another way works | No | |
+| An automatic session, once every other way has failed | Yes, once in a start, even within the hour | The answer |
+| Any of these, once the program has used its allowance up | No | The program's list, however old, or what the session has kept |
+
+The allowance is 10 answers, and one more every five minutes, for all sessions
+of the program together. No ordinary use comes near it. A request that was not
+answered is not counted, so an application can try again on a network that
+blocks the service. List and allowance are in memory alone. A service of the
+application's own, on a private network, has no allowance.
+
+The bridges come in the order to try them in: the transports built in first, and
+one of each of the service's lists in turn. An automatic session tries up to
+four at a time until one works. Those the session could not use are left out,
+as is a line without a fingerprint, which the service gives for a meek bridge in
+some countries. Most of the bridges were given to this network alone: don't
+write them to a log or send them anywhere.
+
+A `bridge::Request` says what to ask, in `fetch_bridges` and in
+`Automatic::fetch_with`:
+
+| `Request` | What it does | Use it |
+|---|---|---|
+| `new()` | Asks for what works in the country the request comes from | By default |
+| `country("de")` | Asks for another country | If the user names one, or is behind a VPN |
+| `defaults()` | Asks for what the service gives where it has no advice. An automatic session does so by itself | After `NoneForCountry` or `CountryUnknown` |
+| `at(addr)` | Connects to the service there, and looks no name up | With `Config::without_bridge_lookup` |
+| `by_meek(bridge)` | Asks through a meek bridge that leads to the service. Call it for several: the first that works is used, and the service is asked openly only if none does | Where the service is blocked, or the request is to be hidden |
+| `never_direct()` | Never asks openly | With `by_meek`, where an open request is dangerous |
+
+The crate has no meek bridge to ask through: the application has it from whoever
+runs it.
+
+`ErrorKind::NoBridges` says why there are none:
+
+| `NotFetched` | What it means | What helps |
+|---|---|---|
+| `Unreachable` | The service was not reached | `by_meek`, or a bridge from the user |
+| `Refused` | It refused the request, or something else answered | Try later |
+| `NoneForCountry` | It has nothing for the country that the session could use | `defaults()` |
+| `CountryUnknown` | It cannot tell the country | `country(…)`, which the user names, or `defaults()` |
+| `TooOften` | The allowance is used up, and the program has no list | Wait: one more request every five minutes |
+
+```rust,no_run
+use underneath::bridge::Request;
+use underneath::{Reach, Session};
+
+/// Finds a bridge that works and has the session use it. Returns whether
+/// there was one.
+async fn found_a_bridge(session: &Session) -> std::io::Result<bool> {
+    for bridge in session.fetch_bridges(&Request::new()).await? {
+        if session.check_bridge(&bridge).await.is_ok() {
+            session.set_reach(Reach::bridges([bridge])).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+```
+
+### Trying a bridge
+
+`session.check_bridge(&bridge).await` connects to a bridge as the session would,
+shakes hands with it, closes the connection, and returns how long that took. The
+bridge need not be one the session is given, and the Tor client is neither
+started nor affected. If it does not work, `ErrorKind::Bridge` says how far it
+came:
+
+| `Stage` | What failed | The likely cause |
+|---|---|---|
+| `Connection` | The connection to the address, or the lookup of the server's name | The bridge is gone or blocked, or there is no network |
+| `Transport` | The transport's handshake, or anything before Tor's with a program | A wrong line, or something on the way interferes |
+| `Handshake` | Tor's handshake | What answered is no Tor relay, or the clock is far ahead |
+| `Identity` | The relay's identity | The fingerprint in the line is another relay's |
+
+Whoever watches the machine's network sees each bridge tried, and many at once
+can stand out to a censor, so try only those the user means to use. A session
+tries at most four at a time. An application with a list starts a trial for each
+and takes the first that works:
+
+```rust,no_run
+use underneath::Session;
+use underneath::bridge::Bridge;
+
+/// Returns the first of `bridges` that works. The trials still under
+/// way then end.
+async fn first_that_works(session: &Session, bridges: Vec<Bridge>) -> Option<Bridge> {
+    let mut trials = tokio::task::JoinSet::new();
+    for bridge in bridges {
+        let session = session.clone();
+        trials.spawn(async move {
+            session.check_bridge(&bridge).await.ok().map(|_| bridge)
+        });
+    }
+    while let Some(tried) = trials.join_next().await {
+        if let Ok(Some(bridge)) = tried {
+            return Some(bridge);
+        }
+    }
+    None
+}
+```
+
 ## Tor's own features
 
 Nothing in this section is needed to use the network. Each feature is
@@ -881,339 +1240,6 @@ optional, for a program that wants more of Tor than private connections.
   client that brings none is still served when nothing else is waiting.
   Anything not set uses the Tor client's default. Defences describe how
   an address is run, not its key, and are not kept with it.
-
-- **How Tor is reached**: `Config::reach` takes a `Reach`, which says what
-  the session tries, in what order:
-
-  | `Reach` | 1st | 2nd | 3rd | 4th |
-  |---|---|---|---|---|
-  | `Reach::direct()`, the default | the relays | | | |
-  | `Reach::bridges([…])` | the bridges | | | |
-  | `Reach::automatic()` | the relays | kept | fetched | |
-  | `Reach::automatic().prefer([…])` | the bridges | the relays | kept | fetched |
-  | `Reach::automatic().never_direct()` | kept | fetched | | |
-  | `Reach::automatic().never_direct().prefer([…])` | the bridges | kept | fetched | |
-
-  "The relays" are those the Tor network's directory lists, reached without
-  a bridge, and "the bridges" are those given, which count as one way: the
-  Tor client goes from one to another by itself. "Fetched" are bridges the
-  Tor Project is asked for, and "kept" are those it gave an earlier time,
-  in the session's state. A way the session does not have is passed over.
-  - **The Tor Project is asked for bridges only when nothing else works**,
-    and once in a start. While any way before works, its service is
-    neither connected to nor looked up. It is not asked without a network,
-    or after a try that showed the machine's clock to be wrong, since no
-    bridge helps with either. If it says that no transport works in the
-    country, the ones it gives by default are asked for. The bridges are
-    tried a few at a time until one works, those of the transports built in
-    first. How often a start is made is the application's to decide: the
-    service gives everyone on the same network the same bridges for a day
-    or so, so to ask it more often gains nothing. A program gets a limited
-    number of answers, as "Bridges can be fetched" below says, which no
-    ordinary use comes near.
-    A session on a private network asks only a service of its own.
-  - **What the session asks can be changed**, with a `bridge::Request` given
-    to `fetch_with`: the country, where the user names one; the address of
-    the service, where its name is not to be looked up; or meek bridges to
-    go through, where the service is blocked or the request is to be
-    hidden. `without_fetching` asks
-    nobody. A session with `never_direct` asks through meek alone, so
-    without such a request it needs bridges to prefer, and `Session::new`
-    fails without either.
-  - **An automatic session begins with the way that worked last**, if it
-    keeps its state and is given the same bridges as then, and tries the
-    others in the order of the table.
-  - **Every start ends.** A way that gets nowhere for 30 seconds, or that
-    has not reached the Tor network after five minutes, is left. When none
-    is left to try, the start fails with `ErrorKind::TorUnreachable`, and so
-    does the connection it was made for. Once a missing network
-    shows, it fails without trying the ways left, since each needs one. The
-    session does not try again by itself: the next call does, from the first
-    way.
-  - **A start cut short is gone on with.** An application may put a shorter
-    timeout around a call: the next call goes on with the way that one was
-    at, and with what it had fetched. Give each at least ten seconds:
-    shorter ones, made far apart, never get beyond the first way.
-  - **What happens is reported**: `Event::Trying` for each way,
-    `Event::NotReached` with a `Blockage` for one that failed, and
-    `Event::Ready` with the way in use, which `Session::way` returns.
-  - **The way can change while the session runs.** `Session::set_reach`
-    says anew how Tor is reached. If the way in use is among those it
-    allows, it returns at once. Otherwise the session leaves its Tor client
-    and starts another, over a way that is allowed, and the call returns
-    when that one has started or no way works, as `Session::start` does.
-    The change goes on if the call is cut short. An automatic session with more than one way does the
-    same by itself, once the way in use has carried nothing for three minutes
-    while connections were tried. Any other goes on with the way it has,
-    and `Event::Offline` reports the outage.
-  - **What a change ends**: the connections through Tor, with an error or an
-    end of the stream, and what was waiting for the client left behind,
-    with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`). Make
-    such a call again. The session, its handles and its onion addresses
-    stay, and direct connections are not affected. A listener goes on
-    accepting, but the clients it had are gone, and the address does not
-    answer until it is published again: `Event::Unreachable` and then
-    `Event::Reachable` report it.
-  - **A session that rules the relays out connects to none.** Its
-    connections to anything but its bridges are refused as they are about to
-    be made, whatever the Tor client asks for. A transport's program makes
-    its own, which the crate does not see, and `Session::check_bridge`
-    connects to the bridge it is given.
-  - **A failed try of the relays shows that the user reached for Tor**, and
-    so does an open request for bridges. In
-    an application whose users may be where that is dangerous, ask before
-    the first start, and use `Reach::bridges` or `never_direct`.
-
-  ```rust,no_run
-  use underneath::bridge::Bridge;
-  use underneath::{Config, Reach, Session};
-
-  /// The user's bridges if they work, and Tor's relays if not, unless the
-  /// user wants no one to see a connection to those.
-  fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
-      let reach = if hidden {
-          Reach::bridges(bridges)
-      } else {
-          Reach::automatic().prefer(bridges).into()
-      };
-      Session::new(Config::new("myapp").reach(reach))
-  }
-  ```
-
-- **Bridges**: `Config::bridge(line.parse()?)`, short for
-  `Config::reach` with `Reach::bridges`, takes a `Bridge` parsed from a
-  Tor bridge line, and the session then reaches the Tor network only
-  through the given bridges, for networks that block the listed relays.
-  A bridge that names a pluggable transport is reached in a form a
-  censor does not recognize.
-
-  | Transport | In a bridge line | Provided by | Tested against, in the lab |
-  |---|---|---|---|
-  | None | The address first | The crate | C Tor |
-  | obfs4 | `obfs4` | The crate, feature `obfs4`, on by default | obfs4proxy, as the bridge's side |
-  | webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | The Tor Project's server |
-  | meek | `meek_lite` | The crate, feature `meek`, on by default | The Tor Project's server |
-  | snowflake | `snowflake` | A program: its own client, or lyrebird | Its own client, broker, volunteer and server |
-  | conjure | `conjure` | A program: its own client | Not tested |
-  | Any other pluggable transport | The name it has | A program: its own client | obfs4proxy, as the client's side |
-  | dnstt | It has none | A program the application runs, which is no pluggable transport: a line without a transport gives the loopback address it listens at | Its own client and server |
-
-  What the difference means to an application:
-
-  | | Built in | A program |
-  |---|---|---|
-  | To ship | Nothing | The program, given with `Config::transport` |
-  | Strict mode | Works | Refused, as `Exposure::Transport` |
-  | Sandboxed session | Works | Refused by `Session::new` |
-  | `Config::on_relay_socket` | Sets up its connections | Does not reach them |
-  | `Config::without_bridge_lookup` | Binds it | Does not |
-  | `Session::check_bridge` | Tries it | Tries it, through the program |
-  | At the end of the session | Ends with it | May run on, as `Transport` says |
-
-  The crate ships no program and no list of bridges.
-
-  - **obfs4 is built in**, behind the feature `obfs4`, which is on by
-    default. A bridge line that names it needs nothing else. The crate
-    connects to the bridge itself, so `Config::on_relay_socket` sets up
-    the connection as it does any other to a relay, and no program is
-    started: it works in a strict session, in a sandboxed one and on a
-    phone. `Session::new` fails for a line without the `cert` and
-    `iat-mode` that obfs4 needs.
-  - **webtunnel is built in** in the same way, behind the feature
-    `webtunnel`, also on by default. Its connection looks like one to a
-    website. A line names the web server in `url=`, and is given out with a
-    placeholder in `2001:db8::/32` for the address. The crate then looks
-    the server's name up with the system's resolver, outside Tor, for up to
-    eight seconds, and connects to a public address it finds, never to one
-    of this machine or its network. Whoever runs or watches the resolver
-    sees the name. So does whoever watches the connection, unless the line
-    has a `servername`, which is then the name it shows. The system asks by
-    its own ways, which `Config::on_relay_socket` does not set up, and a
-    question under way can outlast the session by some seconds. Nothing is
-    looked up if the line has the server's address, as
-    `bridge.with_addr(addr)?` makes it, with the port of the `url`, 443 if
-    it has none. Use it where the answers of the resolver are blocked or
-    false, for a server on the local network, and in an application that
-    takes the machine's traffic into a tunnel of its own or keeps Tor's
-    connections to one interface. `Config::without_bridge_lookup` refuses the
-    lookup: `Session::new` and `check_bridge` then fail for a bridge that
-    needs it, and say so. `Session::new` also fails for a placeholder whose
-    server is not on the Internet. The
-    transport takes the `url`, which must be `https`, and `servername` and
-    `cert` where a line has them.
-  - **meek is built in** in the same way, behind the feature `meek`, also on
-    by default. It carries Tor in the requests of a website's visitor, to a
-    large website's own servers, which pass them on to the bridge: a censor
-    would have to block the website. A line names the bridge's server in
-    `url=` and the website in `front=`, whose name is looked up and shown as
-    webtunnel's is. A placeholder of meek's is in `192.0.2.0/24`. It is
-    slow, and costs whoever runs the bridge for each byte: use it where
-    nothing else works. `utls=` in a line, which has other clients imitate a
-    browser's TLS, is not acted on. `cert=`, as in a webtunnel line, trusts
-    a server by the hash of its certificates.
-  - **Any other transport is a program**:
-    `Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)`
-    serves the bridges whose lines name `snowflake`, and the Tor client
-    starts the program, by that absolute path, when such a bridge is
-    needed. A program given for a transport that is built in is used in
-    its place. lyrebird given for `webtunnel` looks the server's name up
-    itself, whatever address the line has.
-  - **snowflake** carries Tor through the machines of volunteers, so it
-    needs no bridge address that could be blocked, and is what the Tor
-    Project advises first in some countries. Ship lyrebird, or snowflake's own
-    client, and give the line as Tor gives it out, whose address is a
-    placeholder. The program connects to a broker, which finds a volunteer,
-    and to STUN servers, looks up their names with the system's resolver,
-    and exchanges datagrams with the volunteers. It does all of that itself:
-    `Config::on_relay_socket` and `Config::without_bridge_lookup` do not
-    reach it.
-  - **dnstt** carries Tor in questions to a DNS resolver, for a network that
-    lets nothing else out. Its client is no pluggable transport, so the
-    application starts it, and stops it at the end:
-    `dnstt-client -doh https://resolver.example/dns-query -pubkey-file server.pub t.example.com 127.0.0.1:7000`.
-    The bridge is then the address it listens at, with the fingerprint of the
-    bridge behind dnstt's server, in a line without a transport:
-    `127.0.0.1:7000 4352E58420E68F5E40BF7C74FADDCCD9D1349413`. The session
-    connects there as `Exposure::Loopback`, so not in strict mode. Any
-    program on the machine can use what listens at that address. It is slow.
-    With `-udp` in place of `-doh`, whoever watches the network can tell the
-    questions are a tunnel.
-  - When the session starts, or tries a bridge through it, such a
-    program must exist and be a file that only the user or the system
-    administrator can change, and the same must hold for every folder
-    above it. A program in a folder its group can write to, as
-    `/usr/local/bin` is on some systems, is refused, and the session does
-    not start.
-  - A bridge at a loopback or local network address, and the loopback
-    address a transport's program reports for itself, are reached
-    directly, so they are `Exposure::Loopback` or `Exposure::LocalNetwork`.
-    The client reports a bridge it connects to the first time for each
-    address. A bridge that a transport's program connects to is admitted
-    and reported as the client starts, since the gate cannot see the
-    program's connections. A program needs loopback and
-    `Exposure::Transport` admitted, and a bridge needs its zone admitted
-    and, if it names a transport, one that is built in or a `Transport`
-    that serves it: otherwise `Session::new` fails.
-  - A `Bridge`'s debug output shows only its transport's name, and it has
-    no `Display`: `Bridge::line` reveals the secret line, for an
-    application that writes it back to where it keeps it.
-
-  - **Bridges can be fetched** from the Tor Project, whose service knows what
-    works in which country: `session.fetch_bridges(&Request::new()).await`
-    asks it, over a connection of its own outside Tor, and returns those the
-    session can use, of the transports built in and those of its programs,
-    and bridges without one. They come in the order to try them in: the
-    transports built in first, and one of each of the service's lists in
-    turn. If there are none, `ErrorKind::NoBridges` says why. No bridge is
-    tried, and the Tor client is neither started nor needed. This needs the
-    feature `fetch-bridges`, which is on by default. An automatic session
-    does it by itself; do it in an application that shows the user what it
-    found.
-
-    **The program has one list of them, good for an hour.** Every session's
-    call returns that list, whatever it asks for, and connects to nothing.
-    It does so too if an automatic session has asked by itself meanwhile.
-    Bridges are few, a censor who collects them blocks them, and the service
-    gives a network the same ones for a day or so, so to ask sooner gains
-    nothing. The list is kept in memory alone, so an application that is
-    started again asks again. A call that fails lists nothing: the next one
-    asks again, such as with the country the user names.
-
-    Only an automatic session with nothing else left asks before the hour is
-    over. For that and for calls together, a program gets 10 answers, and one
-    more every five minutes; a request that was not answered does not count.
-    Beyond that, the list it has is used, however old, and without one a call
-    fails with `NotFetched::TooOften`. A service of the application's own, on
-    a private network, is not counted.
-
-    `Request::by_meek` takes a meek bridge that leads to the service, and
-    can be called for several, since such bridges are blocked and replaced:
-    the request goes through the first that works, and openly only if none
-    does. The crate ships none, and the application has them from whoever
-    runs them. A line without a fingerprint, which the service gives for a
-    meek bridge in some countries, is left out.
-
-    ```rust,no_run
-    use underneath::bridge::Request;
-    use underneath::{Reach, Session};
-
-    /// Finds a bridge that works and has the session use it. Returns whether
-    /// there was one.
-    async fn found_a_bridge(session: &Session) -> std::io::Result<bool> {
-        for bridge in session.fetch_bridges(&Request::new()).await? {
-            if session.check_bridge(&bridge).await.is_ok() {
-                session.set_reach(Reach::bridges([bridge])).await?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    ```
-
-  - **A bridge can be tried** before it is used:
-    `session.check_bridge(&bridge).await` connects to it as the session
-    would, shakes hands with it, closes the connection, and returns how
-    long that took. If the bridge does not work, `ErrorKind::Bridge` says
-    at which `bridge::Stage`: the connection, the transport's handshake,
-    Tor's handshake, or the identity, when another relay answers. The
-    bridge need not be one the session is given, and the Tor client is
-    neither started nor affected. Whoever watches the machine's network
-    sees each bridge tried, and many tried at once can stand out to a
-    censor, so try only those the user means to use. The crate tries by
-    itself only those an automatic session fetched, and at most four at a time in one session, so an
-    application with a list starts a trial for each and takes the first that
-    works:
-
-    ```rust,no_run
-    use underneath::Session;
-    use underneath::bridge::Bridge;
-
-    /// Returns the first of `bridges` that works. The trials still under
-    /// way then end.
-    async fn first_that_works(session: &Session, bridges: Vec<Bridge>) -> Option<Bridge> {
-        let mut trials = tokio::task::JoinSet::new();
-        for bridge in bridges {
-            let session = session.clone();
-            trials.spawn(async move {
-                session.check_bridge(&bridge).await.ok().map(|_| bridge)
-            });
-        }
-        while let Some(tried) = trials.join_next().await {
-            if let Ok(Some(bridge)) = tried {
-                return Some(bridge);
-            }
-        }
-        None
-    }
-    ```
-
-  ```rust,no_run
-  use underneath::bridge::{Bridge, Transport};
-  use underneath::{Config, Session};
-
-  fn bridged() -> Result<Session, Box<dyn std::error::Error>> {
-      let bridge: Bridge = "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-                            iat-mode=0 \
-                            cert=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNA"
-          .parse()?;
-      Ok(Session::new(Config::new("myapp").bridge(bridge))?)
-  }
-
-  fn like_a_website() -> Result<Session, Box<dyn std::error::Error>> {
-      let bridge: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-                            url=https://example.com/path"
-          .parse()?;
-      Ok(Session::new(Config::new("myapp").bridge(bridge))?)
-  }
-
-  fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
-      let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-                            url=https://example.com/path"
-          .parse()?;
-      let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
-      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?)
-  }
-  ```
 
 - **Paths separated by host**: on a handle without an isolation key, the
   connections to each host go through the Tor network on paths of their

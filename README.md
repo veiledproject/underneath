@@ -142,7 +142,7 @@ server could without Tor; use TLS for anything that should stay private.
   as programs. A session uses the bridges it is given alone, or goes by
   whatever way works, and can ask the Tor Project for bridges when nothing
   else does. A bridge can be tried before it is used. The guide lists
-  [each transport and what it needs](docs/GUIDE.md#tors-own-features).
+  [each transport and what it needs](docs/GUIDE.md#bridges).
 - **Warm starts**: a sealed state lets the next run connect sooner, and is
   kept current while a service runs for months.
 - **The exposure gate**: each kind of exposure is reported, can be refused
@@ -172,7 +172,7 @@ command that runs `onion_client` against it.
 ## Documentation
 
 - [The guide](docs/GUIDE.md) covers usage, the guarantees, configuration,
-  Tor's own features and the limitations.
+  reaching the Tor network, Tor's own features and the limitations.
 - **Using a coding agent?** Add
   [one line to your project's instructions](docs/GUIDE.md#with-a-coding-agent),
   so that it reads the [Underneath skill](skills/underneath/SKILL.md)

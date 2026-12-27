@@ -17,48 +17,44 @@ use crate::bridge::Bridge;
 /// | [`Reach::automatic().never_direct()`](Automatic::never_direct) | kept | fetched | | |
 /// | [`Reach::automatic().never_direct().prefer([…])`](Automatic::never_direct) | the bridges | kept | fetched | |
 ///
-/// "The relays" are those the Tor network's directory lists, reached without
-/// a bridge: [`Way::Relays`]. "The bridges" are those given:
-/// [`Way::Bridges`]. "Fetched" are bridges the Tor Project is asked for
-/// ([`Way::Fetched`]), and "kept" are those it gave an earlier time
-/// ([`Way::Kept`]).
+/// | Way | [`Way`] | What it is |
+/// |---|---|---|
+/// | the relays | [`Way::Relays`] | Those the Tor network's directory lists, without a bridge |
+/// | the bridges | [`Way::Bridges`] | Those given. They are one way: the Tor client goes from one to another by itself |
+/// | kept | [`Way::Kept`] | Bridges the Tor Project gave an earlier time |
+/// | fetched | [`Way::Fetched`] | Bridges the Tor Project is asked for now |
 ///
-/// - **The Tor Project is asked only when nothing else works**: every way
-///   before it has been tried and failed, on a machine that has a network
-///   and a clock that is right. It is asked once in a start, and how often to
-///   start is the application's to decide, but a program gets 10 answers, and
-///   one more every five minutes, for all its sessions together. Beyond that,
-///   a start goes on with the bridges it was given before. The bridges are
-///   tried a few at a time until one works, those of the transports built in
-///   first.
-///   `without_fetching` rules it out, as does a session that refuses the
-///   lookup of the service's name
-///   ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)).
-///   It needs the feature `fetch-bridges`, which is on by default.
-/// - **The bridges given are one way**, not several. The Tor client chooses
-///   among them, and goes to another when one fails.
-/// - **An automatic session begins with the way that worked last**, if it
-///   keeps its state ([`Keep`](crate::Keep)) and is given the same bridges
-///   as then, and goes on in the order of the table.
-/// - **A way that gets nowhere for 30 seconds is left**, and so is one that
-///   has not reached the Tor network after five minutes.
-/// - **When every way has failed, so does the start**, and the connection it
-///   was made for, with
-///   [`ErrorKind::TorUnreachable`](crate::ErrorKind::TorUnreachable) and
-///   what is wrong in its message. Once a missing network shows, it fails
-///   without trying the ways left, since every way needs one. The next call
-///   begins again with the first way: when to make it is the application's
-///   to decide.
-/// - **A start that is cut short**, as by a timeout around it, is gone on
-///   with by the next, on the way it was at. Give each at least ten seconds:
-///   shorter ones, made far apart, never get beyond the first way.
-/// - **A way that fails in a running session is tried on**, and
-///   [`Event::Offline`](crate::Event::Offline) reports it. An automatic
-///   session with another way leaves it after three minutes, unless the
-///   machine has no network at the time, and goes on as a start does:
-///   every stream ends, and listeners on onion addresses go on, as with
-///   [`Session::set_reach`](crate::Session::set_reach), which changes the
-///   way at any time.
+/// A way the session does not have is passed over. An automatic session that
+/// keeps its state ([`Keep`](crate::Keep)) begins with the way that worked
+/// last, if it is given the same bridges as then, and goes on in the order of
+/// the table.
+///
+/// # How a start goes
+///
+/// | What happens | What the session does |
+/// |---|---|
+/// | A way gets nowhere for 30 seconds, or has not reached the Tor network after five minutes | Leaves it for the next |
+/// | The machine has no network | Ends the start, since every way needs one |
+/// | The machine's clock proves wrong | Tries the other ways, but asks for no bridges |
+/// | No way is left | Ends the start, and the connection it was made for, with [`ErrorKind::TorUnreachable`](crate::ErrorKind::TorUnreachable). The next call begins again with the first way |
+/// | The start is cut short, as by a timeout around it | Goes on with the same way at the next call. Give each at least ten seconds: shorter ones, made far apart, never get beyond the first way |
+/// | The way in use fails in a running session | Tries it on, and reports [`Event::Offline`](crate::Event::Offline). An automatic session with another way leaves it after three minutes, unless the machine has no network, and goes on as after [`Session::set_reach`](crate::Session::set_reach) |
+///
+/// # When the Tor Project is asked for bridges
+///
+/// Only by an automatic session, once in a start, when every way before has
+/// been tried and failed. The bridges it gives are tried a few at a time until
+/// one works, those of the transports built in first. A program gets 10
+/// answers, and one more every five minutes, for all its sessions together:
+/// beyond that, a start goes on with the bridges it was given before.
+///
+/// It is never asked with `without_fetching`, without the feature
+/// `fetch-bridges`, which is on by default, or by a session that refuses the
+/// lookup of the service's name
+/// ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup))
+/// and has no address for it.
+///
+/// # When the session is ready
 ///
 /// Except for the automatic ways, a session is ready once it can build
 /// circuits, which with a kept state can be before it has connected to any

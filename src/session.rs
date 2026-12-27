@@ -1629,11 +1629,14 @@ impl Session {
     /// Returns bridges the Tor Project gives, in the order to try them in,
     /// having asked it once if the program has no fresh list of them.
     ///
-    /// The list is the program's: every session of it returns the same one for
-    /// an hour, whatever the `request` says, and so it does if an automatic
-    /// session ([`Reach::automatic`]) has asked by itself meanwhile. A
-    /// request that fails lists nothing, so the next call asks again. The
-    /// list is kept in memory alone.
+    /// | Call | Is the service asked? |
+    /// |---|---|
+    /// | The first | Yes |
+    /// | A later one within the hour, in any session, whatever the `request` | No: it returns the program's list |
+    /// | One within the hour after an automatic session ([`Reach::automatic`]) has asked by itself | No: it returns the program's list |
+    /// | One after an hour, or after a call that failed | Yes |
+    ///
+    /// The list is kept in memory alone.
     ///
     /// Bridges are few, a censor who collects them blocks them, and the
     /// service gives everyone on the same network the same ones for a day or

@@ -228,9 +228,9 @@ impl From<BridgeError> for std::io::Error {
 /// connections to bridges that name one of its transports.
 ///
 /// A bridge of a transport built in, which are obfs4, webtunnel and meek,
-/// needs no program. One given for it all the same is used in place of the one built
-/// in. The guide's section on Tor's own features lists each transport, and
-/// what a program does not have that one built in does.
+/// needs no program. One given for it all the same is used in place of the one
+/// built in. The guide's section on bridges lists each transport, and what a
+/// program does not have that one built in does.
 ///
 /// The program makes its own connections to the network, outside the
 /// crate's connections to relays and outside the exposure gate's view. It

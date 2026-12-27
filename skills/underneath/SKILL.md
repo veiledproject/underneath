@@ -325,7 +325,8 @@ The same documents online describe the latest development version:
 | How is a session configured? | [Configuration](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#configuration) |
 | What does an error mean? | [Errors](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#errors) |
 | How are paths, exits and observers controlled? | [Advanced use](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#advanced-use) |
-| How do onion addresses, client keys and bridges work? | [Tor's own features](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#tors-own-features) |
+| How does it reach Tor where that is blocked? How do bridges work? | [Reaching the Tor network](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#reaching-the-tor-network) |
+| How do onion addresses and client keys work? | [Tor's own features](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#tors-own-features) |
 | What does it not protect against? | [Limitations](https://github.com/veiledproject/underneath/blob/main/docs/GUIDE.md#limitations) |
 | Is there a complete program? | [fetch_https](https://github.com/veiledproject/underneath/blob/main/examples/fetch_https.rs), [onion_server](https://github.com/veiledproject/underneath/blob/main/examples/onion_server.rs) |
 
