@@ -1,0 +1,550 @@
+//! Bridges asked for from the Tor Project.
+//!
+//! The Tor Project gives bridges to those who cannot reach its network
+//! without one, by a web service called Moat. A session asks it once for
+//! each call, over a connection of its own outside Tor, as it connects to a
+//! relay. What comes back is outside data: its length is bounded before it
+//! is read, and each line in it is judged as one a user types in.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use underneath_transports::Service;
+
+use crate::bridge::Bridge;
+use crate::direct::ConnectRelay;
+use crate::error::{Error, ErrorKind};
+
+/// Where the service is.
+const SERVICE: &str = "https://bridges.torproject.org/moat/circumvention/";
+
+/// How long one request may take, from the lookup of the service's name to
+/// the end of its answer.
+const ASKING: Duration = Duration::from_secs(30);
+
+/// The most bytes of an answer. The longest known has a few thousand.
+const LONGEST_ANSWER: usize = 64 * 1024;
+
+/// The most bridges taken from an answer.
+pub(crate) const MOST_OFFERS: usize = 32;
+
+/// What to ask the Tor Project for, given to
+/// [`Session::fetch_bridges`](crate::Session::fetch_bridges) or to
+/// [`Automatic::fetch_with`](crate::Automatic::fetch_with).
+///
+/// By default the service is asked openly for what works in the country the
+/// request comes from, which it finds from the address it sees.
+///
+/// # Examples
+///
+/// ```
+/// use underneath::bridge::Request;
+///
+/// // The user says where they are.
+/// let request = Request::new().country("de");
+/// # let _ = request;
+/// ```
+#[derive(Clone, Default)]
+pub struct Request {
+    country: Option<String>,
+    defaults: bool,
+    at: Option<SocketAddr>,
+    meek: Option<Bridge>,
+    never_direct: bool,
+    /// Another service than the Tor Project's, with the certificate of the
+    /// authority that vouches for it.
+    #[cfg(feature = "private-network")]
+    service: Option<(String, Vec<u8>)>,
+}
+
+impl Request {
+    /// Returns a request for what works where the request comes from.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks for what works in `country`, a code of two letters as ISO 3166-1
+    /// has it, such as `de`.
+    ///
+    /// Use it when the user says where they are: the service cannot always
+    /// find it, and finds the wrong one behind a VPN. Any other text fails
+    /// with [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig)
+    /// when the request is used.
+    #[must_use]
+    pub fn country(mut self, country: impl Into<String>) -> Self {
+        self.country = Some(country.into());
+        self
+    }
+
+    /// Asks for what the service gives where it has no advice for the
+    /// country, or does not know which one it is.
+    #[must_use]
+    pub fn defaults(mut self) -> Self {
+        self.defaults = true;
+        self
+    }
+
+    /// Connects to the service at `addr`, and looks nothing up.
+    ///
+    /// Otherwise the system's resolver is asked for the service's name,
+    /// `bridges.torproject.org`, outside Tor, which
+    /// [`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)
+    /// refuses. The service is known by its certificate in both cases.
+    #[must_use]
+    pub fn at(mut self, addr: SocketAddr) -> Self {
+        self.at = Some(addr);
+        self
+    }
+
+    /// Asks through `bridge`, a meek bridge that leads to the service in
+    /// place of a relay, if the service cannot be reached openly.
+    ///
+    /// Whoever watches the network then sees a connection to the website the
+    /// line gives as `front`. The request is encrypted for the service
+    /// inside it. Such a line begins with `meek_lite` and needs the feature
+    /// `meek`. The crate has none: they belong to whoever pays for them, and
+    /// change. The line's fingerprint is that of no relay here, and is not
+    /// looked at.
+    #[must_use]
+    pub fn by_meek(mut self, bridge: Bridge) -> Self {
+        self.meek = Some(bridge);
+        self
+    }
+
+    /// Never asks openly, only as [`Request::by_meek`] says.
+    ///
+    /// A connection to the service shows whoever watches the network that
+    /// the user looks for a bridge.
+    #[must_use]
+    pub fn never_direct(mut self) -> Self {
+        self.never_direct = true;
+        self
+    }
+
+    /// Asks the service at `url` in place of the Tor Project's, for a
+    /// private network. `authority` is the certificate, in DER, of the
+    /// authority that vouches for it.
+    #[cfg(feature = "private-network")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "private-network")))]
+    #[must_use]
+    pub fn service(mut self, url: impl Into<String>, authority: impl Into<Vec<u8>>) -> Self {
+        self.service = Some((url.into(), authority.into()));
+        self
+    }
+
+    /// Returns whether the request is made to another service than the Tor
+    /// Project's.
+    #[cfg(feature = "private-network")]
+    pub(crate) fn is_of_a_private_network(&self) -> bool {
+        self.service.is_some()
+    }
+
+    /// Fails if nobody could make the request.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if let Some(country) = &self.country
+            && !(country.len() == 2 && country.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        {
+            return Err(Error::invalid_config(
+                "the country to ask for bridges in is not a code of two letters",
+            ));
+        }
+        if let Some(at) = self.at
+            && (at.port() == 0 || !crate::net::zone::is_destination(at.ip()))
+        {
+            return Err(Error::invalid_config(
+                "the address of the service that gives bridges is none to connect to",
+            ));
+        }
+        if let Some(bridge) = &self.meek
+            && crate::arti::by_meek(bridge).is_none()
+        {
+            return Err(Error::invalid_config(
+                "the bridge to ask for bridges through is not one the meek built in can use",
+            ));
+        }
+        self.reached(self.defaults).map(|_| ())
+    }
+
+    /// Fails if a session that looks a server's name up as `lookup` says has
+    /// no way to the service.
+    pub(crate) fn check_lookup(&self, lookup: bool) -> Result<(), Error> {
+        let by_meek = self.meek.as_ref().and_then(crate::arti::by_meek);
+        if by_meek.is_some_and(|looked_up| lookup || !looked_up) {
+            return Ok(());
+        }
+        if self.never_direct {
+            return Err(Error::invalid_config(
+                "a request for bridges that is never made openly has no meek bridge to go through",
+            ));
+        }
+        if !lookup && self.at.is_none() {
+            return Err(Error::invalid_config(
+                "asking for bridges needs the lookup of the service's name, which the session \
+                 refuses: give its address with Request::at",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the service, for the country or by default.
+    #[cfg_attr(
+        not(feature = "private-network"),
+        expect(
+            clippy::unused_self,
+            reason = "another service is asked on a private network"
+        )
+    )]
+    fn reached(&self, defaults: bool) -> Result<Service, Error> {
+        let (base, authority) = (SERVICE, None::<&[u8]>);
+        #[cfg(feature = "private-network")]
+        let (base, authority) = match &self.service {
+            Some((url, authority)) => (url.as_str(), Some(authority.as_slice())),
+            None => (base, authority),
+        };
+        let asked = if defaults { "defaults" } else { "settings" };
+        let service = Service::new(&format!("{base}{asked}")).ok_or_else(|| {
+            Error::invalid_config("the service that gives bridges has no https address")
+        })?;
+        Ok(match authority {
+            Some(authority) => service.trusting(authority),
+            None => service,
+        })
+    }
+
+    /// Asks for bridges of `transports`, over connections made by `connect`.
+    pub(crate) async fn ask(
+        &self,
+        transports: &[&str],
+        connect: Arc<dyn ConnectRelay>,
+    ) -> Result<Answer, Error> {
+        let service = self.reached(self.defaults)?;
+        let mut body = serde_json::Map::new();
+        if let Some(country) = &self.country {
+            body.insert("country".to_owned(), country.to_ascii_lowercase().into());
+        }
+        body.insert("transports".to_owned(), transports.into());
+        let body = Value::Object(body).to_string();
+        let mut failed = None;
+        for meek in [false, true] {
+            if (!meek && self.never_direct) || (meek && self.meek.is_none()) {
+                continue;
+            }
+            let asking = self.post(&service, meek, body.as_bytes(), &connect);
+            let asked = crate::runtime::on_own(tokio::time::timeout(ASKING, Box::pin(asking)))
+                .await
+                .map_err(|error| Error::io(ErrorKind::Failed, error))?
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+            match asked {
+                Ok((200, answer)) => return Answer::read(&answer),
+                // Something on the way may have answered in its place, though
+                // none that has its certificate.
+                Ok(_) => return Err(refused("the service did not answer the request")),
+                Err(error) => failed = Some(error),
+            }
+        }
+        Err(Error::io(
+            ErrorKind::NoBridges(NotFetched::Unreachable),
+            failed.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()),
+        ))
+    }
+
+    async fn post(
+        &self,
+        service: &Service,
+        meek: bool,
+        body: &[u8],
+        connect: &Arc<dyn ConnectRelay>,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        if meek && let Some(bridge) = &self.meek {
+            let stream = crate::arti::through(bridge, Arc::clone(connect)).await?;
+            return service.post(stream, body, LONGEST_ANSWER).await;
+        }
+        let (host, port) = service.server();
+        let addresses = match self.at {
+            Some(at) => vec![at],
+            None => connect.find(host, port).await?,
+        };
+        let stream = crate::direct::first(&**connect, &addresses, &OnceLock::new()).await?;
+        service.post(stream, body, LONGEST_ANSWER).await
+    }
+}
+
+impl std::fmt::Debug for Request {
+    /// Shows the country and how the service is asked, and no address.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("country", &self.country)
+            .field("defaults", &self.defaults)
+            .field("never_direct", &self.never_direct)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the Tor Project answered, returned by
+/// [`Session::fetch_bridges`](crate::Session::fetch_bridges).
+#[derive(Clone, Debug)]
+pub struct Answer {
+    offers: Vec<Offer>,
+    needed: bool,
+    country: Option<String>,
+}
+
+impl Answer {
+    /// Returns the bridges, the most useful transport for the country first.
+    ///
+    /// Those the session could not use are left out: one of a transport it
+    /// lacks, or at an address it does not connect to. None of them has been
+    /// tried.
+    pub fn offers(&self) -> &[Offer] {
+        &self.offers
+    }
+
+    /// Returns whether a bridge is needed in the country, as far as the
+    /// service knows. If not, there are no offers.
+    pub fn is_needed(&self) -> bool {
+        self.needed
+    }
+
+    /// Returns the code of the country the answer is for, in lowercase, if
+    /// the service says.
+    pub fn country(&self) -> Option<&str> {
+        self.country.as_deref()
+    }
+
+    /// Leaves out the bridges `usable` refuses.
+    pub(crate) fn retain(&mut self, usable: impl Fn(&Bridge) -> bool) {
+        self.offers.retain(|offer| usable(&offer.bridge));
+    }
+
+    /// Returns the bridges alone.
+    pub(crate) fn into_bridges(self) -> Vec<Bridge> {
+        self.offers.into_iter().map(|offer| offer.bridge).collect()
+    }
+
+    /// Reads the service's answer.
+    fn read(answer: &[u8]) -> Result<Self, Error> {
+        let unread = || refused("the service's answer is not one it should give");
+        let answer: Value = serde_json::from_slice(answer).map_err(|_| unread())?;
+        if let Some(errors) = answer.get("errors") {
+            let code = errors.get(0).and_then(|error| error.get("code")?.as_u64());
+            return Err(match code {
+                Some(404) => Error::new(ErrorKind::NoBridges(NotFetched::NoneForCountry)),
+                Some(406) => Error::new(ErrorKind::NoBridges(NotFetched::CountryUnknown)),
+                _ => refused("the service refused the request"),
+            });
+        }
+        let settings = answer
+            .get("settings")
+            .and_then(Value::as_array)
+            .ok_or_else(unread)?;
+        let mut offers = Vec::new();
+        for setting in settings {
+            let Some(bridges) = setting.get("bridges") else {
+                continue;
+            };
+            // Anything but the list Tor Browser ships is for this user.
+            let public = bridges.get("source").and_then(Value::as_str) == Some("builtin");
+            let lines = bridges.get("bridge_strings").and_then(Value::as_array);
+            for line in lines.into_iter().flatten() {
+                if offers.len() == MOST_OFFERS {
+                    break;
+                }
+                if let Some(bridge) = line.as_str().and_then(|line| line.parse().ok())
+                    && !offers.iter().any(|offer: &Offer| offer.bridge == bridge)
+                {
+                    offers.push(Offer { bridge, public });
+                }
+            }
+        }
+        let country = answer
+            .get("country")
+            .and_then(Value::as_str)
+            .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
+            .map(str::to_ascii_lowercase);
+        Ok(Self {
+            offers,
+            needed: !settings.is_empty(),
+            country,
+        })
+    }
+}
+
+/// A bridge the Tor Project gave, in an [`Answer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    bridge: Bridge,
+    public: bool,
+}
+
+impl Offer {
+    /// Returns the bridge.
+    pub fn bridge(&self) -> &Bridge {
+        &self.bridge
+    }
+
+    /// Returns whether the bridge is one everybody is given.
+    ///
+    /// Any other was given to this user, and is for no one else: it is blocked
+    /// once a censor learns of it. Don't pass it on, show it in a log or send
+    /// it anywhere.
+    pub fn is_public(&self) -> bool {
+        self.public
+    }
+}
+
+/// Why no bridges were fetched, in
+/// [`ErrorKind::NoBridges`](crate::ErrorKind::NoBridges).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NotFetched {
+    /// The service was not reached. It may be blocked: ask through meek
+    /// ([`Request::by_meek`]), or ask the user for a bridge.
+    Unreachable,
+    /// The service refused the request, or answered with what is not an
+    /// answer.
+    Refused,
+    /// The service has nothing for the country among the transports the
+    /// session has. [`Request::defaults`] may get some that work.
+    NoneForCountry,
+    /// The service does not know which country the request came from. Ask the
+    /// user, and give it with [`Request::country`], or use
+    /// [`Request::defaults`].
+    CountryUnknown,
+}
+
+impl NotFetched {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Unreachable => "the service that gives bridges was not reached",
+            Self::Refused => "the service that gives bridges refused the request",
+            Self::NoneForCountry => "there are no bridges for the country the session could use",
+            Self::CountryUnknown => "the country to ask for bridges in is not known",
+        }
+    }
+
+    pub(crate) fn io_kind(self) -> std::io::ErrorKind {
+        match self {
+            Self::Unreachable => std::io::ErrorKind::HostUnreachable,
+            Self::Refused => std::io::ErrorKind::ConnectionRefused,
+            Self::NoneForCountry | Self::CountryUnknown => std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
+fn refused(why: &'static str) -> Error {
+    Error::io(
+        ErrorKind::NoBridges(NotFetched::Refused),
+        std::io::Error::new(std::io::ErrorKind::InvalidData, why),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str =
+        "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 cert=a iat-mode=0";
+    const TWO: &str = "192.0.2.8:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+
+    fn kind(answer: &str) -> ErrorKind {
+        Answer::read(answer.as_bytes()).unwrap_err().kind()
+    }
+
+    #[test]
+    fn an_answer_is_read_in_the_services_order() {
+        let answer = format!(
+            r#"{{"settings": [
+                {{"bridges": {{"type": "obfs4", "source": "bridgedb", "bridge_strings":
+                    ["{ONE}", "obfs4 x.x.x.x:x", 7, "{ONE}"]}}}},
+                {{"other": 1}},
+                {{"bridges": {{"type": "", "source": "builtin", "bridge_strings": ["{TWO}"]}}}}
+            ], "country": "DE"}}"#
+        );
+        let answer = Answer::read(answer.as_bytes()).unwrap();
+        let read: Vec<_> = answer
+            .offers()
+            .iter()
+            .map(|offer| (offer.bridge().line(), offer.is_public()))
+            .collect();
+        let [one, two] = [ONE, TWO].map(|line| line.parse::<Bridge>().unwrap());
+        assert_eq!(read, [(one.line(), false), (two.line(), true)]);
+        assert!(answer.is_needed());
+        assert_eq!(answer.country(), Some("de"));
+        let none = Answer::read(br#"{"settings": [], "country": "se"}"#).unwrap();
+        assert!(!none.is_needed() && none.offers().is_empty());
+        // The debug output shows no bridge.
+        assert!(!format!("{answer:?}").contains("192.0.2"));
+    }
+
+    #[test]
+    fn an_error_says_which_it_is_and_another_answer_is_refused() {
+        let error = |code: u32| format!(r#"{{"errors": [{{"code": {code}, "detail": "x"}}]}}"#);
+        let no = ErrorKind::NoBridges;
+        assert_eq!(kind(&error(400)), no(NotFetched::Refused));
+        assert_eq!(kind(&error(404)), no(NotFetched::NoneForCountry));
+        assert_eq!(kind(&error(406)), no(NotFetched::CountryUnknown));
+        let deep = "[".repeat(50_000);
+        for other in [
+            "",
+            "[]",
+            "{}",
+            "<html>",
+            r#"{"settings": 1}"#,
+            r#"{"errors": 1}"#,
+            &deep,
+        ] {
+            assert_eq!(kind(other), no(NotFetched::Refused), "{other:.20}");
+        }
+    }
+
+    #[test]
+    fn no_more_bridges_are_taken_than_a_session_needs() {
+        let lines: Vec<String> = (0..200)
+            .map(|port| {
+                format!(
+                    "\"192.0.2.8:{} 4352E58420E68F5E40BF7C74FADDCCD9D1349413\"",
+                    port + 1
+                )
+            })
+            .collect();
+        let answer = format!(
+            r#"{{"settings": [{{"bridges": {{"bridge_strings": [{}]}}}}]}}"#,
+            lines.join(",")
+        );
+        let answer = Answer::read(answer.as_bytes()).unwrap();
+        assert_eq!(answer.offers().len(), MOST_OFFERS);
+        assert_eq!(answer.country(), None);
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_made_is_refused_before_it_is() {
+        assert!(Request::new().check().is_ok());
+        assert!(Request::new().country("de").check().is_ok());
+        for country in ["", "deu", "d1", "é"] {
+            assert!(
+                Request::new().country(country).check().is_err(),
+                "{country}"
+            );
+        }
+        // The lookup of the service's name is refused as a bridge's is.
+        assert!(Request::new().check_lookup(false).is_err());
+        let at = |at: &str| Request::new().at(at.parse().unwrap());
+        assert!(at("192.0.2.1:443").check_lookup(false).is_ok());
+        assert!(at("192.0.2.1:0").check().is_err());
+        assert!(at("0.0.0.0:443").check().is_err());
+        assert!(Request::new().never_direct().check_lookup(true).is_err());
+        let obfs4 = Request::new().by_meek(ONE.parse().unwrap());
+        assert!(obfs4.check().is_err());
+        #[cfg(feature = "meek")]
+        {
+            let line = "meek_lite 192.0.2.20:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                        url=https://a.example.net/ front=b.example.net";
+            let meek = Request::new().by_meek(line.parse().unwrap()).never_direct();
+            assert!(meek.check().is_ok() && meek.check_lookup(true).is_ok());
+            assert!(meek.check_lookup(false).is_err());
+        }
+    }
+}

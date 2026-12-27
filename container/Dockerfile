@@ -1,9 +1,15 @@
-# The server of webtunnel bridges, which no distribution's release packages:
-# the Tor Project's own, built from the source of its release. Go checks the
-# source against the public database of checksums.
-FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS webtunnel
+# The servers of webtunnel and meek bridges, and both ends of dnstt, which no
+# distribution's release packages: their projects' own, built from the source
+# of their releases. Go checks the source against the public database of
+# checksums.
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS servers
 RUN CGO_ENABLED=0 go install -trimpath \
-    gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/main/server@v0.0.7
+    gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/main/server@v0.0.7 \
+ && CGO_ENABLED=0 go install -trimpath \
+    git.torproject.org/pluggable-transports/meek.git/meek-server@v0.38.0 \
+ && CGO_ENABLED=0 go install -trimpath \
+    www.bamsoftware.com/git/dnstt.git/dnstt-client@v1.20260501.0 \
+    www.bamsoftware.com/git/dnstt.git/dnstt-server@v1.20260501.0
 
 # The official Rust image for the release that rust-toolchain.toml names,
 # pinned by digest because a tag can be moved. An image of another release
@@ -18,7 +24,7 @@ FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a
 # - obfs4proxy, the obfs4 transport on both ends of the lab's bridge;
 # - iproute2, which gives the lab's nodes their addresses on the loopback
 #   interface, since the container has no other network;
-# - nginx, the web server in front of the lab's webtunnel bridge;
+# - nginx, the web server in front of the lab's webtunnel and meek bridges;
 # - socat, the server the lab's exits connect to;
 # - dnsmasq, the resolver of the lab's exits, which knows one name.
 #
@@ -35,4 +41,5 @@ RUN apt-get update \
 # rust-toolchain.toml asks for these components. Without them, rustup tries
 # to download them on the first cargo call, which fails with no network.
 RUN rustup component add clippy rustfmt
-COPY --from=webtunnel /go/bin/server /usr/local/bin/webtunnel-server
+COPY --from=servers /go/bin/server /usr/local/bin/webtunnel-server
+COPY --from=servers /go/bin/meek-server /go/bin/dnstt-client /go/bin/dnstt-server /usr/local/bin/

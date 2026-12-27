@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use underneath::bridge::{Bridge, Stage, Transport};
+use underneath::bridge::{Bridge, NotFetched, Request, Stage, Transport};
 use underneath::names::{Source, lookup, lookup_addr};
 use underneath::net::{TcpListener, TcpStream};
 use underneath::onion::{ClientKey, Defences, OnionKey};
@@ -200,6 +200,125 @@ async fn webtunnel_named(description: &Path, destination: &str) {
     assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
 }
 
+/// Returns a request to the lab's service that gives bridges, which answers
+/// as `manner` says.
+fn service(description: &Path, manner: &str) -> Request {
+    let authority = std::fs::read(description.join("web/authority.der")).expect("the authority");
+    let port = network::service().port();
+    let url = format!("https://{}:{port}/{manner}/", network::SERVICE_NAME);
+    Request::new().service(url, authority)
+}
+
+/// Asks for bridges in each manner, in a session that never starts, and
+/// finds the one that works among them.
+async fn fetch(description: &Path) {
+    let session = Session::new(on_network(description).sandboxed()).expect("a session");
+    let some = service(description, "some").country("DE");
+    let answer = session.fetch_bridges(&some).await.expect("bridges");
+    assert_eq!(answer.country(), Some("de"));
+    let mut worked = Vec::new();
+    for offer in answer.offers() {
+        assert!(!offer.is_public());
+        worked.push(session.check_bridge(offer.bridge()).await.is_ok());
+    }
+    assert_eq!(worked, [false, true]);
+    let unneeded = service(description, "unneeded");
+    let answer = session.fetch_bridges(&unneeded).await.expect("an answer");
+    assert!(!answer.is_needed() && answer.offers().is_empty());
+    let none = service(description, "none");
+    let error = session.fetch_bridges(&none).await.expect_err("no bridges");
+    let kind = |error: &std::io::Error| Error::of(error).map(Error::kind);
+    let expected = ErrorKind::NoBridges(NotFetched::NoneForCountry);
+    assert_eq!(kind(&error), Some(expected));
+    let defaults = session.fetch_bridges(&none.defaults()).await;
+    assert_eq!(defaults.expect("bridges").offers().len(), 2);
+    // An authority of the web's does not vouch for the lab's service.
+    let stranger = service(description, "some").service(
+        format!(
+            "https://{}:{}/some/",
+            network::SERVICE_NAME,
+            network::service().port()
+        ),
+        b"no certificate".as_slice(),
+    );
+    let error = session
+        .fetch_bridges(&stranger)
+        .await
+        .expect_err("a stranger");
+    let expected = ErrorKind::NoBridges(NotFetched::Unreachable);
+    assert_eq!(kind(&error), Some(expected));
+    assert!(!session.is_started());
+}
+
+/// Asks for bridges at an address that is given, in a session that looks no
+/// name up.
+async fn fetch_at(description: &Path) {
+    let config = on_network(description).without_bridge_lookup();
+    let session = Session::new(config).expect("a session");
+    let request = service(description, "some");
+    let error = session.fetch_bridges(&request).await.expect_err("a lookup");
+    let kind = Error::of(&error).map(Error::kind);
+    assert_eq!(kind, Some(ErrorKind::InvalidConfig));
+    let request = request.at(network::service());
+    let answer = session.fetch_bridges(&request).await.expect("bridges");
+    assert_eq!(answer.offers().len(), 2);
+}
+
+/// Returns `config` with every connection to a relay refused, as where they
+/// are blocked.
+fn without_relays(config: Config) -> Config {
+    let relays = network::relays();
+    config.on_relay_socket(move |_, relay| {
+        if relays.contains(&relay.addr()) {
+            return Err(std::io::Error::other("blocked"));
+        }
+        Ok(())
+    })
+}
+
+/// Asks for bridges once the relays have failed, and starts by the one that
+/// works; begins with it the next time, and does not ask again.
+async fn reach_fetches(description: &Path, destination: &str) {
+    let config = || {
+        // Nothing works in the country, so the defaults are asked for.
+        let reach = Reach::automatic().fetch_with(service(description, "blocked"));
+        without_relays(on_network(description).reach(reach))
+    };
+    let (relays, kept, fetched) = (Way::Relays, Way::Kept, Way::Fetched);
+    let started = Instant::now();
+    let first = a_run_of(config(), destination).await;
+    eprintln!(
+        "figure: by a bridge asked for after {:?}",
+        started.elapsed()
+    );
+    let went = [
+        (relays, "tried"),
+        (relays, "left"),
+        (fetched, "tried"),
+        (fetched, "used"),
+    ];
+    assert_eq!(ways(&first), went);
+    let second = a_run_of(config(), destination).await;
+    assert_eq!(ways(&second), [(kept, "tried"), (kept, "used")]);
+    assert!(from_kept_state(&second), "{second:?}");
+}
+
+/// Asks for bridges through meek, and connects to nothing that is known to
+/// lead to Tor or to give bridges.
+async fn reach_fetches_hidden(description: &Path, destination: &str) {
+    let reflector = bridge(description, "reflector");
+    let request = service(description, "some").by_meek(reflector);
+    let reach = Reach::automatic().never_direct().fetch_with(request);
+    let events = a_run_of(on_network(description).reach(reach), destination).await;
+    let fetched = Way::Fetched;
+    assert_eq!(ways(&events), [(fetched, "tried"), (fetched, "used")]);
+    // Without a bridge to go through, no session is made.
+    let openly = service(description, "some");
+    let reach = Reach::automatic().never_direct().fetch_with(openly);
+    let refused = Session::new(on_network(description).reach(reach));
+    assert!(refused.is_err());
+}
+
 /// Returns the lab's bridge at a port where nothing listens.
 fn closed_bridge(description: &Path) -> Bridge {
     let bridge = bridge(description, "bridge");
@@ -229,7 +348,8 @@ fn ways(events: &[Event]) -> Vec<(Way, &'static str)> {
 async fn reach_falls_back(description: &Path, destination: &str) {
     let config = || {
         let closed = closed_bridge(description);
-        on_network(description).reach(Reach::automatic().prefer([closed]))
+        let reach = Reach::automatic().prefer([closed]);
+        on_network(description).reach(reach.fetch_with(service(description, "some")))
     };
     let (bridges, relays) = (Way::Bridges, Way::Relays);
     let first = a_run_of(config(), destination).await;
@@ -638,6 +758,24 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "webtunnel-named" => webtunnel_named(description, &destination).await,
+        "meek" => {
+            let given = bridge(description, "bridge-meek");
+            let config = on_network(description).sandboxed().bridge(given.clone());
+            let session = Session::new(config).expect("a session");
+            session.check_bridge(&given).await.expect("a bridge");
+            let elsewhere = given.line().replace("/bridge/", "/elsewhere/");
+            assert_eq!(failing(&session, &elsewhere).await, Stage::Transport);
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "dnstt" => {
+            let config = on_network(description).bridge(bridge(description, "bridge-dnstt"));
+            let session = Session::new(config).expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "fetch" => fetch(description).await,
+        "fetch-at" => fetch_at(description).await,
+        "reach-fetches" => reach_fetches(description, &destination).await,
+        "reach-fetches-hidden" => reach_fetches_hidden(description, &destination).await,
         "reach-falls-back" => reach_falls_back(description, &destination).await,
         "reach-prefers" => {
             let reach = Reach::automatic().prefer([bridge(description, "bridge")]);
@@ -1580,20 +1718,85 @@ fn a_webtunnel_bridge_is_reached_by_the_transport_built_in() {
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn only_the_name_of_a_bridges_server_is_looked_up_outside_tor() {
-    proved(
-        "webtunnel-named",
-        &HashSet::from([network::webtunnel_bridge()]),
-        &Allowed {
-            resolver: Some(network::system_resolver()),
-            ..keeping_its_state()
-        },
-    );
-    assert_eq!(
-        network::network().names_asked(),
-        [NO_NAME, network::WEB_NAME].map(str::to_owned).into()
-    );
+    let web = HashSet::from([network::webtunnel_bridge()]);
+    proved_to_look_up("webtunnel-named", &web, &[NO_NAME, network::WEB_NAME]);
 }
 
+/// Asserts what [`proved`] does of scenario `name`, and that it had the
+/// system look up `names` and no other.
+fn proved_to_look_up(name: &str, reached: &HashSet<SocketAddr>, names: &[&str]) {
+    let before = network::network().names_asked().len();
+    let allowed = Allowed {
+        resolver: Some(network::system_resolver()),
+        ..keeping_its_state()
+    };
+    proved(name, reached, &allowed);
+    let asked: HashSet<String> = network::network().names_asked().drain(before..).collect();
+    assert_eq!(asked, names.iter().map(|&name| name.to_owned()).collect());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_meek_bridge_is_reached_by_the_transport_built_in() {
+    let web = HashSet::from([network::webtunnel_bridge()]);
+    proved_to_look_up("meek", &web, &[network::WEB_NAME]);
+}
+
+/// The bridge is where the client of dnstt listens, which the application
+/// runs: the session connects to that address of the machine and no other.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridge_behind_dnstt_is_reached_at_its_clients_address() {
+    let allowed = Allowed {
+        connections: &[network::DNSTT],
+        ..keeping_its_state()
+    };
+    proved("dnstt", &HashSet::from([network::DNSTT]), &allowed);
+}
+
+/// Returns the bridges the service gives: where the first would be, and the
+/// one that works.
+fn given() -> [SocketAddr; 2] {
+    let works = network::obfs4_bridge();
+    [SocketAddr::new(works.ip(), 9), works]
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn bridges_are_fetched_and_tried_without_a_client() {
+    let mut reached = HashSet::from(given());
+    reached.insert(network::service());
+    proved_to_look_up("fetch", &reached, &[network::SERVICE_NAME]);
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn bridges_are_fetched_at_an_address_without_a_lookup() {
+    let service = HashSet::from([network::service()]);
+    proved("fetch-at", &service, &keeping_its_state());
+}
+
+/// The service is asked twice, for the country and by default, in two runs.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_whose_ways_all_fail_fetches_bridges_once() {
+    let mut reached = HashSet::from(given());
+    reached.insert(network::service());
+    proved_to_look_up("reach-fetches", &reached, &[network::SERVICE_NAME]);
+    let asked = ["settings", "defaults"].map(|what| format!("POST /blocked/{what} HTTP/1.1"));
+    assert_eq!(network::network().requests("blocked"), asked);
+}
+
+/// Neither a relay nor the service is connected to.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_that_hides_fetches_bridges_through_meek() {
+    let mut reached = HashSet::from(given());
+    reached.insert(network::webtunnel_bridge());
+    proved_to_look_up("reach-fetches-hidden", &reached, &[network::WEB_NAME]);
+}
+
+/// Bridges are not asked for either, since the relays work.
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn a_reach_that_prefers_a_bridge_falls_back_to_the_relays() {

@@ -392,10 +392,31 @@ const CALLING: &[Calling] = &[
               is given and reaches nothing itself",
     },
     Calling {
-        file: "crates/underneath-transports/src/webtunnel/tests.rs",
+        file: "crates/underneath-transports/src/meek.rs",
+        calls: &[(".connect", 1)],
+        why: "the same, for meek",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/https.rs",
+        calls: &[(".connect", 1), (".accept", 0)],
+        why: "the same, for the request to the service that gives bridges; in its tests, the \
+              tests' own web server",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/site.rs",
         calls: &[(".accept", 1)],
         why: "tokio-rustls's `TlsAcceptor::accept`, the tests' own web server over a stream in \
               memory",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/webtunnel/tests.rs",
+        calls: &[(".accept", 1)],
+        why: "the tests' own web server, from `site.rs`",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/meek/tests.rs",
+        calls: &[(".accept", 1)],
+        why: "the tests' own web server, from `site.rs`",
     },
     Calling {
         file: "src/arti/trial.rs",

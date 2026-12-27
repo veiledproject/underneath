@@ -12,16 +12,13 @@ use std::fmt::Write as _;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-};
+use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+use crate::web::{Address, configuration, escaped, failed, roots, unanswered};
 
 #[cfg(test)]
 #[expect(
@@ -68,21 +65,18 @@ impl Bridge {
             }
         }
         let url = url.ok_or("a webtunnel bridge line has no url")?;
-        let (host, port, path) =
-            split(url).ok_or("the url of a webtunnel bridge line is not an https address")?;
+        let Address { host, port, path } = Address::read(url)
+            .ok_or("the url of a webtunnel bridge line is not an https address")?;
         let server = (host.to_owned(), port);
         let host = server_name.unwrap_or(host);
         let name = ServerName::try_from(host)
             .map_err(|_| "the server's name in a webtunnel bridge line is not one")?
             .to_owned();
-        let pinned = match cert {
-            None => None,
-            Some(cert) => Some(
-                cert.strip_suffix('=')
-                    .and_then(crate::base64::decode)
-                    .ok_or("the cert of a webtunnel bridge line cannot be read")?,
-            ),
-        };
+        let pinned = cert
+            .map(|cert| {
+                crate::web::pinned(cert).ok_or("the cert of a webtunnel bridge line cannot be read")
+            })
+            .transpose()?;
         let host = match &name {
             ServerName::IpAddress(rustls::pki_types::IpAddr::V6(_)) => format!("[{host}]"),
             _ => host.to_owned(),
@@ -104,61 +98,6 @@ impl Bridge {
     }
 }
 
-/// Splits an `https` address into the host, without the brackets of an IPv6
-/// address, the port, and the path: what follows it is not part of the
-/// request. Returns `None` for any other text.
-fn split(url: &str) -> Option<(&str, u16, &str)> {
-    // Every character is a visible one, so nothing can end a line of the
-    // request.
-    if !url.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return None;
-    }
-    let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let rest = rest.split(['?', '#']).next()?;
-    let (authority, path) = match rest.find('/') {
-        Some(place) => rest.split_at_checked(place)?,
-        None => (rest, "/"),
-    };
-    let (host, after) = match authority.strip_prefix('[') {
-        Some(inside) => inside.split_once(']')?,
-        None => authority.split_at_checked(authority.find(':').unwrap_or(authority.len()))?,
-    };
-    let port = if after.is_empty() {
-        443
-    } else {
-        after.strip_prefix(':')?.parse().ok()?
-    };
-    (!host.is_empty()).then_some((host, port, path))
-}
-
-/// Returns `path` with each character escaped that may not stand in a path
-/// as it is, or `None` if it holds a `%` that begins no escape. The Tor
-/// Project's client does the same, and the server compares the path as it is
-/// sent.
-fn escaped(path: &str) -> Option<String> {
-    let mut sent = String::with_capacity(path.len());
-    let mut rest = path.chars();
-    while let Some(next) = rest.next() {
-        match next {
-            '%' => {
-                let digits = rest.as_str().get(..2)?;
-                if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-                    return None;
-                }
-                sent.push(next);
-            }
-            '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => {
-                write!(sent, "%{:02X}", u32::from(next)).ok()?;
-            }
-            _ => sent.push(next),
-        }
-    }
-    Some(sent)
-}
-
 /// Makes the handshakes with `bridge` over `stream`: TLS, whose
 /// certificates the web's authorities vouch for unless the line pins them,
 /// and the request to switch.
@@ -166,8 +105,7 @@ pub(super) async fn shake_hands<S>(bridge: Bridge, stream: S) -> Result<TlsStrea
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    shake_hands_trusting(bridge, roots, stream).await
+    shake_hands_trusting(bridge, roots(), stream).await
 }
 
 async fn shake_hands_trusting<S>(
@@ -244,143 +182,6 @@ fn switched(answer: &[u8]) -> bool {
         }
     }
     connection && upgrade
-}
-
-/// Returns the configuration of TLS, which trusts `roots`, or the
-/// certificates `pinned` alone.
-fn configuration(pinned: Option<[u8; 32]>, roots: RootCertStore) -> Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier: Arc<dyn ServerCertVerifier> = match pinned {
-        Some(hash) => Arc::new(Pinned {
-            hash,
-            provider: Arc::clone(&provider),
-        }),
-        None => WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-            .build()
-            .map_err(Error::other)?,
-    };
-    Ok(ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
-}
-
-/// Accepts the certificates whose hash a bridge line gives, and no other.
-/// That the server holds the first one's key is checked as always.
-#[derive(Debug)]
-struct Pinned {
-    hash: [u8; 32],
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if hash_of(end_entity, intermediates) == self.hash {
-            return Ok(ServerCertVerified::assertion());
-        }
-        Err(CertificateError::ApplicationVerificationFailure.into())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signed: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls12_signature(message, cert, signed, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signed: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls13_signature(message, cert, signed, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// Returns the hash that stands for a server's certificates: the SHA-256
-/// hash of the first and, for each that follows, the hash of the one so far
-/// with the hash of that certificate after it.
-fn hash_of(end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> [u8; 32] {
-    let mut so_far = sha256(&[end_entity]);
-    for certificate in intermediates {
-        so_far = sha256(&[&so_far, &sha256(&[certificate])]);
-    }
-    so_far
-}
-
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    for part in parts {
-        context.update(part);
-    }
-    let mut hash = [0; 32];
-    // The hash is as long, so all of it is taken.
-    for (byte, place) in context.finish().as_ref().iter().zip(&mut hash) {
-        *place = *byte;
-    }
-    hash
-}
-
-/// Returns the error for a handshake that failed with `error`. An error of
-/// TLS can hold the server's name, which is a secret of the line, so what
-/// it says is replaced.
-fn failed(error: Error) -> Error {
-    if matches!(
-        error.kind(),
-        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-    ) {
-        return unanswered();
-    }
-    let Some(tls) = error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<rustls::Error>())
-    else {
-        return error;
-    };
-    let says = match tls {
-        rustls::Error::InvalidCertificate(
-            CertificateError::Expired
-            | CertificateError::ExpiredContext { .. }
-            | CertificateError::NotValidYet
-            | CertificateError::NotValidYetContext { .. },
-        ) => {
-            "the certificate of the bridge's server is not valid at this time: it may have \
-             expired, or this machine's clock may be wrong"
-        }
-        rustls::Error::InvalidCertificate(_) => {
-            "the certificate of the bridge's server is not the one its line asks for"
-        }
-        _ => "the bridge's server did not complete the TLS handshake",
-    };
-    Error::new(ErrorKind::InvalidData, says)
-}
-
-/// The error for a server that ends the connection without an answer.
-fn unanswered() -> Error {
-    Error::new(
-        ErrorKind::ConnectionRefused,
-        "the bridge's server ended the connection without an answer",
-    )
 }
 
 /// The error for a server that answers as a website does: the path is not

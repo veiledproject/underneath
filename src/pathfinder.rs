@@ -76,6 +76,8 @@ pub(crate) struct Pathfinder {
     used: Duration,
     /// How long it may get nowhere.
     patience: Duration,
+    /// Whether the clock was found to be wrong on a way left before.
+    skewed: bool,
     /// When it was last looked at, which the caller sets.
     pub(crate) looked: Option<std::time::Instant>,
 }
@@ -96,6 +98,7 @@ impl Pathfinder {
             idle: Duration::ZERO,
             used: Duration::ZERO,
             patience: PATIENCE,
+            skewed: false,
             looked: None,
         })
     }
@@ -166,7 +169,15 @@ impl Pathfinder {
             self.at = 0;
             return false;
         }
+        self.skewed |= why == Blockage::ClockSkewed;
         self.at = (self.at + 1) % self.ways.len();
+        // Bridges are few, and none helps against a wrong clock.
+        if self.skewed && self.way() == Way::Fetched {
+            self.at = 0;
+        }
+        if self.at == 0 {
+            self.skewed = false;
+        }
         self.at != 0
     }
 
@@ -224,19 +235,39 @@ mod tests {
 
     #[test]
     fn each_mode_has_its_ways_in_order() {
+        use Way::{Bridges, Fetched, Kept, Relays};
         let automatic = |never_direct| Mode::Automatic { never_direct };
-        for (mode, bridges, ways) in [
-            (Mode::Direct, false, &[Way::Relays][..]),
-            (Mode::Direct, true, &[Way::Relays]),
-            (Mode::Bridges, true, &[Way::Bridges]),
-            (Mode::Bridges, false, &[]),
-            (automatic(false), false, &[Way::Relays]),
-            (automatic(false), true, &[Way::Bridges, Way::Relays]),
-            (automatic(true), true, &[Way::Bridges]),
-            (automatic(true), false, &[]),
+        for (mode, ways) in [
+            (Mode::Direct, &[Relays][..]),
+            (Mode::Bridges, &[Bridges]),
+            (automatic(false), &[Bridges, Relays, Kept, Fetched]),
+            (automatic(true), &[Bridges, Kept, Fetched]),
         ] {
-            assert_eq!(mode.ways(bridges), ways, "{mode:?} {bridges}");
+            assert_eq!(mode.ways(true, true, true), ways, "{mode:?}");
+            // Without one, the others stay in their order.
+            let without = |left: Way| -> Vec<Way> {
+                ways.iter().copied().filter(|way| *way != left).collect()
+            };
+            assert_eq!(mode.ways(false, true, true), without(Bridges));
+            assert_eq!(mode.ways(true, false, true), without(Kept));
+            assert_eq!(mode.ways(true, true, false), without(Fetched));
         }
+    }
+
+    #[test]
+    fn no_bridge_is_asked_for_with_a_wrong_clock_or_without_a_network() {
+        let ways = vec![Way::Relays, Way::Kept, Way::Fetched];
+        let mut finder = Pathfinder::new(ways, None).unwrap();
+        for _ in 0..2 {
+            assert!(finder.leave(Blockage::ClockSkewed));
+            assert_eq!(finder.way(), Way::Kept);
+            assert!(!finder.leave(Blockage::TorUnreachable));
+            assert_eq!(finder.way(), Way::Relays);
+        }
+        assert!(finder.leave(Blockage::Filtered));
+        assert!(!finder.leave(Blockage::NoNetwork));
+        assert!(finder.leave(Blockage::Filtered) && finder.leave(Blockage::Filtered));
+        assert_eq!(finder.way(), Way::Fetched);
     }
 
     #[test]
@@ -249,8 +280,8 @@ mod tests {
             },
             Mode::Automatic { never_direct: true },
         ] {
-            let ways = mode.ways(true);
-            for last in [None, Some(Way::Relays), Some(Way::Bridges)] {
+            let ways = mode.ways(true, true, true);
+            for last in [None, Some(Way::Relays), Some(Way::Bridges), Some(Way::Kept)] {
                 let mut finder = Pathfinder::new(ways.clone(), last).unwrap();
                 for _ in 0..10 {
                     let mut seen = Vec::new();

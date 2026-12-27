@@ -118,8 +118,8 @@ Tasks:
                   any leak outside Tor (needs Docker and the network); with a name,
                   only the scenarios whose names hold it
   lab [name]      Run the crate on a private Tor network of its own, in its container:
-                  bridges, obfs4, webtunnel, onion services with their defences and
-                  proof of work, each traced for leaks (needs Docker; no network once
+                  bridges and how they are found, obfs4, webtunnel, meek, onion services
+                  with their defences and proof of work, each traced for leaks (needs Docker; no network once
                   its image is built); with a name, only the scenarios whose names hold it
 ";
 

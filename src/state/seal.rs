@@ -62,6 +62,8 @@ pub(crate) enum Kind {
     OnionKey,
     /// The way to the Tor network that worked last.
     Way,
+    /// The bridges the Tor Project gave, and when.
+    Given,
 }
 
 impl Kind {
@@ -73,6 +75,7 @@ impl Kind {
             Self::Vanguards => 4,
             Self::OnionKey => 5,
             Self::Way => 6,
+            Self::Given => 7,
         }
     }
 
@@ -84,6 +87,7 @@ impl Kind {
             4 => Self::Vanguards,
             5 => Self::OnionKey,
             6 => Self::Way,
+            7 => Self::Given,
             _ => return None,
         })
     }

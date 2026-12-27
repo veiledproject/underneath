@@ -159,28 +159,8 @@ impl Carried {
                 let connect = Arc::clone(&self.connect);
                 let at = Arc::new(OnceLock::new());
                 let reached = Arc::clone(&at);
-                let server = to_look_up(bridge, &client);
-                let future = async move {
-                    let connected = async {
-                        let stream = if let Some((host, port)) = server {
-                            let addresses = addresses(&*connect, &host, port).await?;
-                            crate::direct::first(&*connect, &addresses, &reached).await?
-                        } else {
-                            let _ = reached.set(bridge);
-                            connect.connect(bridge).await?
-                        };
-                        // Each write is sent at once. Its length and the
-                        // pause after it are part of the disguise, and the
-                        // system would otherwise join small ones. It fails
-                        // only for a connection that has ended, which the
-                        // handshake finds.
-                        let _ = stream.set_nodelay(true);
-                        Ok(stream)
-                    };
-                    client.carry(connected).await
-                };
                 self.stage = Stage::Connecting(Connecting {
-                    future: Mutex::new(Box::pin(future)),
+                    future: Mutex::new(Box::pin(reach(client, bridge, connect, reached))),
                     at,
                 });
             }
@@ -255,18 +235,50 @@ impl Carried {
     }
 }
 
-/// Returns whether `address`, of a bridge's line, is a placeholder: one in
-/// the block for documentation, where no server is. webtunnel's lines are
-/// given out with such an address, made up for the bridge.
-pub(super) fn is_placeholder(address: SocketAddr) -> bool {
-    matches!(address.ip(), IpAddr::V6(v6) if v6.segments().starts_with(&[0x2001, 0xdb8]))
+/// Connects to `bridge`, the address of the line `client` is made of, or to
+/// the server the line names, and returns the stream the transport carries.
+/// The address connected to is noted in `reached`, and connected to again
+/// where the transport takes more than one connection.
+pub(super) async fn reach(
+    client: Client,
+    bridge: SocketAddr,
+    connect: Arc<dyn ConnectRelay>,
+    reached: Arc<OnceLock<SocketAddr>>,
+) -> std::io::Result<Stream> {
+    let server = to_look_up(bridge, &client);
+    let connected = move || {
+        let (server, connect, reached) =
+            (server.clone(), Arc::clone(&connect), Arc::clone(&reached));
+        async move {
+            let stream = match (reached.get(), server) {
+                (None, Some((host, port))) => {
+                    let addresses = addresses(&*connect, &host, port).await?;
+                    crate::direct::first(&*connect, &addresses, &reached).await?
+                }
+                (known, _) => {
+                    let at = known.copied().unwrap_or(bridge);
+                    let _ = reached.set(at);
+                    connect.connect(at).await?
+                }
+            };
+            // Each write is sent at once. Its length and the pause after it
+            // are part of the disguise, and the system would otherwise join
+            // small ones. It fails only for a connection that has ended,
+            // which the handshake finds.
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
+    };
+    client.carry(connected).await
 }
 
 /// Returns the server to look for in place of `bridge`, the address of the
 /// line, if that is a placeholder and the line names a server.
 fn to_look_up(bridge: SocketAddr, client: &Client) -> Option<(String, u16)> {
     let (host, port) = client.server()?;
-    is_placeholder(bridge).then(|| (host.to_owned(), port))
+    client
+        .is_placeholder(bridge.ip())
+        .then(|| (host.to_owned(), port))
 }
 
 /// Returns the addresses of a bridge's server: `host` itself if it is one,
@@ -486,7 +498,7 @@ mod tests {
                 connected.iter().map(|each| each.parse().unwrap()).collect();
             assert_eq!(*crate::locked(&asked.connected), connected, "{url}");
             // An address found by a lookup is told once it has answered.
-            assert_eq!(told, (!is_placeholder(at)).then_some(at), "{url}");
+            assert_eq!(told, at.is_ipv4().then_some(at), "{url}");
         }
     }
 

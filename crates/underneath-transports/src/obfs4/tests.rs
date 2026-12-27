@@ -255,6 +255,14 @@ async fn a_bridge_that_does_not_know_the_client_refuses_it() {
     answering.await.unwrap();
 }
 
+/// Makes the handshake over `stream`, the one connection there is, and
+/// returns why it failed.
+async fn refused(client: crate::Client, stream: tokio::io::DuplexStream) -> Error {
+    let stream = Mutex::new(Some(stream));
+    let connect = move || std::future::ready(Ok(stream.lock().unwrap().take().unwrap()));
+    client.carry(connect).await.unwrap_err()
+}
+
 /// A bridge that answers with nothing is waited for no longer than the
 /// limit, and one that answers with anything else no further than it.
 #[tokio::test(start_paused = true)]
@@ -266,11 +274,11 @@ async fn a_handshake_ends_whatever_the_bridge_does() {
             .unwrap()
     };
     let (near, _far) = duplex(1 << 16);
-    let error = client().carry(async { Ok(near) }).await.unwrap_err();
+    let error = refused(client(), near).await;
     assert_eq!(error.kind(), ErrorKind::TimedOut);
     let (near, mut far) = duplex(1 << 16);
     far.write_all(&vec![0x5a; 20_000]).await.unwrap();
-    let error = client().carry(async { Ok(near) }).await.unwrap_err();
+    let error = refused(client(), near).await;
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
 

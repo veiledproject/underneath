@@ -31,6 +31,17 @@ follows Underneath's pin, as the guide's Building section says.
   stay. An automatic session with more than one way goes to another by
   itself when the one in use has carried nothing for three minutes.
 - `ErrorKind::WayChanged`, for what waited on the way that was left.
+- The meek pluggable transport is built in, behind the feature `meek`, which
+  is on by default. It serves the bridge lines that begin with `meek_lite`.
+- `Session::fetch_bridges`, and `Session::blocking_fetch_bridges`: ask the Tor
+  Project for bridges that suit the user's country, as a `bridge::Request`
+  says. `bridge::Answer` and `bridge::Offer` are what it gives, and
+  `ErrorKind::NoBridges` says why there are none. They are behind the feature
+  `fetch-bridges`, which is on by default.
+- An automatic session asks for bridges by itself when nothing else works,
+  once a day at most, tries them, and keeps them for its next runs.
+  `fetch_with` changes what it asks, and `without_fetching` has it ask
+  nobody. The session's ways are then `Way::Kept` and `Way::Fetched`.
 
 ### Changed
 

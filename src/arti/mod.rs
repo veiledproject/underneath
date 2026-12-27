@@ -1539,7 +1539,7 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<bo
     // The server is then looked for by the host the line names. A name that
     // is no public one would be asked of the local network for nothing, and
     // an address there is the application's to give, through the gate.
-    if !built_in::is_placeholder(bridge.addr()) {
+    if !client.is_placeholder(bridge.addr().ip()) {
         return Some(Ok(false));
     }
     let Some((host, _)) = client.server() else {
@@ -1568,7 +1568,38 @@ pub(crate) fn address_for_placeholder(bridge: &crate::bridge::Bridge) -> Option<
     let client = transport.client(target.settings()).ok()?;
     let (host, port) = client.server()?;
     let address = host.parse::<IpAddr>().ok()?;
-    built_in::is_placeholder(bridge.addr()).then(|| SocketAddr::new(address, port))
+    client
+        .is_placeholder(bridge.addr().ip())
+        .then(|| SocketAddr::new(address, port))
+}
+
+/// Returns whether `bridge` goes by the meek built in and, if it does,
+/// whether the name of its server has to be looked up.
+#[cfg(feature = "fetch-bridges")]
+pub(crate) fn by_meek(bridge: &crate::bridge::Bridge) -> Option<bool> {
+    // Named here alone: without the feature there is no such transport.
+    let meek = bridge.transport().is_some_and(|name| name == "meek_lite");
+    check_built_in(bridge).filter(|_| meek)?.ok()
+}
+
+/// Connects through `bridge`, of a transport built in, to what is behind it.
+#[cfg(feature = "fetch-bridges")]
+pub(crate) async fn through(
+    bridge: &crate::bridge::Bridge,
+    connect: Arc<dyn ConnectRelay>,
+) -> std::io::Result<underneath_transports::Stream> {
+    use arti_client::config::{ChannelMethod, HasChanMethod as _};
+    let none = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let transport = bridge
+        .transport()
+        .and_then(underneath_transports::Transport::named)
+        .ok_or_else(none)?;
+    let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().map_err(|_| none())?;
+    let ChannelMethod::Pluggable(target) = read.chan_method() else {
+        return Err(none());
+    };
+    let client = transport.client(target.settings()).map_err(|_| none())?;
+    built_in::reach(client, bridge.addr(), connect, Arc::default()).await
 }
 
 /// Returns whether `host` is a public address, or a name that the public

@@ -276,9 +276,11 @@ transports, and, behind a feature, `private_network`. Behind these types:
 
 - **Reaching Tor is the one thing done without it.** The Tor client
   connects to its relays, or to the bridges the session is given, directly:
-  there is no way through Tor yet. The name of a webtunnel bridge's own
-  server is looked up in the same way, with the system's resolver, when the
-  bridge's line has no address for it. These connections and that lookup
+  there is no way through Tor yet. The name of a webtunnel or meek bridge's
+  own server is looked up in the same way, with the system's resolver, when
+  the bridge's line has no address for it. A session that may fetch bridges
+  asks the Tor Project's service for them in the same way, once nothing else
+  works or the application says so. These connections and lookups
   carry nothing of the application's: what it connects to, looks up or
   sends waits until there is a way through Tor, and fails if there is none.
   They are no exposures, so strict mode does not refuse them. What they show,
@@ -287,9 +289,12 @@ transports, and, behind a feature, `private_network`. Behind these types:
   | Step | Who sees it | What they learn | To avoid it |
   |---|---|---|---|
   | A connection to a relay | Whoever watches the machine's network | That it uses Tor: the relays are listed publicly | Use a bridge |
-  | A connection to a bridge | The same | The bridge's address. Without a transport it can be recognized as Tor's, and with obfs4 or webtunnel it is made to look like something else | |
+  | A connection to a bridge | The same | The bridge's address. Without a transport it can be recognized as Tor's, and with obfs4, webtunnel or meek it is made to look like something else | |
   | The TLS handshake with a webtunnel bridge | The same | The web server's name, or the `servername` of the line in its place | A line with a `servername` |
-  | The lookup of a webtunnel bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Config::without_bridge_lookup` to rule the lookup out |
+  | The TLS handshake with a meek bridge | The same | The name of the website in front of it, the line's `front` | |
+  | The lookup of a webtunnel or meek bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Config::without_bridge_lookup` to rule the lookup out |
+  | A request for bridges | Whoever watches the machine's network, and whoever runs the resolver | That it asks the Tor Project for bridges: the name of the service | `Request::by_meek` with `never_direct`; `without_fetching` to make none |
+  | The same | The Tor Project's service, or the website in front of meek | The machine's address. The service also learns the country, if the application gives it, and which transports the session has | The same |
 
   The relay or bridge connected to learns the machine's address, and nothing
   of what is done through it. A transport's program makes connections and
@@ -880,17 +885,35 @@ optional, for a program that wants more of Tor than private connections.
 - **How Tor is reached**: `Config::reach` takes a `Reach`, which says what
   the session tries, in what order:
 
-  | `Reach` | 1st | 2nd |
-  |---|---|---|
-  | `Reach::direct()`, the default | the relays | |
-  | `Reach::bridges([…])` | the bridges | |
-  | `Reach::automatic()` | the relays | |
-  | `Reach::automatic().prefer([…])` | the bridges | the relays |
-  | `Reach::automatic().never_direct().prefer([…])` | the bridges | |
+  | `Reach` | 1st | 2nd | 3rd | 4th |
+  |---|---|---|---|---|
+  | `Reach::direct()`, the default | the relays | | | |
+  | `Reach::bridges([…])` | the bridges | | | |
+  | `Reach::automatic()` | the relays | kept | fetched | |
+  | `Reach::automatic().prefer([…])` | the bridges | the relays | kept | fetched |
+  | `Reach::automatic().never_direct()` | kept | fetched | | |
+  | `Reach::automatic().never_direct().prefer([…])` | the bridges | kept | fetched | |
 
   "The relays" are those the Tor network's directory lists, reached without
   a bridge, and "the bridges" are those given, which count as one way: the
-  Tor client goes from one to another by itself.
+  Tor client goes from one to another by itself. "Fetched" are bridges the
+  Tor Project is asked for, and "kept" are those it gave an earlier time,
+  in the session's state. A way the session does not have is passed over.
+  - **The Tor Project is asked for bridges only when nothing else works**,
+    and once a day at most. While any way before works, its service is
+    neither connected to nor looked up. It is not asked without a network,
+    or after a try that showed the machine's clock to be wrong, since no
+    bridge helps with either. If it says that no transport works in the
+    country, the ones it gives by default are asked for. The bridges are
+    tried in its order, two at a time and eight at most, until one works.
+    A session on a private network asks only a service of its own.
+  - **What the session asks can be changed**, with a `bridge::Request` given
+    to `fetch_with`: the country, where the user names one; the address of
+    the service, where its name is not to be looked up; or a meek bridge to
+    go through, where the service is blocked. `without_fetching` asks
+    nobody. A session with `never_direct` asks through meek alone, so
+    without such a request it needs bridges to prefer, and `Session::new`
+    fails without either.
   - **An automatic session begins with the way that worked last**, if it
     keeps its state and is given the same bridges as then, and tries the
     others in the order of the table.
@@ -929,7 +952,8 @@ optional, for a program that wants more of Tor than private connections.
     be made, whatever the Tor client asks for. A transport's program makes
     its own, which the crate does not see, and `Session::check_bridge`
     connects to the bridge it is given.
-  - **A failed try of the relays shows that the user reached for Tor.** In
+  - **A failed try of the relays shows that the user reached for Tor**, and
+    so does an open request for bridges. In
     an application whose users may be where that is dangerous, ask before
     the first start, and use `Reach::bridges` or `never_direct`.
 
@@ -961,11 +985,11 @@ optional, for a program that wants more of Tor than private connections.
   | None | The address first | The crate | C Tor |
   | obfs4 | `obfs4` | The crate, feature `obfs4`, on by default | obfs4proxy, as the bridge's side |
   | webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | The Tor Project's server |
+  | meek | `meek_lite` | The crate, feature `meek`, on by default | The Tor Project's server |
   | snowflake | `snowflake` | A program: lyrebird | Not tested |
-  | meek | `meek_lite` | A program: lyrebird | Not tested |
   | conjure | `conjure` | A program: its own client | Not tested |
   | Any other pluggable transport | The name it has | A program: its own client | obfs4proxy, as the client's side |
-  | dnstt | It has none | A program the application runs, which is no pluggable transport: a line without a transport gives the loopback address it listens at | Not tested |
+  | dnstt | It has none | A program the application runs, which is no pluggable transport: a line without a transport gives the loopback address it listens at | Its own client and server |
 
   What the difference means to an application:
 
@@ -1010,6 +1034,16 @@ optional, for a program that wants more of Tor than private connections.
     server is not on the Internet. The
     transport takes the `url`, which must be `https`, and `servername` and
     `cert` where a line has them.
+  - **meek is built in** in the same way, behind the feature `meek`, also on
+    by default. It carries Tor in the requests of a website's visitor, to a
+    large website's own servers, which pass them on to the bridge: a censor
+    would have to block the website. A line names the bridge's server in
+    `url=` and the website in `front=`, whose name is looked up and shown as
+    webtunnel's is. A placeholder of meek's is in `192.0.2.0/24`. It is
+    slow, and costs whoever runs the bridge for each byte: use it where
+    nothing else works. `utls=` in a line, which has other clients imitate a
+    browser's TLS, is not acted on. `cert=`, as in a webtunnel line, trusts
+    a server by the hash of its certificates.
   - **Any other transport is a program**:
     `Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)`
     serves the bridges whose lines name `snowflake`, and the Tor client
@@ -1017,6 +1051,26 @@ optional, for a program that wants more of Tor than private connections.
     needed. A program given for a transport that is built in is used in
     its place. lyrebird given for `webtunnel` looks the server's name up
     itself, whatever address the line has.
+  - **snowflake** carries Tor through the machines of volunteers, so it
+    needs no bridge address that could be blocked, and is what the Tor
+    Project advises first in some countries. Ship lyrebird, or snowflake's own
+    client, and give the line as Tor gives it out, whose address is a
+    placeholder. The program connects to a broker, which finds a volunteer,
+    and to STUN servers, looks up their names with the system's resolver,
+    and exchanges datagrams with the volunteers. It does all of that itself:
+    `Config::on_relay_socket` and `Config::without_bridge_lookup` do not
+    reach it.
+  - **dnstt** carries Tor in questions to a DNS resolver, for a network that
+    lets nothing else out. Its client is no pluggable transport, so the
+    application starts it, and stops it at the end:
+    `dnstt-client -doh https://resolver.example/dns-query -pubkey-file server.pub t.example.com 127.0.0.1:7000`.
+    The bridge is then the address it listens at, with the fingerprint of the
+    bridge behind dnstt's server, in a line without a transport:
+    `127.0.0.1:7000 4352E58420E68F5E40BF7C74FADDCCD9D1349413`. The session
+    connects there as `Exposure::Loopback`, so not in strict mode. Any
+    program on the machine can use what listens at that address. It is slow.
+    With `-udp` in place of `-doh`, whoever watches the network can tell the
+    questions are a tunnel.
   - When the session starts, or tries a bridge through it, such a
     program must exist and be a file that only the user or the system
     administrator can change, and the same must hold for every folder
@@ -1037,6 +1091,39 @@ optional, for a program that wants more of Tor than private connections.
     no `Display`: `Bridge::line` reveals the secret line, for an
     application that writes it back to where it keeps it.
 
+  - **Bridges can be fetched** from the Tor Project, whose service knows what
+    works in which country: `session.fetch_bridges(&Request::new()).await`
+    asks it once, over a connection of its own outside Tor, and returns an
+    `Answer`. It has the bridges in the service's order, of the transports the
+    session has, each with whether it is one that everybody gets, and whether
+    the service holds that a bridge is needed at all. If there are none,
+    `ErrorKind::NoBridges` says why. No bridge is tried, the Tor client is
+    neither started nor needed, and nothing is kept. This needs the feature
+    `fetch-bridges`, which is on by default. An automatic session does it by
+    itself; do it in an application that shows the user what it found.
+    Bridges are few: ask when the user wants one, or when nothing else
+    works. The crate ships no meek bridge to ask through. `Request::by_meek`
+    takes one the application has from whoever runs it.
+
+    ```rust,no_run
+    use underneath::bridge::Request;
+    use underneath::{Reach, Session};
+
+    /// Finds a bridge that works and has the session use it. Returns whether
+    /// there was one.
+    async fn found_a_bridge(session: &Session) -> std::io::Result<bool> {
+        let answer = session.fetch_bridges(&Request::new()).await?;
+        for offer in answer.offers() {
+            if session.check_bridge(offer.bridge()).await.is_ok() {
+                let reach = Reach::bridges([offer.bridge().clone()]);
+                session.set_reach(reach).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    ```
+
   - **A bridge can be tried** before it is used:
     `session.check_bridge(&bridge).await` connects to it as the session
     would, shakes hands with it, closes the connection, and returns how
@@ -1046,8 +1133,8 @@ optional, for a program that wants more of Tor than private connections.
     bridge need not be one the session is given, and the Tor client is
     neither started nor affected. Whoever watches the machine's network
     sees each bridge tried, and many tried at once can stand out to a
-    censor, so try only those the user means to use. The crate tries none
-    by itself, and at most four at a time in one session, so an
+    censor, so try only those the user means to use. The crate tries by
+    itself only those an automatic session fetched, and at most four at a time in one session, so an
     application with a list starts a trial for each and takes the first that
     works:
 
@@ -1558,8 +1645,9 @@ A lab repeats this on a private Tor network, for what the live network
 cannot show the same way to everyone. In a container with no other
 network, the distribution's C Tor runs three directory authorities,
 five exit relays and a bridge with an obfs4 port and the Tor Project's
-webtunnel server behind a web server, alongside a destination for the
-exits, a resolver that gives the exits its name and one that gives the
+webtunnel and meek servers behind a web server, alongside a destination for
+the exits, a stand-in for the service that gives bridges, a resolver that
+gives the exits the destination's name and one that gives the
 system the web server's, each on its own address on the loopback
 interface. Each scenario is traced as in the proof, with the lab's
 relays as the Tor network: a stream through an exit, a name looked up
@@ -1567,7 +1655,9 @@ only by the exit, a bridge as the only relay connected to, an obfs4
 bridge reached by the transport built in and through obfs4proxy, a
 webtunnel bridge reached by the transport built in, by its address and
 by the name of its server, which is then the only name the system is
-asked for, a session that goes from a bridge that is down to the
+asked for, a meek bridge reached in the same way, bridges fetched on demand,
+by a session whose other ways all fail, and through meek, a bridge
+behind dnstt, whose client runs beside the session, a session that goes from a bridge that is down to the
 relays, one that connects to nothing but the bridge it prefers and one
 that rules the relays out and connects to none, bridges that are tried
 and fail at each stage, onion services with their defences and with
@@ -1640,11 +1730,23 @@ provide.
   Tor's, behind one to a website. It does not hide the website: its
   address, and its name, which TLS sends in the clear, are seen, as are
   how much the connection carries and when. Whoever answers the lookup of
-  the name learns it too, and can keep the bridge from being found. The TLS handshake is not that
-  of a browser, so whoever compares the two can tell them apart.
+  the name learns it too, and can keep the bridge from being found. The TLS
+  handshake is not that of a browser, so whoever compares the two can tell
+  them apart.
 
-- webtunnel's TLS library, rustls, writes the name of the bridge's web
-  server to the logger an application installs for the `log` crate, at the
+- meek hides which server of a large website's a connection is for, and its
+  TLS handshake is no browser's either. The website sees the machine's
+  address and every request, and which bridge they are for. The steady
+  requests while nothing is carried, one every five seconds at least, can be
+  told from a visitor's.
+
+- The bridges fetched are as good as the service that gives them. It learns
+  the machine's address, and it chooses the bridges the session then uses.
+  Its certificate has to be one that an authority of the web vouches for, so
+  no one on the way can answer in its place without one.
+
+- The TLS library of webtunnel, meek and the fetching of bridges, rustls,
+  writes the name of the server it connects to to the logger an application installs for the `log` crate, at the
   level `debug`. The name is part of the secret line. An application that
   logs at that level and uses such a bridge leaves out what the target
   `rustls` logs. The path is never logged.
@@ -1782,10 +1884,12 @@ Cargo features:
 - `macros`, on by default, adds `#[underneath::main]` and
   `#[underneath::test]`, from the companion crate `underneath-macros`,
   which is released with this one at the same version.
-- `obfs4` and `webtunnel`, on by default, each build in the pluggable
+- `obfs4`, `webtunnel` and `meek`, on by default, each build in the pluggable
   transport of that name, from the companion crate
   `underneath-transports`, which is released with this one at the same
   version.
+- `fetch-bridges`, on by default, adds `Session::fetch_bridges`, and has an
+  automatic session ask the Tor Project for bridges when nothing else works.
 - `static-sqlite` compiles SQLite into the build instead of linking the
   system's.
 - `proof-of-work` builds in Tor's proof of work for onion services, both

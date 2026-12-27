@@ -31,6 +31,11 @@ pub enum ErrorKind {
     /// tried does not work: it failed at the stage given. The error's
     /// source says why, where this machine knows.
     Bridge(crate::bridge::Stage),
+    /// The Tor Project gave no bridges, for this reason, from
+    /// [`Session::fetch_bridges`](crate::Session::fetch_bridges).
+    #[cfg(feature = "fetch-bridges")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
+    NoBridges(crate::bridge::NotFetched),
     /// The session has stopped, by [`Session::stop`](crate::Session::stop)
     /// or [`Session::close`](crate::Session::close), and nothing starts its
     /// Tor client again.
@@ -147,6 +152,8 @@ impl ErrorKind {
             Self::WorkingDir => "could not make the working folder",
             Self::TorUnreachable => "could not reach the Tor network",
             Self::Bridge(stage) => stage.failure(),
+            #[cfg(feature = "fetch-bridges")]
+            Self::NoBridges(why) => why.description(),
             Self::Stopped => "the session has stopped",
             Self::WayChanged => "the session changed its way to the Tor network",
             Self::Obsolete => {
@@ -307,6 +314,8 @@ impl From<Error> for std::io::Error {
                 .map_or(Io::Other, std::io::Error::kind),
             ErrorKind::TorUnreachable | ErrorKind::NoPath => Io::NetworkUnreachable,
             ErrorKind::OnionNoAnswer | ErrorKind::Bridge(_) => Io::HostUnreachable,
+            #[cfg(feature = "fetch-bridges")]
+            ErrorKind::NoBridges(why) => why.io_kind(),
             ErrorKind::Stopped => Io::NotConnected,
             ErrorKind::WayChanged => Io::ConnectionReset,
             ErrorKind::Obsolete => Io::Unsupported,
@@ -359,6 +368,10 @@ mod tests {
             ErrorKind::WorkingDir,
             ErrorKind::TorUnreachable,
             ErrorKind::Bridge(crate::bridge::Stage::Connection),
+            #[cfg(feature = "fetch-bridges")]
+            ErrorKind::NoBridges(crate::bridge::NotFetched::Unreachable),
+            #[cfg(feature = "fetch-bridges")]
+            ErrorKind::NoBridges(crate::bridge::NotFetched::NoneForCountry),
             ErrorKind::Stopped,
             ErrorKind::WayChanged,
             ErrorKind::Obsolete,
@@ -408,6 +421,12 @@ mod tests {
                     ErrorKind::Reset => Io::ConnectionReset,
                     ErrorKind::Closed => Io::ConnectionAborted,
                     ErrorKind::OnionNoAnswer | ErrorKind::Bridge(_) => Io::HostUnreachable,
+                    #[cfg(feature = "fetch-bridges")]
+                    ErrorKind::NoBridges(why) => match why {
+                        crate::bridge::NotFetched::Unreachable => Io::HostUnreachable,
+                        crate::bridge::NotFetched::Refused => Io::ConnectionRefused,
+                        _ => Io::NotFound,
+                    },
                     ErrorKind::OnionKeyInUse => Io::ResourceBusy,
                     ErrorKind::Refused(_) | ErrorKind::OnionNeedsKey | ErrorKind::OnionWrongKey => {
                         Io::PermissionDenied

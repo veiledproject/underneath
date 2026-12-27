@@ -115,6 +115,9 @@ pub struct Config {
     pub(crate) bridge_lookup: bool,
     pub(crate) mode: Mode,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
+    /// What an automatic session asks the Tor Project for, if it may.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) request: Option<crate::fetch::Request>,
     pub(crate) transports: Vec<crate::bridge::Transport>,
     pub(crate) client_keys: Vec<ClientKey>,
     pub(crate) gate: Gate,
@@ -178,6 +181,8 @@ impl Config {
             bridge_lookup: true,
             mode: Mode::default(),
             bridges: Vec::new(),
+            #[cfg(feature = "fetch-bridges")]
+            request: None,
             transports: Vec::new(),
             client_keys: Vec::new(),
             gate: Gate::default(),
@@ -287,6 +292,8 @@ impl Config {
             mode: self.mode,
             bridges: self.bridges.clone(),
             too_many: false,
+            #[cfg(feature = "fetch-bridges")]
+            request: self.request.clone(),
         }
     }
 
@@ -295,7 +302,9 @@ impl Config {
         if reach.too_many {
             return Err(crate::Error::invalid_config(TOO_MANY_BRIDGES));
         }
-        if reach.ways().is_empty() {
+        #[cfg(feature = "fetch-bridges")]
+        reach.check_request()?;
+        if !reach.has_a_way(self) {
             return Err(crate::Error::invalid_config(
                 "the session may use bridges alone, and is given none",
             ));
@@ -304,6 +313,42 @@ impl Config {
             .bridges
             .iter()
             .try_for_each(|bridge| self.check_bridge(bridge))
+    }
+
+    /// Checks that a session of this configuration can make `request`.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) fn check_request(
+        &self,
+        request: &crate::fetch::Request,
+    ) -> Result<(), crate::Error> {
+        // A private network's session never asks for bridges of the public
+        // one.
+        #[cfg(feature = "private-network")]
+        if self.on_private_network() && !request.is_of_a_private_network() {
+            return Err(crate::error::Error::invalid_config(
+                "a session on a private network asks for bridges only at a service of its own",
+            ));
+        }
+        request.check()?;
+        request.check_lookup(self.bridge_lookup)
+    }
+
+    /// Returns the names of the transports the session has, those built in
+    /// and those its programs serve.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) fn transport_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = underneath_transports::Transport::ALL
+            .iter()
+            .map(|transport| transport.name())
+            .chain(
+                self.transports
+                    .iter()
+                    .flat_map(crate::bridge::Transport::names),
+            )
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     /// Checks that a session of this configuration can reach `bridge`.
@@ -348,13 +393,16 @@ impl Config {
                 }
                 Some(Ok(_)) => {}
                 Some(Err(mistake)) => return Err(Error::invalid_config(mistake)),
-                None if underneath_transports::Transport::FEATURES.contains(&name) => {
-                    return Err(Error::invalid_config(format!(
-                        "no transport is given for the bridges of {name}, and the feature \
-                         `{name}` of underneath, which builds it in, is off"
-                    )));
-                }
                 None => {
+                    let could = underneath_transports::Transport::FEATURES
+                        .iter()
+                        .find(|(transport, _)| *transport == name);
+                    if let Some((_, feature)) = could {
+                        return Err(Error::invalid_config(format!(
+                            "no transport is given for the bridges of {name}, and the feature \
+                             `{feature}` of underneath, which builds it in, is off"
+                        )));
+                    }
                     return Err(Error::invalid_config(format!(
                         "no transport is given for the bridges of {name}"
                     )));
@@ -523,8 +571,11 @@ impl Config {
     /// or listen on the socket. If `setup` fails, that connection fails and
     /// Tor tries another relay.
     ///
-    /// It does not cover the lookup of a webtunnel bridge's server, which the
-    /// system's resolver makes by its own ways. An application that takes the
+    /// It also sets up the connection to the service that gives bridges, and
+    /// is given its address as a relay's.
+    ///
+    /// It does not cover the lookup of a webtunnel or meek bridge's server, or
+    /// of that service, which the system's resolver makes by its own ways. An application that takes the
     /// machine's traffic into a tunnel of its own, or keeps Tor's connections
     /// to one interface, gives such a bridge its server's address with
     /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr), and rules the
@@ -538,10 +589,11 @@ impl Config {
         self
     }
 
-    /// Refuses to look up the name of a bridge's own server.
+    /// Refuses to look up the name of a bridge's own server, and that of the
+    /// service that gives bridges.
     ///
-    /// A webtunnel bridge whose line has a placeholder for its address is
-    /// found by a lookup of its web server's name, with the system's
+    /// A webtunnel or meek bridge whose line has a placeholder for its address
+    /// is found by a lookup of its web server's name, with the system's
     /// resolver, outside Tor. It shows that name to whoever runs or watches
     /// the resolver. By default it is allowed, in strict mode too, since it
     /// is part of reaching Tor and carries nothing of the application's.
@@ -553,6 +605,9 @@ impl Config {
     /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) instead. The
     /// connection to the bridge still shows the server's name to whoever
     /// watches it, unless the line has a `servername`.
+    ///
+    /// `Session::fetch_bridges` fails in the same way for a request without
+    /// the address of the service, and an automatic session makes none.
     ///
     /// It does not bind the program of a
     /// [`Transport`](crate::bridge::Transport), which makes its own lookups.
@@ -584,6 +639,10 @@ impl Config {
         }
         self.mode = reach.mode;
         self.bridges = reach.bridges;
+        #[cfg(feature = "fetch-bridges")]
+        {
+            self.request = reach.request;
+        }
         self
     }
 
@@ -708,10 +767,11 @@ impl Config {
     /// through Tor.
     ///
     /// What it takes to reach Tor is no exposure: the Tor client's
-    /// connections to its relays and bridges, and the lookup of a webtunnel
-    /// bridge's own server
+    /// connections to its relays and bridges, the lookup of a webtunnel or
+    /// meek bridge's own server
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), which
-    /// [`Config::without_bridge_lookup`] refuses.
+    /// [`Config::without_bridge_lookup`] refuses, and a request for bridges,
+    /// which only an automatic session makes by itself.
     ///
     /// A system socket's own pair
     /// ([`io::system_socket`](crate::io::system_socket)), which joins two

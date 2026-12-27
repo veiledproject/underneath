@@ -427,6 +427,25 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        id: "bridge_fetching",
+        summary: "Bridges from the Tor Project's service, asked for by the application or by an \
+                  automatic session.",
+        rust_only: false,
+        feature: Some("fetch-bridges"),
+        items: &[
+            "bridge::Request",
+            "bridge::Request::*",
+            "bridge::Answer",
+            "bridge::Answer::*",
+            "bridge::Offer",
+            "bridge::Offer::*",
+            "bridge::NotFetched",
+            "bridge::NotFetched::*",
+            "Session::fetch_bridges",
+            "Session::blocking_fetch_bridges",
+        ],
+    },
+    Group {
         id: "relay_sockets",
         summary: "The sockets of Tor's own connections to its relays, which the application can \
                   set up, such as to keep them on one network interface.",

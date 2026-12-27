@@ -1,4 +1,5 @@
-//! Base64, in which bridge lines give keys and hashes.
+//! Base64, in which bridge lines give keys and hashes, and meek the
+//! identifier of a session.
 
 /// Reads `N` bytes in Base64 without padding, as RFC 4648, section 4, has
 /// it. Returns `None` for a text of another length or with another
@@ -31,9 +32,43 @@ pub(crate) fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-#[cfg(test)]
+/// Writes `bytes` in Base64, with padding.
+#[cfg(feature = "meek")]
+pub(crate) fn encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let byte = |index| u32::from(group.get(index).copied().unwrap_or(0));
+        let number = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for (index, shift) in [18_u32, 12, 6, 0].into_iter().enumerate() {
+            let digit = usize::try_from(number >> shift & 63)
+                .ok()
+                .and_then(|place| DIGITS.get(place))
+                .filter(|_| index <= group.len());
+            text.push(digit.map_or('=', |digit| char::from(*digit)));
+        }
+    }
+    text
+}
+
+#[cfg(all(test, feature = "obfs4", feature = "webtunnel", feature = "meek"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_standards_vectors_are_written() {
+        for (bytes, text) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode(bytes.as_bytes()), text);
+        }
+        assert_eq!(encode(&[0xfb, 0xff, 0xbf]), "+/+/");
+    }
 
     /// The vectors of RFC 4648, section 10, without their padding.
     #[test]

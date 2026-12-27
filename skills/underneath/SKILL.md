@@ -267,8 +267,8 @@ network.
 
 Ask the user for a bridge line, and give it to
 `Config::bridge(line.parse()?)`. A plain line and one that begins with
-`obfs4` or `webtunnel` need nothing else: both are built in. For a
-webtunnel line, the library looks up the bridge's own web server with the
+`obfs4`, `webtunnel` or `meek_lite` need nothing else: all three are built
+in. For a webtunnel or meek line, the library looks up the bridge's own web server with the
 system's resolver, which is part of reaching Tor. It looks up no other
 name. If the resolver's answers are blocked, give the server's address with
 `Bridge::with_addr`. If the user wants no such lookup, refuse it with
@@ -278,8 +278,11 @@ transport also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.
 
 With `Config::bridge` the session uses the user's bridges and nothing else.
-To fall back to Tor's own relays when they fail, use
-`Config::reach(Reach::automatic().prefer(bridges))`. Once the relays have
+To fall back to Tor's own relays when they fail, and to bridges that the Tor
+Project gives when the relays fail too, use
+`Config::reach(Reach::automatic().prefer(bridges))`. Add
+`.without_fetching()` before it is passed on if the user does not want the
+Tor Project asked. Once the relays have
 worked where the bridges did not, the next run begins with the relays. Ask
 the user first: where it is dangerous to be seen reaching for Tor, a try of
 the relays shows it.
@@ -296,6 +299,10 @@ To tell the user whether a bridge works, call
 `session.check_bridge(&bridge).await`. Try only the bridges the user
 gives, never a list of them: each one tried is seen by whoever watches the
 network.
+
+If the user has no bridge, `session.fetch_bridges(&Request::new()).await`
+asks the Tor Project for some. Do it when the user asks for it, not at every
+start: the request is made outside Tor, and bridges are few.
 
 ## Find out more
 

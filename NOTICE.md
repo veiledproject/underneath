@@ -17,7 +17,16 @@ MIT licence. Their copyright notice is:
 
     Copyright 2022 The Tor Project
 
-The certificate authorities it trusts are those of Mozilla's root program,
+## meek
+
+The meek protocol was designed by David Fifield, who has put its client and
+server in the public domain under CC0 1.0. Underneath's implementation is its
+own, written after them and tested against that server.
+
+## Certificate authorities
+
+The certificate authorities that webtunnel, meek and the fetching of bridges
+trust are those of Mozilla's root program,
 from the crate `webpki-roots`, under the licence CDLA-Permissive-2.0. An
 application given out with that data includes the licence's text, which is
 in that crate.

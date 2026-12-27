@@ -4,18 +4,23 @@
 //! A bridge is a relay that is not listed in the Tor network's directory,
 //! through which a client reaches the network where the listed relays are
 //! blocked. A pluggable transport carries connections to bridges in a form a
-//! censor does not recognize. obfs4 and webtunnel are built in, each with the
-//! feature of its name, which is on by default; any other is a program,
+//! censor does not recognize. obfs4, webtunnel and meek are built in, each
+//! with the feature of its name, which is on by default; any other is a program,
 //! given as a [`Transport`]. A session given bridges
 //! makes Tor's own connections to them alone.
 //! [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
-//! before it is used. A [`Relay`] is what
+//! before it is used, and `Session::fetch_bridges` asks the Tor Project for
+//! some. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
 //! each connection to a relay.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+#[cfg(feature = "fetch-bridges")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
+pub use crate::fetch::{Answer, NotFetched, Offer, Request};
 
 /// A bridge, read from a bridge line in Tor's format.
 ///
@@ -45,7 +50,7 @@ pub struct Bridge {
 impl Bridge {
     /// Returns the address in the bridge's line: where Tor's connection goes
     /// or, with a transport that is a program, where most programs connect.
-    /// That of a webtunnel bridge can be a placeholder, as
+    /// That of a webtunnel or meek bridge can be a placeholder, as
     /// [`Bridge::with_addr`] says.
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -71,7 +76,9 @@ impl Bridge {
     /// its line has it.
     ///
     /// A webtunnel bridge line names its web server in `url=`, and is given
-    /// out with a placeholder in `2001:db8::/32` for the address. The
+    /// out with a placeholder in `2001:db8::/32` for the address. A meek
+    /// line names the website in front of its server in `front=`, and its
+    /// placeholder is in `192.0.2.0/24`. The
     /// transport built in then looks the name up with the system's
     /// resolver, outside Tor, as it is how Tor is reached. The system sends
     /// that question by its own ways, which
@@ -152,7 +159,7 @@ impl std::fmt::Debug for Bridge {
 #[non_exhaustive]
 pub enum Stage {
     /// The connection to the bridge: its address does not answer, or
-    /// refuses, the name of a webtunnel bridge's server has no public
+    /// refuses, the name of a webtunnel or meek bridge's server has no public
     /// address, or this machine has no network.
     Connection,
     /// The handshake of the bridge's pluggable transport: what is at the
@@ -220,8 +227,8 @@ impl From<BridgeError> for std::io::Error {
 /// A pluggable transport: a program the Tor client starts to carry the
 /// connections to bridges that name one of its transports.
 ///
-/// A bridge of a transport built in, which are obfs4 and webtunnel, needs no
-/// program. One given for it all the same is used in place of the one built
+/// A bridge of a transport built in, which are obfs4, webtunnel and meek,
+/// needs no program. One given for it all the same is used in place of the one built
 /// in. The guide's section on Tor's own features lists each transport, and
 /// what a program does not have that one built in does.
 ///
@@ -276,7 +283,7 @@ pub struct Transport {
 }
 
 /// The longest bridge line read, in bytes.
-const LONGEST_LINE: usize = 4096;
+pub(crate) const LONGEST_LINE: usize = 4096;
 
 /// The longest path of a transport's program, in bytes.
 const LONGEST_PROGRAM: usize = 4096;

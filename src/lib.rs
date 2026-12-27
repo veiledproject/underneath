@@ -138,8 +138,10 @@
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
 //!   connects to its relays or bridges directly, and the name of a webtunnel
-//!   bridge's own server is looked up with the system's resolver, unless
-//!   [`Config::without_bridge_lookup`] refuses it. Nothing of the
+//!   or meek bridge's own server is looked up with the system's resolver,
+//!   unless [`Config::without_bridge_lookup`] refuses it. A session that is
+//!   told to use whatever way works ([`Reach::automatic`]) asks the Tor
+//!   Project for bridges when no other does. Nothing of the
 //!   application's is sent until there is a way through Tor.
 //! - **Every exposure goes through one gate.** Each way a connection can
 //!   leave Tor's protection is an [`Exposure`](gate::Exposure): a direct connection,
@@ -243,8 +245,8 @@
 //!
 //! On a network that blocks Tor, the session reaches it through bridges.
 //! A bridge that names a transport is reached in a form a censor does not
-//! recognize. obfs4 and webtunnel are built in, each with the feature of its
-//! name, which is on by default. For any other, the application gives a
+//! recognize. obfs4, webtunnel and meek are built in, each with the feature of
+//! its name, which is on by default. For any other, the application gives a
 //! program, as a [`Transport`](bridge::Transport):
 //!
 //! ```no_run
@@ -349,8 +351,12 @@
 //!   #[underneath::main]
 //!   fn main() {}
 //!   ```
-//! - `obfs4` and `webtunnel`, on by default: the transport of that name built
-//!   in, for bridges whose line names it. Without it, they need a program.
+//! - `obfs4`, `webtunnel` and `meek`, on by default: the transport of that
+//!   name built in, for bridges whose line names it. Without it, they need a
+//!   program.
+//! - `fetch-bridges`, on by default: `Session::fetch_bridges`, which asks the
+//!   Tor Project for bridges, and an automatic session that does so when
+//!   nothing else works.
 //! - `static-sqlite`: compiles SQLite, which holds the Tor client's
 //!   directory cache, into the build instead of linking the system's.
 //! - `proof-of-work`: Tor's proof of work for onion services, both requested
@@ -397,6 +403,8 @@ mod combinators;
 mod config;
 mod direct;
 mod error;
+#[cfg(feature = "fetch-bridges")]
+mod fetch;
 pub mod gate;
 pub mod io;
 pub mod local;

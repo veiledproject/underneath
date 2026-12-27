@@ -18,7 +18,7 @@
 //! shell that stops it once the lab's end of a pipe closes, which happens
 //! however the lab ends.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -48,9 +48,30 @@ const OBFS4_PORT: u16 = 6000;
 const WEB_PORT: u16 = 6443;
 const WEBTUNNEL_PORT: u16 = 6001;
 
+/// The ports of meek's two servers, which the web server passes requests on
+/// to: that of the bridge, and one that leads to [`service`].
+const MEEK_PORT: u16 = 6002;
+const REFLECTOR_PORT: u16 = 6003;
+
+/// The port of the stand-in for the service of the Tor Project's that gives
+/// bridges, its name, and the file that has what it is asked.
+const SERVICE_PORT: u16 = 7443;
+pub(crate) const SERVICE_NAME: &str = "bridges.example.net";
+const REQUESTS: &str = "requests.log";
+
 /// A port that passes connections on to the bridge's onion router port, until
 /// something connects to [`CUT_PORT`]: from then on it refuses them.
 const PASSING_PORT: u16 = 5001;
+
+/// The port of dnstt's server, the domain it answers for, and where its
+/// client listens for the scenario to connect.
+const DNSTT_PORT: u16 = 5300;
+const DNSTT_DOMAIN: &str = "t.example.net";
+pub(crate) const DNSTT: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 7100);
+
+/// The server of meek, the project's own.
+const MEEK_SERVER: &str = "/usr/local/bin/meek-server";
 
 /// The file that has what the system's resolver is asked.
 const ASKED: &str = "asked.log";
@@ -157,6 +178,8 @@ impl Network {
             ));
         }
         lifelines.push(web_server(&dir));
+        lifelines.push(reflector(&dir));
+        lifelines.extend(dnstt(&dir));
         lifelines.push(lifelong(
             Command::new("dnsmasq")
                 .args([
@@ -187,7 +210,8 @@ impl Network {
                     "--log-facility=-",
                 ])
                 .arg(format!("--listen-address={SYSTEM_RESOLVER}"))
-                .arg(format!("--host-record={WEB_NAME},{}", address(BRIDGE))),
+                .arg(format!("--host-record={WEB_NAME},{}", address(BRIDGE)))
+                .arg(format!("--host-record={SERVICE_NAME},{}", address(BRIDGE))),
             &dir.join(ASKED),
         ));
         lifelines.push(lifelong(
@@ -307,6 +331,12 @@ impl Network {
             format!("obfs4 {} {} {obfs4}", obfs4_bridge(), self.bridge_identity),
         )
         .expect("written");
+        self.describe_service(&obfs4);
+        std::fs::write(
+            self.dir.join("bridge-dnstt"),
+            format!("{DNSTT} {}", self.bridge_identity),
+        )
+        .expect("written");
         std::fs::write(
             self.dir.join("bridge-webtunnel"),
             format!(
@@ -330,8 +360,61 @@ impl Network {
         .expect("written");
     }
 
-    /// Returns the names the system's resolver has been asked for.
-    pub(crate) fn names_asked(&self) -> BTreeSet<String> {
+    /// Writes the lines of the bridges behind meek, and what the service that
+    /// gives bridges answers under each address: with bridges, the first of
+    /// which does not work; that none are needed; and, twice, that none work
+    /// in the country, though it has some by default.
+    fn describe_service(&self, obfs4: &str) {
+        let hash = certificate_hash(&self.dir);
+        for (file, path) in [("bridge-meek", "bridge"), ("reflector", "service")] {
+            std::fs::write(
+                self.dir.join(file),
+                format!(
+                    "meek_lite 192.0.2.20:80 {} url=https://{WEB_NAME}:{WEB_PORT}/{path}/ \
+                     front={WEB_NAME} cert={hash}",
+                    self.bridge_identity,
+                ),
+            )
+            .expect("written");
+        }
+        let line = |at| format!("obfs4 {at} {} {obfs4}", self.bridge_identity);
+        let closed = SocketAddr::new(obfs4_bridge().ip(), 9);
+        let given = format!(
+            r#"{{"settings": [{{"bridges": {{"type": "obfs4", "source": "bridgedb",
+             "bridge_strings": ["{}", "{}"]}}}}], "country": "de"}}"#,
+            line(closed),
+            line(obfs4_bridge())
+        );
+        let none = r#"{"errors": [{"code": 404, "detail": "none for the country"}]}"#;
+        let unneeded = r#"{"settings": [], "country": "se"}"#;
+        for (folder, asked, answer) in [
+            ("some", "settings", given.as_str()),
+            ("unneeded", "settings", unneeded),
+            ("none", "settings", none),
+            ("none", "defaults", &given),
+            ("blocked", "settings", none),
+            ("blocked", "defaults", &given),
+        ] {
+            let folder = self.dir.join("web/service").join(folder);
+            std::fs::create_dir_all(&folder).expect("the service's folder");
+            std::fs::write(folder.join(asked), answer).expect("written");
+        }
+    }
+
+    /// Returns the requests the service that gives bridges has had for what
+    /// is in `folder`.
+    pub(crate) fn requests(&self, folder: &str) -> Vec<String> {
+        let folder = format!(" /{folder}/");
+        std::fs::read_to_string(self.dir.join(REQUESTS))
+            .expect("the record of the service")
+            .lines()
+            .filter(|line| line.contains(&folder))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Returns the names the system's resolver has been asked for, in order.
+    pub(crate) fn names_asked(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join(ASKED))
             .expect("the record of the system's resolver")
             .lines()
@@ -381,21 +464,81 @@ pub(crate) fn webtunnel_bridge() -> SocketAddr {
     SocketAddr::new(address(BRIDGE).into(), WEB_PORT)
 }
 
-/// Starts the bridge's web server, nginx, with a certificate of its own. It
-/// is a website with nothing on it, and passes a request for the secret
-/// path on to webtunnel, as an operator of such a bridge sets it up.
+/// Returns the address of the service that gives bridges.
+pub(crate) fn service() -> SocketAddr {
+    SocketAddr::new(address(BRIDGE).into(), SERVICE_PORT)
+}
+
+/// Starts the web server of meek that leads to the service that gives
+/// bridges in place of a relay: the program does not tell them apart.
+fn reflector(dir: &Path) -> Lifelong {
+    let state = dir.join("reflector-state");
+    lifelong(
+        Command::new("env")
+            .arg("TOR_PT_MANAGED_TRANSPORT_VER=1")
+            .arg("TOR_PT_SERVER_TRANSPORTS=meek")
+            .arg(format!(
+                "TOR_PT_SERVER_BINDADDR=meek-{}:{REFLECTOR_PORT}",
+                address(BRIDGE)
+            ))
+            .arg(format!("TOR_PT_ORPORT={}", service()))
+            .arg(format!("TOR_PT_STATE_LOCATION={}", state.display()))
+            .args([MEEK_SERVER, "--disable-tls"]),
+        &dir.join("reflector.log"),
+    )
+}
+
+/// Starts dnstt's server, which passes what comes in questions of the DNS on
+/// to the bridge, and its client, as an application would.
+fn dnstt(dir: &Path) -> [Lifelong; 2] {
+    let [key, public] = ["dnstt.key", "dnstt.pub"].map(|file| dir.join(file));
+    let made = Command::new("dnstt-server")
+        .args(["-gen-key", "-privkey-file"])
+        .arg(&key)
+        .arg("-pubkey-file")
+        .arg(&public)
+        .output()
+        .expect("dnstt-server, to make its key");
+    assert!(made.status.success(), "{made:?}");
+    let at = format!("{}:{DNSTT_PORT}", address(BRIDGE));
+    let server = lifelong(
+        Command::new("dnstt-server")
+            .args(["-udp", &at, "-privkey-file"])
+            .arg(&key)
+            .args([DNSTT_DOMAIN, &bridge().to_string()]),
+        &dir.join("dnstt-server.log"),
+    );
+    let client = lifelong(
+        Command::new("dnstt-client")
+            .args(["-udp", &at, "-pubkey-file"])
+            .arg(&public)
+            .args([DNSTT_DOMAIN, &DNSTT.to_string()]),
+        &dir.join("dnstt-client.log"),
+    );
+    [server, client]
+}
+
+/// Starts the bridge's web server, nginx, with a certificate that an
+/// authority of its own vouches for. It is a website with nothing on it,
+/// and passes a request for the secret path on to webtunnel, and others on
+/// to meek, as an operator of such a bridge sets it up. At another port it
+/// is the service that gives bridges, whose answers are files.
 fn web_server(dir: &Path) -> Lifelong {
     let folder = dir.join("web");
     std::fs::create_dir_all(&folder).expect("the web server's folder");
-    let made = Command::new("openssl")
-        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt"])
-        .args(["ec_paramgen_curve:prime256v1", "-noenc", "-days", "3650"])
-        .args(["-subj", &format!("/CN={WEB_NAME}"), "-addext"])
-        .arg(format!("subjectAltName=DNS:{WEB_NAME}"))
-        .arg("-keyout")
-        .arg(folder.join("key.pem"))
-        .arg("-out")
-        .arg(folder.join("certificate.pem"))
+    let script = format!(
+        "make() {{ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+         -noenc -days 3650 \"$@\"; }}\n\
+         cd \"$0\" &&\n\
+         make -subj '/CN=Authority of the lab' -keyout authority.key -out authority.pem &&\n\
+         openssl x509 -in authority.pem -outform DER -out authority.der &&\n\
+         make -subj '/CN={WEB_NAME}' -CA authority.pem -CAkey authority.key \
+         -addext 'subjectAltName=DNS:{WEB_NAME},DNS:{SERVICE_NAME}' \
+         -addext 'basicConstraints=critical,CA:FALSE' -keyout key.pem -out certificate.pem"
+    );
+    let made = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .arg(&folder)
         .output()
         .expect("openssl, to make the web server's certificate");
     assert!(made.status.success(), "{made:?}");
@@ -407,11 +550,23 @@ fn web_server(dir: &Path) -> Lifelong {
          events {{}}\n\
          http {{\n\
          access_log off;\n\
+         log_format asked '$request';\n\
+         server {{\n\
+         listen {at}:{SERVICE_PORT} ssl;\n\
+         ssl_certificate {folder}/certificate.pem;\n\
+         ssl_certificate_key {folder}/key.pem;\n\
+         root {folder}/service;\n\
+         default_type application/json;\n\
+         access_log {requests} asked;\n\
+         error_page 405 =200 $uri;\n\
+         }}\n\
          server {{\n\
          listen {at}:{WEB_PORT} ssl;\n\
          ssl_certificate {folder}/certificate.pem;\n\
          ssl_certificate_key {folder}/key.pem;\n\
          location / {{ return 404; }}\n\
+         location /bridge/ {{ proxy_pass http://{at}:{MEEK_PORT}/; }}\n\
+         location /service/ {{ proxy_pass http://{at}:{REFLECTOR_PORT}/; }}\n\
          location = {WEBTUNNEL_PATH} {{\n\
          proxy_pass http://{at}:{WEBTUNNEL_PORT};\n\
          proxy_http_version 1.1;\n\
@@ -419,7 +574,8 @@ fn web_server(dir: &Path) -> Lifelong {
          proxy_set_header Connection \"upgrade\";\n\
          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
          }}\n}}\n}}\n",
-        folder = folder.display()
+        folder = folder.display(),
+        requests = dir.join(REQUESTS).display()
     );
     let written = folder.join("nginx.conf");
     std::fs::write(&written, configuration).expect("the web server's configuration");
@@ -610,6 +766,8 @@ fn torrc_of(node: u8, dir: &Path, folder: &Path, authorities: &[Authority]) -> S
              ServerTransportPlugin webtunnel exec /usr/local/bin/webtunnel-server\n\
              ServerTransportListenAddr webtunnel {at}:{WEBTUNNEL_PORT}\n\
              ServerTransportOptions webtunnel url=https://{WEB_NAME}{WEBTUNNEL_PATH}\n\
+             ServerTransportPlugin meek exec {MEEK_SERVER} --disable-tls\n\
+             ServerTransportListenAddr meek {at}:{MEEK_PORT}\n\
              ExtORPort auto\n"
         )
     } else {

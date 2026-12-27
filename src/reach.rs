@@ -8,18 +8,31 @@ use crate::bridge::Bridge;
 ///
 /// The ways each one tries, in order:
 ///
-/// | | 1st | 2nd |
-/// |---|---|---|
-/// | [`Reach::direct()`](Reach::direct) | the relays | |
-/// | [`Reach::bridges([…])`](Reach::bridges) | the bridges | |
-/// | [`Reach::automatic()`](Reach::automatic) | the relays | |
-/// | [`Reach::automatic().prefer([…])`](Automatic::prefer) | the bridges | the relays |
-/// | [`Reach::automatic().never_direct().prefer([…])`](Automatic::never_direct) | the bridges | |
+/// | | 1st | 2nd | 3rd | 4th |
+/// |---|---|---|---|---|
+/// | [`Reach::direct()`](Reach::direct) | the relays | | | |
+/// | [`Reach::bridges([…])`](Reach::bridges) | the bridges | | | |
+/// | [`Reach::automatic()`](Reach::automatic) | the relays | kept | fetched | |
+/// | [`Reach::automatic().prefer([…])`](Automatic::prefer) | the bridges | the relays | kept | fetched |
+/// | [`Reach::automatic().never_direct()`](Automatic::never_direct) | kept | fetched | | |
+/// | [`Reach::automatic().never_direct().prefer([…])`](Automatic::never_direct) | the bridges | kept | fetched | |
 ///
 /// "The relays" are those the Tor network's directory lists, reached without
 /// a bridge: [`Way::Relays`]. "The bridges" are those given:
-/// [`Way::Bridges`].
+/// [`Way::Bridges`]. "Fetched" are bridges the Tor Project is asked for
+/// ([`Way::Fetched`]), and "kept" are those it gave an earlier time
+/// ([`Way::Kept`]).
 ///
+/// - **The Tor Project is asked only when nothing else works**: every way
+///   before it has been tried and failed, on a machine that has a network
+///   and a clock that is right. It is asked once a day at most, however often
+///   the session or, if it keeps its state, the application starts. The
+///   bridges it gives are tried in its order, two at a time and eight at
+///   most, until one works.
+///   `without_fetching` rules it out, as does a session that refuses the
+///   lookup of the service's name
+///   ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)).
+///   It needs the feature `fetch-bridges`, which is on by default.
 /// - **The bridges given are one way**, not several. The Tor client chooses
 ///   among them, and goes to another when one fails.
 /// - **An automatic session begins with the way that worked last**, if it
@@ -91,6 +104,9 @@ pub struct Reach {
     pub(crate) bridges: Vec<Bridge>,
     /// Whether more bridges were given than a session takes.
     pub(crate) too_many: bool,
+    /// What an automatic session asks the Tor Project for, if it may.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) request: Option<crate::fetch::Request>,
 }
 
 /// What a session may try.
@@ -140,18 +156,81 @@ impl Reach {
             mode,
             bridges: Vec::new(),
             too_many: false,
+            #[cfg(feature = "fetch-bridges")]
+            request: matches!(mode, Mode::Automatic { .. }).then(Default::default),
         }
     }
 
-    /// Returns the ways this may use, in the order they are tried.
-    pub(crate) fn ways(&self) -> Vec<Way> {
-        self.mode.ways(!self.bridges.is_empty())
+    /// Returns the ways this may use, in the order they are tried, given
+    /// whether there are bridges `kept` from the Tor Project, and whether it
+    /// may be asked for some now.
+    pub(crate) fn ways(&self, kept: bool, fetch: bool) -> Vec<Way> {
+        self.mode.ways(!self.bridges.is_empty(), kept, fetch)
+    }
+
+    /// Returns whether a session of `config` can ever have a way.
+    pub(crate) fn has_a_way(&self, config: &crate::Config) -> bool {
+        !self.ways(false, self.fetches(config)).is_empty()
     }
 
     /// Returns whether this allows `way` with `bridges`, the ones it goes
     /// by if it goes by any.
-    pub(crate) fn allows(&self, way: Way, bridges: &[Bridge]) -> bool {
-        self.ways().contains(&way) && (way != Way::Bridges || self.bridges == bridges)
+    pub(crate) fn allows(&self, way: Way, bridges: &[Bridge], config: &crate::Config) -> bool {
+        let fetches = self.fetches(config);
+        self.ways(self.keeps(), fetches).contains(&way)
+            && match way {
+                Way::Relays => true,
+                Way::Bridges => self.bridges == bridges,
+                Way::Kept | Way::Fetched => bridges.iter().all(|bridge| self.takes(bridge)),
+            }
+    }
+
+    /// Returns whether bridges the Tor Project gave an earlier time are used.
+    pub(crate) fn keeps(&self) -> bool {
+        #[cfg(feature = "fetch-bridges")]
+        return self.request.is_some();
+        #[cfg(not(feature = "fetch-bridges"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    /// Returns whether a session of `config` asks the Tor Project for
+    /// bridges when nothing else works.
+    pub(crate) fn fetches(&self, config: &crate::Config) -> bool {
+        #[cfg(feature = "fetch-bridges")]
+        return self.request(config).is_some();
+        #[cfg(not(feature = "fetch-bridges"))]
+        {
+            let _ = (self, config);
+            false
+        }
+    }
+
+    /// Returns what a session of `config` asks the Tor Project for, unless it
+    /// may not or cannot.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) fn request(&self, config: &crate::Config) -> Option<crate::fetch::Request> {
+        let mut request = self.request.clone()?;
+        if self.mode == (Mode::Automatic { never_direct: true }) {
+            request = request.never_direct();
+        }
+        config.check_request(&request).ok().map(|()| request)
+    }
+
+    /// Fails if the application gave a request that nobody could make.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) fn check_request(&self) -> Result<(), crate::Error> {
+        self.request
+            .as_ref()
+            .map_or(Ok(()), crate::fetch::Request::check)
+    }
+
+    /// Returns whether a session takes `bridge` from the Tor Project. One
+    /// without a transport is seen to lead to Tor, as a relay is.
+    pub(crate) fn takes(&self, bridge: &Bridge) -> bool {
+        bridge.transport().is_some() || self.mode != (Mode::Automatic { never_direct: true })
     }
 
     fn add(&mut self, bridges: impl IntoIterator<Item = Bridge>) {
@@ -195,10 +274,34 @@ impl Automatic {
 
     /// Never connects to a relay the directory lists, only to bridges.
     ///
-    /// Without bridges, [`Session::new`](crate::Session::new) fails.
+    /// The Tor Project is then asked for bridges through meek alone, since a
+    /// connection to its service shows whoever watches that the user looks
+    /// for Tor. Without bridges to prefer, and without a request that has a
+    /// meek bridge to go through, [`Session::new`](crate::Session::new)
+    /// fails.
     #[must_use]
     pub fn never_direct(mut self) -> Self {
         self.0.mode = Mode::Automatic { never_direct: true };
+        self
+    }
+
+    /// Asks the Tor Project for bridges as `request` says, where nothing else
+    /// works: for a country the user names, at an address the application
+    /// gives, or through meek.
+    #[cfg(feature = "fetch-bridges")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
+    #[must_use]
+    pub fn fetch_with(mut self, request: crate::bridge::Request) -> Self {
+        self.0.request = Some(request);
+        self
+    }
+
+    /// Never asks the Tor Project for bridges, and uses none it gave before.
+    #[cfg(feature = "fetch-bridges")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
+    #[must_use]
+    pub fn without_fetching(mut self) -> Self {
+        self.0.request = None;
         self
     }
 }
@@ -217,16 +320,32 @@ pub enum Way {
     Relays,
     /// The bridges the session is given.
     Bridges,
+    /// Bridges that the Tor Project gave an earlier time, kept in the
+    /// session's state.
+    Kept,
+    /// Bridges that the Tor Project is asked for now.
+    Fetched,
+}
+
+impl Way {
+    /// Returns whether it goes through bridges.
+    pub(crate) fn is_by_bridges(self) -> bool {
+        self != Self::Relays
+    }
 }
 
 impl Mode {
     /// Returns the ways of this mode in the order they are tried, given
-    /// whether there are any bridges.
-    pub(crate) fn ways(self, bridges: bool) -> Vec<Way> {
+    /// whether there are any `bridges`, any `kept` from the Tor Project, and
+    /// whether it may be asked to `fetch` some.
+    pub(crate) fn ways(self, bridges: bool, kept: bool, fetch: bool) -> Vec<Way> {
         let direct = !matches!(self, Self::Bridges | Self::Automatic { never_direct: true });
+        let automatic = matches!(self, Self::Automatic { .. });
         [
             (Way::Bridges, bridges && self != Self::Direct),
             (Way::Relays, direct),
+            (Way::Kept, kept && automatic),
+            (Way::Fetched, fetch && automatic),
         ]
         .into_iter()
         .filter_map(|(way, tried)| tried.then_some(way))

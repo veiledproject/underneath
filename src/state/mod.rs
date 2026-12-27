@@ -102,6 +102,10 @@ const ARTI_STATE: &str = "state/state";
 /// The way that worked last, in the working folder: [`note_way`] writes it.
 const WAY: &str = "way";
 
+/// The bridges the Tor Project gave, in the working folder: [`note_given`]
+/// writes them.
+const GIVEN: &str = "given";
+
 /// The guard set and the vanguard sets, in Arti's state folder.
 const GUARDS: &str = "guards.json";
 const VANGUARDS: &str = "vanguards.json";
@@ -294,10 +298,18 @@ impl Store {
         let restored = fits
             .then(|| seal::open(sealed, &self.identity, slots_to_try()))
             .flatten()
-            .and_then(|files| place(&files, work, self.drop_guards));
+            .and_then(|files| {
+                place(&files, work, self.drop_guards)?;
+                // A client starts from what a client left, and from nothing
+                // where the state holds only what the session noted.
+                let left = |file: &Kept| !matches!(file.kind, Kind::Way | Kind::Given);
+                Some(files.iter().any(left))
+            });
         self.read = Some(file);
-        if restored.is_some() {
-            return Restored::Warm;
+        match restored {
+            Some(true) => return Restored::Warm,
+            Some(false) => return Restored::Nothing,
+            None => {}
         }
         self.failed = true;
         empty(work);
@@ -420,6 +432,11 @@ impl Store {
                 // sealed: the seal it would replace keeps it.
                 Err(error) => return Err(error),
             }
+        }
+        // Kept whether or not a client ever started: when the Tor Project
+        // was asked has to outlast a run that reached nothing.
+        if let Ok(given) = fs::read(work.join(GIVEN)) {
+            files.push(kept(Kind::Given, "", given));
         }
         if files.is_empty() {
             return Ok(());
@@ -1026,6 +1043,9 @@ fn place(files: &[Kept], work: &Path, drop_guards: bool) -> Option<()> {
             Kind::Guards if file.name.is_empty() => state.join(GUARDS),
             Kind::Vanguards if file.name.is_empty() => state.join(VANGUARDS),
             Kind::Way if file.name.is_empty() && file.data.len() == WAY_LENGTH => work.join(WAY),
+            Kind::Given if file.name.is_empty() && file.data.len() <= LONGEST_GIVEN => {
+                work.join(GIVEN)
+            }
             _ => return None,
         };
         private_file(&path).ok()?.write_all(&file.data).ok()?;
@@ -1048,6 +1068,8 @@ fn way_note(way: Way, bridges: &[Bridge]) -> Vec<u8> {
     let mut note = vec![match way {
         Way::Relays => 1,
         Way::Bridges => 2,
+        // What is fetched in one run is kept in the next.
+        Way::Kept | Way::Fetched => 3,
     }];
     note.extend_from_slice(lines.finish().as_ref());
     note
@@ -1070,9 +1092,62 @@ pub(crate) fn note_way(work: &Path, way: Way, bridges: &[Bridge]) {
 pub(crate) fn noted_way(work: &Path, bridges: &[Bridge]) -> Option<Way> {
     // Restored at its one length, or written here.
     let note = fs::read(work.join(WAY)).ok()?;
-    [Way::Relays, Way::Bridges]
+    [Way::Relays, Way::Bridges, Way::Kept]
         .into_iter()
         .find(|way| note == way_note(*way, bridges))
+}
+
+/// The bridges the Tor Project gave.
+#[derive(Clone)]
+pub(crate) struct Given {
+    /// When it was last asked and answered.
+    pub(crate) asked: SystemTime,
+    /// In the order they are to be tried.
+    pub(crate) bridges: Vec<Bridge>,
+}
+
+/// The most bridges of the Tor Project's that are kept.
+pub(crate) const MOST_GIVEN: usize = 16;
+
+/// The longest note of them: the time, and each line with its end.
+const LONGEST_GIVEN: usize = 8 + MOST_GIVEN * (crate::bridge::LONGEST_LINE + 1);
+
+/// Notes `given` in `work`, for the state to keep. Without the note, a later
+/// run may ask again sooner.
+pub(crate) fn note_given(work: &Path, given: &Given) {
+    let asked = given
+        .asked
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut note = asked.to_be_bytes().to_vec();
+    for bridge in given.bridges.iter().take(MOST_GIVEN) {
+        note.extend_from_slice(bridge.line().as_bytes());
+        note.push(b'\n');
+    }
+    let path = work.join(GIVEN);
+    let _ = fs::remove_file(&path);
+    let _ = private_file(&path)
+        .and_then(|mut file| file.write_all(&note))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        });
+}
+
+/// Returns the bridges noted in `work`, if any note is there.
+pub(crate) fn noted_given(work: &Path) -> Option<Given> {
+    // Restored at a bounded length, or written here.
+    let note = fs::read(work.join(GIVEN)).ok()?;
+    let (asked, lines) = note.split_first_chunk()?;
+    let asked = Duration::from_secs(u64::from_be_bytes(*asked));
+    Some(Given {
+        asked: UNIX_EPOCH.checked_add(asked)?,
+        bridges: std::str::from_utf8(lines)
+            .ok()?
+            .lines()
+            .take(MOST_GIVEN)
+            .filter_map(|line| line.parse().ok())
+            .collect(),
+    })
 }
 
 /// Leaves `work` empty, overwriting its files first where it is on a
@@ -2305,6 +2380,36 @@ mod tests {
         }
         // Only a note of its length is restored.
         let long = [kept(Kind::Way, "", vec![1; WAY_LENGTH + 1])];
+        assert_eq!(place(&long, &dir.join("long"), false), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// They outlast a run whose client never started, and make no kept state
+    /// for a client to start from.
+    #[test]
+    fn the_bridges_given_are_kept_with_when_they_were_asked_for() {
+        let dir = folder_for("given");
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert!(noted_given(&work).is_none());
+        let bridge = |port: u16| {
+            let line = format!("192.0.2.7:{port} 4352E58420E68F5E40BF7C74FADDCCD9D1349413");
+            line.parse::<Bridge>().unwrap()
+        };
+        let asked = UNIX_EPOCH + Duration::from_hours(500_000);
+        let bridges: Vec<Bridge> = (1..40).map(bridge).collect();
+        note_given(&work, &Given { asked, bridges });
+        let mut store = store(&dir);
+        store.save(&work).unwrap();
+        let fresh = dir.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        assert_eq!(store.restore(&fresh), Restored::Nothing);
+        assert!(!store.started(), "nothing was wrong with it");
+        let given = noted_given(&fresh).unwrap();
+        assert_eq!(given.asked, asked);
+        let kept: Vec<Bridge> = (1..).map(bridge).take(MOST_GIVEN).collect();
+        assert_eq!(given.bridges, kept);
+        let long = [super::kept(Kind::Given, "", vec![b'x'; LONGEST_GIVEN + 1])];
         assert_eq!(place(&long, &dir.join("long"), false), None);
         let _ = fs::remove_dir_all(&dir);
     }
