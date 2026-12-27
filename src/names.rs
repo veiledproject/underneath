@@ -566,7 +566,12 @@ impl HostsFile {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > largest {
             return Err(too_large());
         }
-        let table = Table::of(&String::from_utf8_lossy(&bytes)).ok_or_else(too_large)?;
+        let table = Table::of(&String::from_utf8_lossy(&bytes)).ok_or_else(|| {
+            unreadable(
+                std::io::ErrorKind::FileTooLarge,
+                "it lists more than a million names",
+            )
+        })?;
         Ok(Some((Stamp::of(&metadata), table)))
     }
 }

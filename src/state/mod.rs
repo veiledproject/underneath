@@ -100,11 +100,11 @@ pub(crate) const STATE: &str = "state";
 pub(crate) const ARTI_STATE: &str = "state/state";
 
 /// The way that worked last, in the working folder: [`note_way`] writes it.
-const WAY: &str = "way";
+pub(crate) const WAY: &str = "way";
 
 /// The bridges the Tor Project gave, in the working folder: [`note_given`]
 /// writes them.
-const GIVEN: &str = "given";
+pub(crate) const GIVEN: &str = "given";
 
 /// The guard set and the vanguard sets, in Arti's state folder.
 pub(crate) const GUARDS: &str = "guards.json";

@@ -526,12 +526,16 @@ const GIVEN: [&str; 3] = [
     crate::arti::ADMITTED,
 ];
 
+/// The files the session itself writes beside them.
+const NOTES: [&str; 2] = [crate::state::WAY, crate::state::GIVEN];
+
 /// Returns whether the working folder at `folder` was left behind by a run,
 /// or does not exist at all.
 ///
-/// A left folder holds nothing but the folders the Tor client is given:
-/// its cache and state, and the empty folder of client keys that an onion
-/// address read while it was not published. No run guards it, which the
+/// A left folder holds nothing but the folders the Tor client is given (its
+/// cache and state, and the empty folder of client keys that an onion
+/// address read while it was not published) and the session's notes of the
+/// way that worked last and of the bridges it was given. No run guards it, which the
 /// system can tell on Unix. Elsewhere its lock has already told: a run
 /// opens its lock so that Windows lets no one delete it while it is open,
 /// so a folder without one belongs to no live run.
@@ -539,10 +543,13 @@ fn folder_is_left(folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
         return !folder.exists();
     };
-    let only_those = entries.take(GIVEN.len() + 1).all(|entry| {
+    let most = GIVEN.len() + NOTES.len();
+    let only_those = entries.take(most + 1).all(|entry| {
         entry.is_ok_and(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && GIVEN.iter().any(|name| entry.file_name() == *name)
+            let named = |names: &[&str]| names.iter().any(|name| entry.file_name() == *name);
+            entry.file_type().is_ok_and(|kind| {
+                (kind.is_dir() && named(&GIVEN)) || (kind.is_file() && named(&NOTES))
+            })
         })
     });
     if !only_those {
@@ -643,6 +650,7 @@ mod tests {
     const STARTING: &str = "00000000000000cc";
     #[cfg(unix)]
     const RUNNING: &str = "00000000000000dd";
+    const AUTOMATIC: &str = "00000000000000ff";
 
     /// Creates a working folder at `path` as a killed run leaves one, with
     /// one of Arti's files in it.
@@ -671,6 +679,11 @@ mod tests {
         left_by_a_run(&parent.join(UNPUBLISHED));
         fs::create_dir(parent.join(UNPUBLISHED).join(crate::arti::ADMITTED)).unwrap();
         fs::write(parent.join(format!("{UNPUBLISHED}{LOCK}")), b"").unwrap();
+        // One of an automatic session, with the bridges it was given.
+        left_by_a_run(&parent.join(AUTOMATIC));
+        for note in NOTES {
+            fs::write(parent.join(AUTOMATIC).join(note), b"x").unwrap();
+        }
 
         let second = WorkingDir::create_in(&base, APP).unwrap();
         assert!(live.path().join("arti").exists());
@@ -679,6 +692,7 @@ mod tests {
         assert!(!parent.join(UNLOCKED).exists());
         assert!(!parent.join(".00000000000000ee").exists());
         assert!(!parent.join(UNPUBLISHED).exists());
+        assert!(!parent.join(AUTOMATIC).exists());
         assert_ne!(second.path(), live.path());
 
         let path = live.path().to_owned();
