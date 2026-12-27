@@ -1097,31 +1097,20 @@ pub(crate) fn noted_way(work: &Path, bridges: &[Bridge]) -> Option<Way> {
         .find(|way| note == way_note(*way, bridges))
 }
 
-/// The bridges the Tor Project gave.
-#[derive(Clone)]
-pub(crate) struct Given {
-    /// When it was last asked and answered.
-    pub(crate) asked: SystemTime,
-    /// In the order they are to be tried.
-    pub(crate) bridges: Vec<Bridge>,
-}
+/// The longest note of the bridges the Tor Project gave: as long as its
+/// longest answer.
+const LONGEST_GIVEN: usize = 64 * 1024;
 
-/// The most bridges of the Tor Project's that are kept.
-pub(crate) const MOST_GIVEN: usize = 16;
-
-/// The longest note of them: the time, and each line with its end.
-const LONGEST_GIVEN: usize = 8 + MOST_GIVEN * (crate::bridge::LONGEST_LINE + 1);
-
-/// Notes `given` in `work`, for the state to keep. Without the note, a later
-/// run may ask again sooner.
-pub(crate) fn note_given(work: &Path, given: &Given) {
-    let asked = given
-        .asked
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let mut note = asked.to_be_bytes().to_vec();
-    for bridge in given.bridges.iter().take(MOST_GIVEN) {
-        note.extend_from_slice(bridge.line().as_bytes());
+/// Notes the bridges the Tor Project `given`, in the order they are to be
+/// tried, in `work`, for the state to keep.
+pub(crate) fn note_given(work: &Path, given: &[Bridge]) {
+    let mut note = Vec::new();
+    for bridge in given {
+        let line = bridge.line();
+        if note.len() + line.len() >= LONGEST_GIVEN {
+            break;
+        }
+        note.extend_from_slice(line.as_bytes());
         note.push(b'\n');
     }
     let path = work.join(GIVEN);
@@ -1134,20 +1123,11 @@ pub(crate) fn note_given(work: &Path, given: &Given) {
 }
 
 /// Returns the bridges noted in `work`, if any note is there.
-pub(crate) fn noted_given(work: &Path) -> Option<Given> {
+pub(crate) fn noted_given(work: &Path) -> Option<Vec<Bridge>> {
     // Restored at a bounded length, or written here.
-    let note = fs::read(work.join(GIVEN)).ok()?;
-    let (asked, lines) = note.split_first_chunk()?;
-    let asked = Duration::from_secs(u64::from_be_bytes(*asked));
-    Some(Given {
-        asked: UNIX_EPOCH.checked_add(asked)?,
-        bridges: std::str::from_utf8(lines)
-            .ok()?
-            .lines()
-            .take(MOST_GIVEN)
-            .filter_map(|line| line.parse().ok())
-            .collect(),
-    })
+    let note = fs::read_to_string(work.join(GIVEN)).ok()?;
+    let bridges = note.lines().filter_map(|line| line.parse().ok());
+    Some(bridges.take(crate::reach::MOST_BRIDGES).collect())
 }
 
 /// Leaves `work` empty, overwriting its files first where it is on a
@@ -2387,7 +2367,7 @@ mod tests {
     /// They outlast a run whose client never started, and make no kept state
     /// for a client to start from.
     #[test]
-    fn the_bridges_given_are_kept_with_when_they_were_asked_for() {
+    fn the_bridges_given_are_kept_as_far_as_the_note_goes() {
         let dir = folder_for("given");
         let work = dir.join("work");
         fs::create_dir_all(&work).unwrap();
@@ -2396,9 +2376,8 @@ mod tests {
             let line = format!("192.0.2.7:{port} 4352E58420E68F5E40BF7C74FADDCCD9D1349413");
             line.parse::<Bridge>().unwrap()
         };
-        let asked = UNIX_EPOCH + Duration::from_hours(500_000);
-        let bridges: Vec<Bridge> = (1..40).map(bridge).collect();
-        note_given(&work, &Given { asked, bridges });
+        let bridges: Vec<Bridge> = (1..2000).map(bridge).collect();
+        note_given(&work, &bridges);
         let mut store = store(&dir);
         store.save(&work).unwrap();
         let fresh = dir.join("fresh");
@@ -2406,10 +2385,9 @@ mod tests {
         assert_eq!(store.restore(&fresh), Restored::Nothing);
         assert!(!store.started(), "nothing was wrong with it");
         let given = noted_given(&fresh).unwrap();
-        assert_eq!(given.asked, asked);
-        let kept: Vec<Bridge> = (1..).map(bridge).take(MOST_GIVEN).collect();
-        assert_eq!(given.bridges, kept);
-        let long = [super::kept(Kind::Given, "", vec![b'x'; LONGEST_GIVEN + 1])];
+        assert_eq!(given, bridges[..crate::reach::MOST_BRIDGES]);
+        assert!(fs::read(fresh.join(GIVEN)).unwrap().len() <= LONGEST_GIVEN);
+        let long = [kept(Kind::Given, "", vec![b'x'; LONGEST_GIVEN + 1])];
         assert_eq!(place(&long, &dir.join("long"), false), None);
         let _ = fs::remove_dir_all(&dir);
     }

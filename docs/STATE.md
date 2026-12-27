@@ -287,7 +287,7 @@ kept. A record is restored only where its kind says:
 the database as `cache/dir.sqlite3`, a document under `cache/dir_blobs/`
 and only under a plain name, the guard and vanguard sets in
 `state/state/`, the way as `way`, if it is 33 bytes long, and the bridges
-the Tor Project gave as `given`, if no longer than 16 bridge lines can be.
+the Tor Project gave as `given`, if no longer than 64 KiB.
 With `Keep::StateWithNewGuards` the guard and vanguard
 sets are not restored, and the run keeps the new ones.
 
@@ -512,9 +512,8 @@ to the session from memory.
 ## What is kept, and why
 
 Keep exactly what lets the Tor client start warm, and nothing that records
-when the application ran before, with one exception: the time the Tor
-Project was asked for bridges, which keeps it from being asked too often.
-Any step that goes wrong costs only a cold start.
+when the application ran before. Any step that goes wrong costs only a
+cold start.
 
 ## What the Tor client writes
 
@@ -525,7 +524,7 @@ Any step that goes wrong costs only a cold start.
 | `state/guards.json` | Guard set. The Tor client randomises its dates by about 12 days. | Stored unchanged |
 | `state/vanguards.json` | Vanguard sets, for onion services. Written because the crate builds the Tor client's `vanguards` feature. | Stored unchanged |
 | `way` | Written by the crate in an automatic session: a byte for the way that worked, and the SHA-256 digest of the bridges given. | Stored unchanged |
-| `given` | Written by the crate in an automatic session that has asked the Tor Project for bridges: when it asked, in seconds since 1970 as 8 bytes, and the lines of at most 16 bridges it gave. They are kept so that it is asked at most once a day, and even if the session never reached Tor. | Stored unchanged |
+| `given` | Written by the crate in an automatic session that the Tor Project has given bridges: their lines, in the order to try them in. They are kept even if the session never reached Tor, and are tried before the Tor Project is asked again. | Stored unchanged |
 | `state/circuit_timeouts.json` | Histogram of this user's circuit build times | Not stored |
 | `dir.lock`, `state/state.lock`, SQLite journal files | Locks and transient files | Not stored |
 | `pt_state/`, and the onion services' state folders | Pluggable transports' working state, and the replay logs and introduction points of onion services | Not stored |

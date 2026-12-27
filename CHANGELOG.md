@@ -39,7 +39,7 @@ follows Underneath's pin, as the guide's Building section says.
   `ErrorKind::NoBridges` says why there are none. They are behind the feature
   `fetch-bridges`, which is on by default.
 - An automatic session asks for bridges by itself when nothing else works,
-  once a day at most, tries them, and keeps them for its next runs.
+  tries them, and keeps them for its next runs.
   `fetch_with` changes what it asks, and `without_fetching` has it ask
   nobody. The session's ways are then `Way::Kept` and `Way::Fetched`.
 

@@ -15,7 +15,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How long a way may take in all, so that every start ends, and one that is
 /// only let through in drops is left too.
-const LONGEST: Duration = Duration::from_mins(5);
+pub(crate) const LONGEST: Duration = Duration::from_mins(5);
 
 /// How much has to arrive for a way to count as getting somewhere. Tor's
 /// directory comes in documents of hundreds of kilobytes, and nothing else

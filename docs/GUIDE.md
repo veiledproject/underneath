@@ -900,17 +900,21 @@ optional, for a program that wants more of Tor than private connections.
   Tor Project is asked for, and "kept" are those it gave an earlier time,
   in the session's state. A way the session does not have is passed over.
   - **The Tor Project is asked for bridges only when nothing else works**,
-    and once a day at most. While any way before works, its service is
+    and once in a start. While any way before works, its service is
     neither connected to nor looked up. It is not asked without a network,
     or after a try that showed the machine's clock to be wrong, since no
     bridge helps with either. If it says that no transport works in the
     country, the ones it gives by default are asked for. The bridges are
-    tried in its order, two at a time and eight at most, until one works.
+    tried a few at a time until one works, those of the transports built in
+    first. How often a start is made is the application's to decide: the
+    service gives everyone on the same network the same bridges for a day
+    or so, so to ask it more often gains nothing.
     A session on a private network asks only a service of its own.
   - **What the session asks can be changed**, with a `bridge::Request` given
     to `fetch_with`: the country, where the user names one; the address of
-    the service, where its name is not to be looked up; or a meek bridge to
-    go through, where the service is blocked. `without_fetching` asks
+    the service, where its name is not to be looked up; or meek bridges to
+    go through, where the service is blocked or the request is to be
+    hidden. `without_fetching` asks
     nobody. A session with `never_direct` asks through meek alone, so
     without such a request it needs bridges to prefer, and `Session::new`
     fails without either.
@@ -1095,16 +1099,21 @@ optional, for a program that wants more of Tor than private connections.
   - **Bridges can be fetched** from the Tor Project, whose service knows what
     works in which country: `session.fetch_bridges(&Request::new()).await`
     asks it once, over a connection of its own outside Tor, and returns an
-    `Answer`. It has the bridges in the service's order, of the transports the
-    session has, each with whether it is one that everybody gets, and whether
-    the service holds that a bridge is needed at all. If there are none,
-    `ErrorKind::NoBridges` says why. No bridge is tried, the Tor client is
+    `Answer`. It has the bridges of every transport the session has, those
+    built in and those of its programs, and bridges without one, each with whether it is one that everybody gets, and whether
+    the service holds that a bridge is needed at all. They come in the order to try them
+    in: the transports built in first, and one of each of the service's
+    lists in turn. If there are none, `ErrorKind::NoBridges` says why. No bridge is tried, the Tor client is
     neither started nor needed, and nothing is kept. This needs the feature
     `fetch-bridges`, which is on by default. An automatic session does it by
     itself; do it in an application that shows the user what it found.
     Bridges are few: ask when the user wants one, or when nothing else
-    works. The crate ships no meek bridge to ask through. `Request::by_meek`
-    takes one the application has from whoever runs it.
+    works. `Request::by_meek` takes a meek bridge that leads to the service, and
+    can be called for several, since such bridges are blocked and replaced:
+    the request goes through the first that works, and openly only if none
+    does. The crate ships none, and the application has them from whoever
+    runs them. A line without a fingerprint, which the service gives for a
+    meek bridge in some countries, is left out.
 
     ```rust,no_run
     use underneath::bridge::Request;

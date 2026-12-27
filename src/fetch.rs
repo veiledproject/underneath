@@ -16,6 +16,7 @@ use underneath_transports::Service;
 use crate::bridge::Bridge;
 use crate::direct::ConnectRelay;
 use crate::error::{Error, ErrorKind};
+use crate::reach::MOST_BRIDGES;
 use crate::session::{Tried, Tries};
 
 /// Where the service is.
@@ -26,17 +27,16 @@ const SERVICE: &str = "https://bridges.torproject.org/moat/circumvention/";
 const ASKING: Duration = Duration::from_secs(30);
 
 /// The most bytes of an answer. The longest known has a few thousand.
-const LONGEST_ANSWER: usize = 64 * 1024;
-
-/// The most bridges taken from an answer.
-pub(crate) const MOST_OFFERS: usize = 32;
+pub(crate) const LONGEST_ANSWER: usize = 64 * 1024;
 
 /// What to ask the Tor Project for, given to
 /// [`Session::fetch_bridges`](crate::Session::fetch_bridges) or to
 /// [`Automatic::fetch_with`](crate::Automatic::fetch_with).
 ///
-/// By default the service is asked openly for what works in the country the
-/// request comes from, which it finds from the address it sees.
+/// By default the service is asked for what works in the country the request
+/// comes from, which it finds from the address it sees. It is asked for
+/// bridges of every transport the session has, those built in and those of
+/// its programs, and for bridges without one.
 ///
 /// # Examples
 ///
@@ -52,7 +52,8 @@ pub struct Request {
     country: Option<String>,
     defaults: bool,
     at: Option<SocketAddr>,
-    meek: Option<Bridge>,
+    meek: Vec<Bridge>,
+    too_many: bool,
     never_direct: bool,
     /// Another service than the Tor Project's, with the certificate of the
     /// authority that vouches for it.
@@ -101,7 +102,13 @@ impl Request {
     }
 
     /// Asks through `bridge`, a meek bridge that leads to the service in
-    /// place of a relay, if the service cannot be reached openly.
+    /// place of a relay, and openly only if that fails.
+    ///
+    /// Call it again for each further one, at most 256: they are gone through
+    /// in the order given, so that one that no longer works, or is blocked,
+    /// costs some time and no more. More fail with
+    /// [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig) when the
+    /// request is used.
     ///
     /// Whoever watches the network then sees a connection to the website the
     /// line gives as `front`. The request is encrypted for the service
@@ -111,14 +118,19 @@ impl Request {
     /// looked at.
     #[must_use]
     pub fn by_meek(mut self, bridge: Bridge) -> Self {
-        self.meek = Some(bridge);
+        if self.meek.len() < MOST_BRIDGES {
+            self.meek.push(bridge);
+        } else {
+            self.too_many = true;
+        }
         self
     }
 
     /// Never asks openly, only as [`Request::by_meek`] says.
     ///
     /// A connection to the service shows whoever watches the network that
-    /// the user looks for a bridge.
+    /// the user looks for a bridge. Neither are bridges without a transport
+    /// asked for then, since a connection to one can be recognized as Tor's.
     #[must_use]
     pub fn never_direct(mut self) -> Self {
         self.never_direct = true;
@@ -159,8 +171,15 @@ impl Request {
                 "the address of the service that gives bridges is none to connect to",
             ));
         }
-        if let Some(bridge) = &self.meek
-            && crate::arti::by_meek(bridge).is_none()
+        if self.too_many {
+            return Err(Error::invalid_config(
+                "there are more than 256 bridges to ask for bridges through",
+            ));
+        }
+        if self
+            .meek
+            .iter()
+            .any(|bridge| crate::arti::by_meek(bridge).is_none())
         {
             return Err(Error::invalid_config(
                 "the bridge to ask for bridges through is not one the meek built in can use",
@@ -172,8 +191,8 @@ impl Request {
     /// Fails if a session that looks a server's name up as `lookup` says has
     /// no way to the service.
     pub(crate) fn check_lookup(&self, lookup: bool) -> Result<(), Error> {
-        let by_meek = self.meek.as_ref().and_then(crate::arti::by_meek);
-        if by_meek.is_some_and(|looked_up| lookup || !looked_up) {
+        let usable = |bridge| crate::arti::by_meek(bridge).is_some_and(|name| lookup || !name);
+        if self.meek.iter().any(usable) {
             return Ok(());
         }
         if self.never_direct {
@@ -220,8 +239,34 @@ impl Request {
         self.defaults
     }
 
-    /// Asks for bridges of `transports`, over connections made by `connect`,
-    /// in each manner that is not over in `tries`.
+    /// Returns what the service calls the kinds of bridges to ask for, where
+    /// the session has `transports`.
+    fn kinds<'a>(&self, transports: &[&'a str]) -> Vec<&'a str> {
+        let mut kinds = Vec::new();
+        for &transport in transports {
+            match transport {
+                // It gives lines that begin with `meek_lite` under both.
+                "meek_lite" => kinds.extend(["meek", "meek-azure"]),
+                other => kinds.push(other),
+            }
+        }
+        if !self.never_direct {
+            kinds.push("vanilla");
+        }
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    /// Returns the ways to ask, in their order: through each meek bridge,
+    /// which hides what is asked for, and then openly.
+    fn ways(&self) -> Vec<Option<&Bridge>> {
+        let openly = (!self.never_direct).then_some(None);
+        self.meek.iter().map(Some).chain(openly).collect()
+    }
+
+    /// Asks for bridges a session with `transports` can use, over connections
+    /// made by `connect`, in each way that is not over in `tries`.
     pub(crate) async fn ask(
         &self,
         transports: &[&str],
@@ -233,22 +278,17 @@ impl Request {
         if let Some(country) = &self.country {
             body.insert("country".to_owned(), country.to_ascii_lowercase().into());
         }
-        body.insert("transports".to_owned(), transports.into());
+        body.insert("transports".to_owned(), self.kinds(transports).into());
         let body = Value::Object(body).to_string();
         let mut failed = None;
-        for meek in [false, true] {
-            if (!meek && self.never_direct) || (meek && self.meek.is_none()) {
+        for meek in self.ways() {
+            let way = meek.map_or(Tried::AskingOpenly, |bridge| {
+                Tried::AskingThrough(bridge.clone())
+            });
+            if tries.is_over(&way) {
                 continue;
             }
-            let manner = if meek {
-                Tried::AskingByMeek
-            } else {
-                Tried::AskingOpenly
-            };
-            if tries.is_over(&manner) {
-                continue;
-            }
-            let this = tries.begin(manner);
+            let this = tries.begin(way);
             let asking = self.post(&service, meek, body.as_bytes(), &connect);
             let asked = crate::runtime::on_own(tokio::time::timeout(ASKING, Box::pin(asking)))
                 .await
@@ -272,11 +312,11 @@ impl Request {
     async fn post(
         &self,
         service: &Service,
-        meek: bool,
+        meek: Option<&Bridge>,
         body: &[u8],
         connect: &Arc<dyn ConnectRelay>,
     ) -> std::io::Result<(u16, Vec<u8>)> {
-        if meek && let Some(bridge) = &self.meek {
+        if let Some(bridge) = meek {
             let stream = crate::arti::through(bridge, Arc::clone(connect)).await?;
             return service.post(stream, body, LONGEST_ANSWER).await;
         }
@@ -311,11 +351,18 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Returns the bridges, the most useful transport for the country first.
+    /// Returns the bridges, in the order to try them in.
+    ///
+    /// The service has a list for each kind of bridge, the most useful for
+    /// the country first, and those everybody gets apart from those for this
+    /// user. The bridges are of each list in turn, so that every kind comes
+    /// early, and begin with the kinds that need no
+    /// [`Transport`](crate::bridge::Transport).
     ///
     /// Those the session could not use are left out: one of a transport it
-    /// lacks, or at an address it does not connect to. None of them has been
-    /// tried.
+    /// lacks, or at an address it does not connect to, or one whose line
+    /// has no fingerprint, since whoever answered there would be taken for
+    /// it. None of them has been tried.
     pub fn offers(&self) -> &[Offer] {
         &self.offers
     }
@@ -358,7 +405,7 @@ impl Answer {
             .get("settings")
             .and_then(Value::as_array)
             .ok_or_else(unread)?;
-        let mut offers = Vec::new();
+        let mut lists = Vec::new();
         for setting in settings {
             let Some(bridges) = setting.get("bridges") else {
                 continue;
@@ -366,15 +413,15 @@ impl Answer {
             // Anything but the list Tor Browser ships is for this user.
             let public = bridges.get("source").and_then(Value::as_str) == Some("builtin");
             let lines = bridges.get("bridge_strings").and_then(Value::as_array);
-            for line in lines.into_iter().flatten() {
-                if offers.len() == MOST_OFFERS {
-                    break;
-                }
-                if let Some(bridge) = line.as_str().and_then(|line| line.parse().ok())
-                    && !offers.iter().any(|offer: &Offer| offer.bridge == bridge)
-                {
-                    offers.push(Offer { bridge, public });
-                }
+            let list: Vec<_> = lines
+                .into_iter()
+                .flatten()
+                .filter_map(|line| line.as_str()?.parse().ok())
+                .map(|bridge| Offer { bridge, public })
+                .take(MOST_BRIDGES)
+                .collect();
+            if !list.is_empty() {
+                lists.push(list);
             }
         }
         let country = answer
@@ -383,7 +430,7 @@ impl Answer {
             .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
             .map(str::to_ascii_lowercase);
         Ok(Self {
-            offers,
+            offers: in_turn(lists),
             needed: !settings.is_empty(),
             country,
         })
@@ -411,6 +458,32 @@ impl Offer {
     pub fn is_public(&self) -> bool {
         self.public
     }
+}
+
+/// Returns the offers of `lists`, one of each in turn, beginning with the
+/// lists whose transport needs no program.
+///
+/// Each list is of one kind of bridge, and a kind that is blocked is blocked
+/// as a whole, as the public ones are first: whoever goes through the first
+/// few should meet every kind.
+fn in_turn(mut lists: Vec<Vec<Offer>>) -> Vec<Offer> {
+    lists.sort_by_key(|list| {
+        list.first()
+            .is_some_and(|offer| crate::session::by_program(&offer.bridge))
+    });
+    let longest = lists.iter().map(Vec::len).max().unwrap_or_default();
+    let mut offers: Vec<Offer> = Vec::new();
+    for turn in 0..longest {
+        for offer in lists.iter().filter_map(|list| list.get(turn)) {
+            if offers.len() == MOST_BRIDGES {
+                return offers;
+            }
+            if !offers.iter().any(|before| before.bridge == offer.bridge) {
+                offers.push(offer.clone());
+            }
+        }
+    }
+    offers
 }
 
 /// Why no bridges were fetched, in
@@ -472,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_read_in_the_services_order() {
+    fn an_answer_is_read_whatever_else_is_in_it() {
         let answer = format!(
             r#"{{"settings": [
                 {{"bridges": {{"type": "obfs4", "source": "bridgedb", "bridge_strings":
@@ -488,13 +561,107 @@ mod tests {
             .map(|offer| (offer.bridge().line(), offer.is_public()))
             .collect();
         let [one, two] = [ONE, TWO].map(|line| line.parse::<Bridge>().unwrap());
-        assert_eq!(read, [(one.line(), false), (two.line(), true)]);
+        let mut expected = [(one.line(), false), (two.line(), true)];
+        if cfg!(not(feature = "obfs4")) {
+            // It needs a program, and the other needs none.
+            expected.reverse();
+        }
+        assert_eq!(read, expected);
         assert!(answer.is_needed());
         assert_eq!(answer.country(), Some("de"));
         let none = Answer::read(br#"{"settings": [], "country": "se"}"#).unwrap();
         assert!(!none.is_needed() && none.offers().is_empty());
         // The debug output shows no bridge.
         assert!(!format!("{answer:?}").contains("192.0.2"));
+    }
+
+    /// The kinds the session has built in come first, and no long list keeps
+    /// another waiting.
+    #[test]
+    fn every_kind_of_bridge_has_its_turn() {
+        let line = |kind: &str, last: u32| {
+            let id = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+            format!("{kind} 192.0.2.{last}:443 {id} a=b")
+        };
+        let list = |kind: &str, lasts: std::ops::Range<u32>| {
+            let lines: Vec<_> = lasts
+                .map(|last| format!("{:?}", line(kind, last)))
+                .collect();
+            format!(
+                r#"{{"bridges": {{"bridge_strings": [{}]}}}}"#,
+                lines.join(",")
+            )
+        };
+        let answer = format!(
+            r#"{{"settings": [{}, {}, {}]}}"#,
+            list("snowflake", 1..3),
+            list("obfs4", 10..50),
+            list("obfs4", 100..102),
+        );
+        let answer = Answer::read(answer.as_bytes()).unwrap();
+        let order: Vec<_> = answer
+            .offers()
+            .iter()
+            .map(|offer| offer.bridge().addr().ip().to_string())
+            .map(|ip| ip.rsplit('.').next().unwrap().parse::<u32>().unwrap())
+            .collect();
+        #[cfg(feature = "obfs4")]
+        assert_eq!(order[..8], [10, 100, 1, 11, 101, 2, 12, 13]);
+        #[cfg(not(feature = "obfs4"))]
+        assert_eq!(order[..8], [1, 10, 100, 2, 11, 101, 12, 13]);
+        assert_eq!(order.len(), 44);
+    }
+
+    /// Asked by its name in a line, the service has no meek bridge.
+    #[test]
+    fn the_service_is_asked_by_its_own_names_for_the_kinds() {
+        let transports = ["meek_lite", "obfs4", "snowflake"];
+        let kinds = ["meek", "meek-azure", "obfs4", "snowflake", "vanilla"];
+        assert_eq!(Request::new().kinds(&transports), kinds);
+        // A bridge without a transport is seen to be Tor's.
+        let hidden = Request::new().never_direct();
+        assert_eq!(hidden.kinds(&transports), kinds[..4]);
+    }
+
+    #[test]
+    fn the_service_is_asked_through_meek_first() {
+        let [one, two]: [Bridge; 2] = [ONE, TWO].map(|line| line.parse().unwrap());
+        let request = Request::new().by_meek(one.clone()).by_meek(two.clone());
+        assert_eq!(request.ways(), [Some(&one), Some(&two), None]);
+        let hidden = request.never_direct();
+        assert_eq!(hidden.ways().len(), 2);
+        assert_eq!(Request::new().ways().len(), 1);
+        let many =
+            (0..=MOST_BRIDGES).fold(Request::new(), |request, _| request.by_meek(one.clone()));
+        assert_eq!(many.ways().len(), MOST_BRIDGES + 1);
+        assert!(many.too_many && many.check().is_err());
+    }
+
+    /// Lines as the service gives them: long ones, with addresses that stand
+    /// for none, and parameters of the Tor Project's own clients.
+    #[test]
+    fn every_form_of_line_the_service_gives_is_read() {
+        let id = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+        let ice = "stun:stun.example.net:3478,".repeat(12);
+        for line in [
+            format!("192.0.2.3:443 {id}"),
+            format!("webtunnel [2001:db8::7]:443 {id} url=https://example.net/a ver=0.0.3"),
+            format!(
+                "snowflake 192.0.2.3:80 {id} fingerprint={id} url=https://a.example.net/ \
+                 fronts=b.example.net,c.example.net ice={ice} utls-imitate=hellorandomizedalpn"
+            ),
+            format!(
+                "meek_lite 192.0.2.20:80 {id} url=https://a.example.net front=b.example.net \
+                 utls=HelloRandomizedALPN"
+            ),
+        ] {
+            let answer =
+                format!(r#"{{"settings": [{{"bridges": {{"bridge_strings": [{line:?}]}}}}]}}"#);
+            let answer = Answer::read(answer.as_bytes()).unwrap();
+            assert_eq!(answer.offers().len(), 1, "{line}");
+            let at = answer.offers()[0].bridge().addr();
+            assert!(crate::net::zone::is_public(at.ip()), "{at}");
+        }
     }
 
     #[test]
@@ -519,8 +686,8 @@ mod tests {
     }
 
     #[test]
-    fn no_more_bridges_are_taken_than_a_session_needs() {
-        let lines: Vec<String> = (0..200)
+    fn no_more_bridges_are_taken_than_a_session_holds() {
+        let lines: Vec<String> = (1..400)
             .map(|port| {
                 format!(
                     "\"192.0.2.8:{} 4352E58420E68F5E40BF7C74FADDCCD9D1349413\"",
@@ -533,7 +700,7 @@ mod tests {
             lines.join(",")
         );
         let answer = Answer::read(answer.as_bytes()).unwrap();
-        assert_eq!(answer.offers().len(), MOST_OFFERS);
+        assert_eq!(answer.offers().len(), MOST_BRIDGES);
         assert_eq!(answer.country(), None);
     }
 

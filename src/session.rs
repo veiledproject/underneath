@@ -14,9 +14,9 @@ use crate::config::{Config, RelaySetup};
 use crate::direct::{ConnectRelay, RelayConnecting};
 use crate::error::{Error, ErrorKind};
 use crate::gate::Exposure;
-use crate::pathfinder::{Pathfinder, Reading, Verdict};
+use crate::pathfinder::{LONGEST, Pathfinder, Reading, Verdict};
 use crate::reach::{Mode, Reach, Way};
-use crate::state::{Given, Restored, Store};
+use crate::state::{Restored, Store};
 use crate::working_dir::WorkingDir;
 
 /// Receives [`Event`]s: the session's observers, or a handle's.
@@ -387,7 +387,7 @@ pub(crate) struct Shared {
     changing: AtomicUsize,
     /// The bridges the Tor Project gave, once the kept state has been looked
     /// into or it has been asked.
-    given: Mutex<Option<Given>>,
+    given: Mutex<Option<Vec<crate::bridge::Bridge>>>,
 }
 
 /// How many bridges a session tries at a time.
@@ -704,9 +704,8 @@ struct Starting {
     sought: Option<Arc<Reach>>,
     /// What that search has tried of the Tor Project's bridges.
     tries: Tries,
-    /// Whether the Tor Project had none for the country, and is still to be
-    /// asked for those it gives by default.
-    defaults: bool,
+    /// What that search has still to ask the Tor Project for.
+    asking: Asking,
     /// Whether the working folder holds the restored kept state and no
     /// start from it has failed. When one fails, whichever call it fails
     /// in starts again from nothing.
@@ -718,6 +717,23 @@ struct Starting {
     over: bool,
 }
 
+/// What a search has still to ask the Tor Project for, should it come to that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "fetch-bridges"),
+    expect(dead_code, reason = "nobody is asked without the feature")
+)]
+enum Asking {
+    /// The bridges it has for the country.
+    #[default]
+    Bridges,
+    /// Those it gives by default, having none for the country that the
+    /// session can use.
+    Defaults,
+    /// Nothing more: it has answered.
+    Nothing,
+}
+
 /// One thing tried to get on by bridges the Tor Project gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tried {
@@ -726,9 +742,9 @@ pub(crate) enum Tried {
     /// Asking the Tor Project for some, openly.
     #[cfg(feature = "fetch-bridges")]
     AskingOpenly,
-    /// Asking it through meek.
+    /// Asking it through this meek bridge.
     #[cfg(feature = "fetch-bridges")]
-    AskingByMeek,
+    AskingThrough(crate::bridge::Bridge),
 }
 
 /// How long each was tried, in all, by the starts of one search. A start cut
@@ -823,7 +839,7 @@ impl Starting {
     fn search(&mut self, finder: Option<Pathfinder>) {
         self.finder = finder;
         self.tries.clear();
-        self.defaults = false;
+        self.asking = Asking::default();
     }
 
     /// Seals what is worth keeping, once, and removes the working folder.
@@ -1612,17 +1628,16 @@ impl Session {
 
     /// Asks the Tor Project for bridges, once, as `request` says.
     ///
-    /// Its service knows what works in which country. The bridges come in its
-    /// order, and none has been tried: [`Session::check_bridge`] tries one,
-    /// and [`Session::set_reach`] has the session use it. The Tor client is
+    /// Its service knows what works in which country. None of the bridges has
+    /// been tried: [`Session::check_bridge`] tries one, and
+    /// [`Session::set_reach`] has the session use it. The Tor client is
     /// neither started nor needed, and nothing is changed or kept.
     ///
     /// Bridges are few, and the Tor Project gives them to those who cannot do
-    /// without. Ask when the user wants one or nothing else works, not ahead
-    /// of need, and not again and again: the service gives everyone on the
-    /// same network the same ones for a day or so. An automatic session
-    /// ([`Reach::automatic`]) keeps to this by itself, and asks when it has
-    /// to.
+    /// without, so ask when the user wants one or nothing else works. It
+    /// gains nothing to ask often: the service gives everyone on the same
+    /// network the same ones for a day or so. An automatic session
+    /// ([`Reach::automatic`]) asks by itself when it has to.
     ///
     /// The request goes outside Tor, over a connection that
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) sets up.
@@ -1639,7 +1654,7 @@ impl Session {
     /// make such a request; with [`ErrorKind::Stopped`] if the session has
     /// stopped or stops meanwhile; and with [`ErrorKind::Obsolete`] if the
     /// Tor network requires what the build lacks. It takes 30 seconds at
-    /// most, and as long again through meek. The error holds the crate's
+    /// most for each way of asking: every meek bridge given, and openly. The error holds the crate's
     /// [`Error`].
     ///
     /// # Examples
@@ -3047,7 +3062,7 @@ impl Shared {
             && finder.resume(looked.elapsed())
         {
             starting.tries.clear();
-            starting.defaults = false;
+            starting.asking = Asking::default();
         }
         loop {
             let now = self.reach();
@@ -3076,10 +3091,7 @@ impl Shared {
                 let finder = Pathfinder::new(self.ways(&reach), last).ok_or_else(|| {
                     Error::io(
                         ErrorKind::TorUnreachable,
-                        std::io::Error::other(
-                            "the Tor Project gave no bridge the session can use, and was asked \
-                             less than a day ago",
-                        ),
+                        std::io::Error::other("the session has no way to the Tor network"),
                     )
                 })?;
                 let way = finder.way();
@@ -3322,14 +3334,11 @@ impl Shared {
 
     /// Returns the ways the session may go by now, in order.
     fn ways(&self, reach: &Reach) -> Vec<Way> {
-        let (kept, asked) = match &*crate::locked(&self.given) {
-            Some(given) => (
-                given.bridges.iter().any(|bridge| self.takes(reach, bridge)),
-                was_asked_today(given.asked),
-            ),
-            None => (false, false),
-        };
-        reach.ways(kept && reach.keeps(), !asked && reach.fetches(&self.config))
+        let kept = crate::locked(&self.given)
+            .iter()
+            .flatten()
+            .any(|bridge| self.takes(reach, bridge));
+        reach.ways(kept && reach.keeps(), reach.fetches(&self.config))
     }
 
     /// Returns whether a bridge the Tor Project gave is one the session can
@@ -3374,9 +3383,9 @@ impl Shared {
                 // Answered already in a start that was cut short, it is asked
                 // no more than for the rest.
                 #[cfg(feature = "fetch-bridges")]
-                while starting.defaults || self.ways(reach).contains(&Way::Fetched) {
-                    let asking = self.ask_for_bridges(reach, starting.defaults, &starting.tries);
-                    starting.defaults = self.while_sought(reach, asking).await??;
+                while starting.asking != Asking::Nothing {
+                    let asking = self.ask_for_bridges(reach, starting.asking, &starting.tries);
+                    starting.asking = self.while_sought(reach, asking).await??;
                     self.note_given_in(dir);
                     // At once, since nothing may work.
                     if let Some(store) = &mut starting.store {
@@ -3385,42 +3394,39 @@ impl Shared {
                 }
             }
         }
-        let mut given: Vec<_> = crate::locked(&self.given)
-            .as_ref()
-            .map(|given| given.bridges.clone())
-            .unwrap_or_default();
+        let mut given: Vec<_> = crate::locked(&self.given).clone().unwrap_or_default();
         let tries = &starting.tries;
         given.retain(|bridge| {
             self.takes(reach, bridge) && !tries.is_over(&Tried::Bridge(bridge.clone()))
         });
-        given.truncate(MOST_TRIED);
-        let works = self
-            .while_sought(reach, self.working_among(&given, tries))
-            .await??;
+        let trying = self.while_sought(reach, self.working_among(&given, tries));
+        let works = crate::runtime::on_own(tokio::time::timeout(LONGEST, trying))
+            .await
+            .map_err(|error| Error::io(ErrorKind::Failed, error))?
+            .unwrap_or(Err(NotStarted::Left(Blockage::TorUnreachable)))??;
         if let Some(given) = &mut *crate::locked(&self.given) {
             // Next time it is tried first.
-            given.bridges.sort_by_key(|bridge| *bridge != works);
+            given.sort_by_key(|bridge| *bridge != works);
         }
         self.note_given_in(dir);
         Ok(vec![works])
     }
 
     /// Asks the Tor Project for bridges, once, for those it gives by default
-    /// if `defaults`, and holds on to what it gives. Returns whether it is
-    /// still to be asked for the defaults, having none for the country that
-    /// the session can use.
+    /// if `asking` says so, and holds on to what it gives. Returns what it is
+    /// still to be asked for.
     #[cfg(feature = "fetch-bridges")]
     async fn ask_for_bridges(
         &self,
         reach: &Reach,
-        defaults: bool,
+        asking: Asking,
         tries: &Tries,
-    ) -> Result<bool, NotStarted> {
+    ) -> Result<Asking, NotStarted> {
         use crate::bridge::NotFetched;
         let Some(mut request) = reach.request(&self.config) else {
             return Err(NotStarted::Left(Blockage::TorUnreachable));
         };
-        if defaults {
+        if asking == Asking::Defaults {
             request = request.defaults();
         }
         let names = self.config.transport_names();
@@ -3440,26 +3446,23 @@ impl Shared {
                 _ => (Vec::new(), false),
             },
         };
-        let mut usable: Vec<_> = bridges
+        let usable: Vec<_> = bridges
             .into_iter()
             .filter(|bridge| self.takes(reach, bridge))
             .collect();
-        usable.truncate(crate::state::MOST_GIVEN);
         let more = more && usable.is_empty() && !request.is_for_defaults();
-        let mut given = crate::locked(&self.given);
-        if usable.is_empty()
-            && let Some(before) = given.take()
-        {
-            usable = before.bridges;
+        // Those given before are better than none.
+        if !usable.is_empty() {
+            *crate::locked(&self.given) = Some(usable);
         }
-        *given = Some(Given {
-            asked: std::time::SystemTime::now(),
-            bridges: usable,
-        });
-        Ok(more)
+        Ok(if more {
+            Asking::Defaults
+        } else {
+            Asking::Nothing
+        })
     }
 
-    /// Tries `bridges` in their order, two at a time, and returns the first
+    /// Tries `bridges` in their order, a few at a time, and returns the first
     /// that works. How long each is tried is noted in `tries`.
     async fn working_among(
         &self,
@@ -3478,7 +3481,12 @@ impl Shared {
                 let this = tries.begin(Tried::Bridge(bridge.clone()));
                 under_way.push(Box::pin(async move {
                     let trial = self.check_bridge_by(bridge, Arc::new(relays));
-                    let works = matches!(tokio::time::timeout(TRIED_FOR, trial).await, Ok(Ok(_)));
+                    let long = if by_program(bridge) {
+                        TRIED_BY_PROGRAM_FOR
+                    } else {
+                        TRIED_FOR
+                    };
+                    let works = matches!(tokio::time::timeout(long, trial).await, Ok(Ok(_)));
                     this.ended(works);
                     works.then_some(bridge)
                 }));
@@ -3615,28 +3623,25 @@ impl Shared {
     }
 }
 
-/// How many of the Tor Project's bridges one start tries, and for how long
-/// each. A trial by the application may take longer.
-const MOST_TRIED: usize = 8;
+/// Returns whether `bridge` needs a transport that is not built in, and so a
+/// program.
+pub(crate) fn by_program(bridge: &crate::bridge::Bridge) -> bool {
+    bridge
+        .transport()
+        .is_some_and(|name| underneath_transports::Transport::named(name).is_none())
+}
+
+/// For how long a start tries each of the Tor Project's bridges. A trial by
+/// the application may take longer.
 const TRIED_FOR: Duration = Duration::from_secs(20);
 
-/// How many of them are tried at the same time. More would stand out to
-/// whoever watches the network.
-const TRIED_AT_ONCE: usize = 2;
+/// The same for a bridge that a transport's program connects to. snowflake
+/// has to find a volunteer first, and often a second one.
+const TRIED_BY_PROGRAM_FOR: Duration = Duration::from_secs(40);
 
-/// How long after the Tor Project was asked for bridges it is not asked
-/// again. It gives the same ones all day.
-const ASKED_AGAIN: Duration = Duration::from_hours(24);
-
-/// Returns whether `asked` is less than a day away. If it lies ahead, the
-/// clock has been set back since.
-fn was_asked_today(asked: std::time::SystemTime) -> bool {
-    let now = std::time::SystemTime::now();
-    let away = now
-        .duration_since(asked)
-        .unwrap_or_else(|ahead| ahead.duration());
-    away < ASKED_AGAIN
-}
+/// How many of them are tried at the same time: enough for every kind to have
+/// its turn early, and too few to stand out to whoever watches the network.
+const TRIED_AT_ONCE: usize = 4;
 
 /// How often a client that is starting is looked at.
 const LOOK_AT_START: Duration = Duration::from_millis(100);
@@ -4279,38 +4284,19 @@ mod tests {
         starting.sought = Some(reach);
     }
 
-    /// The Tor Project is asked once a day, whatever the clock has done since,
-    /// and what it gave is used as long as the application lets it.
     #[cfg(feature = "fetch-bridges")]
     #[test]
-    fn the_tor_project_is_asked_for_bridges_once_a_day() {
+    fn the_bridges_kept_are_a_way_before_those_to_ask_for() {
         let session = session();
         let shared = &session.shared;
         let (relays, kept, fetched) = (Way::Relays, Way::Kept, Way::Fetched);
         let bridge = bridge_at("198.51.100.7:443".parse().unwrap());
         let automatic = Reach::from(Reach::automatic());
         assert_eq!(shared.ways(&automatic), [relays, fetched]);
-        let now = std::time::SystemTime::now();
-        let hours = |hours| Duration::from_hours(hours);
-        for (asked, bridges, ways) in [
-            (now, vec![bridge.clone()], &[relays, kept][..]),
-            (now, Vec::new(), &[relays]),
-            (now + hours(3), Vec::new(), &[relays]),
-            (now - hours(23), Vec::new(), &[relays]),
-            (
-                now - hours(25),
-                vec![bridge.clone()],
-                &[relays, kept, fetched],
-            ),
-            (
-                now + hours(25),
-                vec![bridge.clone()],
-                &[relays, kept, fetched],
-            ),
-        ] {
-            *crate::locked(&shared.given) = Some(Given { asked, bridges });
-            assert_eq!(shared.ways(&automatic), ways);
-        }
+        *crate::locked(&shared.given) = Some(Vec::new());
+        assert_eq!(shared.ways(&automatic), [relays, fetched]);
+        *crate::locked(&shared.given) = Some(vec![bridge.clone()]);
+        assert_eq!(shared.ways(&automatic), [relays, kept, fetched]);
         // The rest say so themselves.
         for alone in [
             Reach::direct(),
@@ -4374,10 +4360,7 @@ mod tests {
         let config = offline("underneath-test-kept-over").reach(Reach::automatic());
         let session = Session::new(config).unwrap();
         let bridge = bridge_at("8.8.8.8:443".parse().unwrap());
-        *crate::locked(&session.shared.given) = Some(Given {
-            asked: std::time::SystemTime::now(),
-            bridges: vec![bridge.clone()],
-        });
+        *crate::locked(&session.shared.given) = Some(vec![bridge.clone()]);
         let reach = session.shared.reach();
         let mut starting = Starting::default();
         starting
@@ -5006,7 +4989,7 @@ mod tests {
             finder: None,
             sought: None,
             tries: Tries::default(),
-            defaults: false,
+            asking: Asking::default(),
             warm: false,
             over: true,
         };

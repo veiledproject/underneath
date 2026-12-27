@@ -315,6 +315,26 @@ async fn reach_fetches_hidden(description: &Path, destination: &str) {
     let events = a_run_of(on_network(description).reach(reach), destination).await;
     let fetched = Way::Fetched;
     assert_eq!(ways(&events), [(fetched, "tried"), (fetched, "used")]);
+    // Nor is the service connected to where that is allowed, as long as one
+    // of the meek bridges works.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = std::sync::Arc::clone(&seen);
+    let config = on_network(description).on_relay_socket(move |_, relay| {
+        noted.lock().expect("the addresses").push(relay.addr());
+        Ok(())
+    });
+    let session = Session::new(config).expect("a session");
+    let reflector = bridge(description, "reflector");
+    let closed = SocketAddr::new(network::service().ip(), 9);
+    let blocked = reflector.with_addr(closed).expect("an address");
+    let request = service(description, "some")
+        .by_meek(blocked)
+        .by_meek(reflector);
+    let answer = session.fetch_bridges(&request).await.expect("bridges");
+    assert_eq!(answer.offers().len(), 2);
+    let seen = seen.lock().expect("the addresses").clone();
+    assert!(seen.contains(&closed), "{seen:?}");
+    assert!(!seen.contains(&network::service()), "{seen:?}");
     // Without a bridge to go through, no session is made.
     let openly = service(description, "some");
     let reach = Reach::automatic().never_direct().fetch_with(openly);
