@@ -96,11 +96,13 @@ async fn failing(session: &Session, line: &str) -> Stage {
     }
 }
 
-/// Returns `line` with the character at `place` of its word `word` changed.
+/// Returns `line` with the character at `place` of its word `word` changed
+/// to another, and not only to the other case: a fingerprint is the same in
+/// both.
 fn altered(line: &str, word: usize, place: usize) -> String {
     let mut words: Vec<String> = line.split(' ').map(str::to_owned).collect();
     let old = &words[word];
-    let new = if old[place..].starts_with('A') {
+    let new = if old[place..].starts_with(['A', 'a']) {
         "B"
     } else {
         "A"
