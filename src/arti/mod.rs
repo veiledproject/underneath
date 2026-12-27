@@ -109,6 +109,23 @@ impl Ender {
     }
 }
 
+/// A client's hold on its folder, which outlasts the client's tasks while
+/// anything still holds a part of the client.
+pub(crate) struct FolderHeld(Pin<Box<dyn Future<Output = ()> + Send + Sync>>);
+
+/// How long a client that was left has to let its folder go.
+const LET_GO: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl FolderHeld {
+    /// Waits, briefly, for the client to let the folder go, and returns
+    /// whether it has.
+    pub(crate) async fn let_go(self) -> bool {
+        crate::runtime::on_own(async { tokio::time::timeout(LET_GO, self.0).await })
+            .await
+            .is_ok_and(|gone| gone.is_ok())
+    }
+}
+
 /// The circuits a stream may use: those of one isolation key since the
 /// circuits were last renewed.
 ///
@@ -577,6 +594,12 @@ impl Tor {
     /// [`ErrorKind::Obsolete`].
     pub(crate) fn end_obsolete(&self) {
         self.runtime.0.end_obsolete();
+    }
+
+    /// Returns the client's hold on its folder, to wait for its end after the
+    /// client is dropped.
+    pub(crate) fn folder_held(&self) -> FolderHeld {
+        FolderHeld(Box::pin(self.client.wait_for_stop()))
     }
 
     /// Ends the client like [`Tor::end`], because the session leaves it for

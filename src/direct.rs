@@ -2492,6 +2492,23 @@ mod tests {
         taken.local_addr().unwrap()
     }
 
+    /// Returns what `attempt` gives once the runtime has heard that the
+    /// socket is ready, which takes longer on a slow machine.
+    fn once_ready<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        let started = Instant::now();
+        loop {
+            match attempt() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() < Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                done => return done,
+            }
+        }
+    }
+
     /// Every form that receives, peeks or accepts drops what comes from a
     /// refused source and hands over what follows it: the right sender,
     /// the right length, and none of the dropped bytes.
@@ -2505,7 +2522,7 @@ mod tests {
         let from = refused_then_taken(&refused, to);
         let mut buf = [0xff; 32];
         assert_eq!(
-            udp_try_recv_from(&receiver, &inbound, &mut buf).unwrap(),
+            once_ready(|| udp_try_recv_from(&receiver, &inbound, &mut buf)).unwrap(),
             (2, from)
         );
         assert!(&buf[..2] == b"ok" && cleared(&buf), "{buf:?}");
@@ -2513,7 +2530,7 @@ mod tests {
         let from = refused_then_taken(&refused, to);
         let mut buf = [0xff; 32];
         assert_eq!(
-            udp_try_peek_from(&receiver, &inbound, &mut buf).unwrap(),
+            once_ready(|| udp_try_peek_from(&receiver, &inbound, &mut buf)).unwrap(),
             (2, from)
         );
         assert!(&buf[..2] == b"ok" && cleared(&buf), "{buf:?}");
@@ -2524,18 +2541,21 @@ mod tests {
         assert_eq!(polled.await.unwrap(), from);
         assert_eq!(read.filled(), b"ok");
         assert_eq!(
-            udp_try_recv_from(&receiver, &inbound, &mut buf).unwrap(),
+            once_ready(|| udp_try_recv_from(&receiver, &inbound, &mut buf)).unwrap(),
             (2, from)
         );
 
         let from = refused_then_taken(&refused, to);
-        assert_eq!(udp_try_peek_sender(&receiver, &inbound).unwrap(), from);
-        udp_try_recv_from(&receiver, &inbound, &mut buf).unwrap();
+        assert_eq!(
+            once_ready(|| udp_try_peek_sender(&receiver, &inbound)).unwrap(),
+            from
+        );
+        once_ready(|| udp_try_recv_from(&receiver, &inbound, &mut buf)).unwrap();
 
         let from = refused_then_taken(&refused, to);
         let polled = std::future::poll_fn(|cx| udp_poll_peek_sender(&receiver, &inbound, cx));
         assert_eq!(polled.await.unwrap(), from);
-        udp_try_recv_from(&receiver, &inbound, &mut buf).unwrap();
+        once_ready(|| udp_try_recv_from(&receiver, &inbound, &mut buf)).unwrap();
 
         let from = refused_then_taken(&refused, to);
         let mut filled = [0xff; 32];

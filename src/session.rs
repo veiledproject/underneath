@@ -2354,6 +2354,7 @@ impl Shared {
         client.tor.end_left();
         let ender = client.tor.ender();
         crate::locked(&self.ended).push(ender.clone());
+        let folder = client.tor.folder_held();
         drop(client);
         for reached in told {
             reached(false);
@@ -2365,8 +2366,15 @@ impl Shared {
         starting.warm = false;
         starting.search(None);
         // What the client fetched serves the next one, unless a task of its
-        // own may still be writing there.
-        if !ender.ended().await {
+        // own may still be writing there, or something still holds the
+        // client, and with it the lock on the folder: no other could start.
+        let quiet = ender.ended().await;
+        if !(quiet && folder.let_go().await) {
+            if quiet && let (Some(store), Some(working)) = (&mut starting.store, &starting.working)
+            {
+                // The next one then has it from the kept state, if any.
+                let _ = store.save_changed(working.path());
+            }
             starting.working = None;
         }
         crate::locked(&self.ended).retain(|ended| !ended.has_ended());
@@ -4425,6 +4433,27 @@ mod tests {
         let error = changing.await.unwrap().unwrap_err();
         assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever holds the client keeps its folder locked, and no other client
+    /// can start there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_still_held_keeps_its_folder_from_the_next() {
+        for held in [false, true] {
+            let session = Session::new(offline("underneath-test-held")).unwrap();
+            let working = WorkingDir::create("underneath-test-held", None).unwrap();
+            let client = placed(&session, working.path(), Way::Relays);
+            *crate::locked(&session.shared.running) = Some(Running {
+                working,
+                store: None,
+            });
+            let holds = held.then(|| Arc::clone(&client));
+            drop(client);
+            let mut starting = session.shared.starting.lock().await;
+            session.shared.leave_client(&mut starting).await;
+            assert_eq!(starting.working.is_none(), held);
+            drop(holds);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
