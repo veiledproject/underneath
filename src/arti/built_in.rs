@@ -10,10 +10,10 @@ use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
-use underneath_transports::{Stream, Transport};
+use underneath_transports::{Client, Stream, Transport};
 
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
@@ -56,7 +56,11 @@ pub(super) struct Carried {
 
 /// The connection to the bridge being made. The lock is never contended:
 /// it only lets the connection be shared between threads, as Arti asks.
-struct Connecting(Mutex<Pin<Box<dyn Future<Output = std::io::Result<Stream>> + Send>>>);
+struct Connecting {
+    future: Mutex<Pin<Box<dyn Future<Output = std::io::Result<Stream>> + Send>>>,
+    /// The address it connects to, once that is known.
+    at: Arc<OnceLock<SocketAddr>>,
+}
 
 /// What comes next, in the order it comes.
 enum Stage {
@@ -90,8 +94,8 @@ impl Carried {
     }
 
     /// Reads what Arti waits for: the answer to its request and, once the
-    /// bridge is reached, what it sends. `reaching` is told the address of
-    /// the bridge before a connection to it is made.
+    /// bridge is reached, what it sends. `reaching` is told the address the
+    /// bridge is connected to at, once it is known.
     pub(super) fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -147,16 +151,24 @@ impl Carried {
             }
             Stage::Request => {
                 let bridge = target(&asked).ok_or_else(unasked)?;
-                reaching(bridge);
                 let parameters = std::mem::take(&mut self.parameters);
                 let client = self
                     .transport
                     .client(parameters.iter().map(|(key, value)| (&**key, &**value)))
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
-                self.stage = Stage::Connecting(Connecting(Mutex::new(Box::pin(async move {
+                let at = Arc::new(OnceLock::new());
+                let reached = Arc::clone(&at);
+                let server = to_look_up(bridge, &client);
+                let future = async move {
                     let connected = async {
-                        let stream = connect.connect(bridge).await?;
+                        let stream = if let Some((host, port)) = server {
+                            let addresses = addresses(&*connect, &host, port).await?;
+                            crate::direct::first(&*connect, &addresses, &reached).await?
+                        } else {
+                            let _ = reached.set(bridge);
+                            connect.connect(bridge).await?
+                        };
                         // Each write is sent at once. Its length and the
                         // pause after it are part of the disguise, and the
                         // system would otherwise join small ones. It fails
@@ -166,16 +178,25 @@ impl Carried {
                         Ok(stream)
                     };
                     client.carry(connected).await
-                }))));
+                };
+                self.stage = Stage::Connecting(Connecting {
+                    future: Mutex::new(Box::pin(future)),
+                    at,
+                });
             }
             Stage::Connecting(_) | Stage::Open(_) => {}
         }
         if let Stage::Connecting(connecting) = &mut self.stage {
-            let connecting = connecting
-                .0
+            let polled = connecting
+                .future
                 .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut reached = ready!(connecting.as_mut().poll(cx));
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .poll(cx);
+            if let Some(at) = connecting.at.get() {
+                reaching(*at);
+            }
+            let mut reached = ready!(polled);
             // The future is done, so a read after a failure must not find it.
             self.stage = Stage::Greeting;
             if let Some(progress) = &self.progress {
@@ -231,6 +252,33 @@ impl Carried {
             Stage::Open(stream) => tokio::io::AsyncWrite::poll_shutdown(Pin::new(stream), cx),
             _ => Poll::Ready(Ok(())),
         }
+    }
+}
+
+/// Returns whether `address`, of a bridge's line, is a placeholder: one in
+/// the block for documentation, where no server is. webtunnel's lines are
+/// given out with such an address, made up for the bridge.
+pub(super) fn is_placeholder(address: SocketAddr) -> bool {
+    matches!(address.ip(), IpAddr::V6(v6) if v6.segments().starts_with(&[0x2001, 0xdb8]))
+}
+
+/// Returns the server to look for in place of `bridge`, the address of the
+/// line, if that is a placeholder and the line names a server.
+fn to_look_up(bridge: SocketAddr, client: &Client) -> Option<(String, u16)> {
+    let (host, port) = client.server()?;
+    is_placeholder(bridge).then(|| (host.to_owned(), port))
+}
+
+/// Returns the addresses of a bridge's server: `host` itself if it is one,
+/// and what a lookup of it finds otherwise.
+async fn addresses(
+    connect: &dyn ConnectRelay,
+    host: &str,
+    port: u16,
+) -> std::io::Result<Vec<SocketAddr>> {
+    match host.parse::<IpAddr>() {
+        Ok(address) => Ok(vec![SocketAddr::new(address, port)]),
+        Err(_) => connect.find(host, port).await,
     }
 }
 
@@ -351,6 +399,95 @@ mod tests {
         // To bind an address, and to connect to a name.
         assert_eq!(target(&[5, 2, 0, 1, 192, 0, 2, 7, 1, 187]), None);
         assert_eq!(target(&[5, 1, 0, 3, 2, b'a', b'b', 1, 187]), None);
+    }
+
+    /// A placeholder leads to the server the line names, by a lookup of its
+    /// name or, if it is an address, without one. Any other address is
+    /// connected to as it is, and nothing is looked up.
+    #[cfg(feature = "webtunnel")]
+    #[tokio::test]
+    async fn only_a_placeholder_leads_to_the_server_the_line_names() {
+        /// Notes what it is asked for. Only the second address answers a
+        /// lookup, and none a connection.
+        #[derive(Default)]
+        struct Asked {
+            names: Mutex<Vec<(String, u16)>>,
+            connected: Mutex<Vec<SocketAddr>>,
+        }
+        impl ConnectRelay for Asked {
+            fn connect(&self, relay: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+                crate::locked(&self.connected).push(relay);
+                Box::pin(async { Err(ErrorKind::ConnectionRefused.into()) })
+            }
+            fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+                crate::locked(&self.names).push((server.to_owned(), port));
+                Box::pin(async move {
+                    Ok(vec![
+                        SocketAddr::from(([192, 0, 2, 1], port)),
+                        SocketAddr::from(([192, 0, 2, 2], port)),
+                    ])
+                })
+            }
+        }
+        let made_up = "[2001:db8:1:2::3]:443";
+        let found = |port| [format!("192.0.2.1:{port}"), format!("192.0.2.2:{port}")];
+        for (at, url, name, connected) in [
+            (
+                made_up,
+                "https://bridge.example.com/path",
+                Some(("bridge.example.com", 443)),
+                found(443).to_vec(),
+            ),
+            (
+                made_up,
+                "https://bridge.example.com:8443/path",
+                Some(("bridge.example.com", 8443)),
+                found(8443).to_vec(),
+            ),
+            (
+                made_up,
+                "https://192.0.2.9:8443/path",
+                None,
+                vec!["192.0.2.9:8443".to_owned()],
+            ),
+            (
+                "192.0.2.7:9443",
+                "https://bridge.example.com/path",
+                None,
+                vec!["192.0.2.7:9443".to_owned()],
+            ),
+        ] {
+            let asked = Arc::new(Asked::default());
+            let connect = Arc::clone(&asked) as Arc<dyn ConnectRelay>;
+            let mut carried = Carried::new(Transport::Webtunnel, connect, None);
+            carried.parameters = vec![("url".to_owned(), url.to_owned())];
+            carried.stage = Stage::Request;
+            let at: SocketAddr = at.parse().unwrap();
+            carried.asked = match at.ip() {
+                IpAddr::V4(v4) => [&[5, 1, 0, 1][..], &v4.octets()].concat(),
+                IpAddr::V6(v6) => [&[5, 1, 0, 4][..], &v6.octets()].concat(),
+            };
+            carried.asked.extend(at.port().to_be_bytes());
+            let mut room = [0; 16];
+            let mut told = None;
+            let failed = std::future::poll_fn(|cx| {
+                let mut buffer = tokio::io::ReadBuf::new(&mut room);
+                carried.poll_read(cx, &mut buffer, |address| told = Some(address))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(failed.kind(), ErrorKind::ConnectionRefused);
+            let names: Vec<(String, u16)> = name
+                .into_iter()
+                .map(|(host, port): (&str, u16)| (host.to_owned(), port))
+                .collect();
+            assert_eq!(*crate::locked(&asked.names), names, "{url}");
+            let connected: Vec<SocketAddr> =
+                connected.iter().map(|each| each.parse().unwrap()).collect();
+            assert_eq!(*crate::locked(&asked.connected), connected, "{url}");
+            // An address found by a lookup is told once it has answered.
+            assert_eq!(told, (!is_placeholder(at)).then_some(at), "{url}");
+        }
     }
 
     /// The addresses given to Arti are of no server, since none has port 0,

@@ -266,13 +266,12 @@ network.
 
 Ask the user for a bridge line, and give it to
 `Config::bridge(line.parse()?)`. A plain line and one that begins with
-`obfs4` need nothing else: obfs4 is built in. webtunnel is built in too,
-and its line has a placeholder in `2001:db8::/32` for the address: ask for
-the address of the web server in its `url=` and give it with
-`Bridge::with_addr`. Don't look the name up in the application without
-telling the user that the lookup goes outside Tor. If the program logs
-through the `log` crate at `debug`, leave out the target `rustls`, which
-logs the server's name. A line of another
+`obfs4` or `webtunnel` need nothing else: both are built in. For a
+webtunnel line, the library looks up the bridge's own web server with the
+system's resolver, which is part of reaching Tor. It looks up no other
+name. If the resolver's answers are blocked, give the server's address with
+`Bridge::with_addr`. If the program logs through the `log` crate at
+`debug`, leave out the target `rustls`, which logs the server's name. A line of another
 transport also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.
 

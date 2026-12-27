@@ -117,6 +117,27 @@ pub fn is_destination(address: IpAddr) -> bool {
     }
 }
 
+/// Returns whether `address` is one that a server on the Internet can have:
+/// a destination that is on neither this machine nor its network, and not in
+/// a block kept for a use of its own, such as the addresses shared behind a
+/// carrier's translator, which overlay networks use as well.
+///
+/// The block for testing networks, 198.18.0.0/15, counts as public: private
+/// Tor networks are built in it.
+pub(crate) fn is_public(address: IpAddr) -> bool {
+    if !is_destination(address) || zone(address) != Zone::Tor {
+        return false;
+    }
+    match canonical(address) {
+        IpAddr::V4(v4) => !matches!(
+            v4.octets(),
+            [0 | 240..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _]
+        ),
+        // The site-local block, which was given up for the unique local one.
+        IpAddr::V6(v6) => !matches!(v6.segments(), [0xfec0..=0xfeff, ..]),
+    }
+}
+
 fn is_destination_v4(v4: Ipv4Addr) -> bool {
     !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
 }

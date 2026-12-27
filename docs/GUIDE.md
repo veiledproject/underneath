@@ -274,9 +274,19 @@ transports, and, behind a feature, `private_network`. Behind these types:
   every exposure is admitted; `Config::strict` and
   `Config::without_hosts_file` change that.
 
-- **No name is looked up on this machine.** The crate's own
-  `ToSocketAddrs` accepts the standard forms and calls no resolver: a name
-  goes to a Tor exit relay, which looks it up for the stream, unless the
+- **Reaching Tor is the one thing done without it.** The Tor client
+  connects to its relays, or to the bridges the session is given, directly:
+  there is no way through Tor yet. The name of a webtunnel bridge's own
+  server is looked up in the same way, with the system's resolver, when the
+  bridge's line has no address for it. These connections and that lookup
+  carry nothing of the application's: what it connects to, looks up or
+  sends waits until there is a way through Tor, and fails if there is none.
+  They are no exposures, so strict mode does not refuse them.
+
+- **No name the application uses is looked up on this machine.** The
+  crate's own `ToSocketAddrs` accepts the standard forms and calls no
+  resolver: a name goes to a Tor exit relay, which looks it up for the
+  stream, unless the
   application's own names answer it, and `localhost` is loopback.
   `lookup_host` asks an exit relay and drops any private address from
   the answer, so no lookup leads to a direct connection.
@@ -869,25 +879,31 @@ optional, for a program that wants more of Tor than private connections.
     `iat-mode` that obfs4 needs.
   - **webtunnel is built in** in the same way, behind the feature
     `webtunnel`, also on by default. Its connection looks like one to a
-    website, and it needs one thing that a line given out by Tor does not
-    have: the address of the web server. The line names the server in
-    `url=` and has a placeholder in `2001:db8::/32` for the address.
-    Underneath looks up no name outside Tor, so the application gives the
-    address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if
-    it has none. `Session::new` fails for a line that still has the
-    placeholder. Whoever hands out the bridge can give its address with
-    the line. An application that looks the name up itself, with the
-    system's resolver, shows the name to whoever runs or watches that
-    resolver, as the Tor Project's client does. The transport takes the
-    `url`, which must be `https`, and `servername` and `cert` where a line
-    has them.
+    website. A line names the web server in `url=`, and is given out with a
+    placeholder in `2001:db8::/32` for the address. The crate then looks
+    the server's name up with the system's resolver, outside Tor, for up to
+    eight seconds, and connects to a public address it finds, never to one
+    of this machine or its network. Whoever runs or watches the resolver
+    sees the name. So does whoever watches the connection, unless the line
+    has a `servername`, which is then the name it shows. The system asks by
+    its own ways, which `Config::on_relay_socket` does not set up, and a
+    question under way can outlast the session by some seconds. Nothing is
+    looked up if the line has the server's address, as
+    `bridge.with_addr(addr)?` makes it, with the port of the `url`, 443 if
+    it has none. Use it where the answers of the resolver are blocked or
+    false, for a server on the local network, and in an application that
+    takes the machine's traffic into a tunnel of its own or keeps Tor's
+    connections to one interface. `Session::new`
+    fails for a placeholder whose server is not on the Internet. The
+    transport takes the `url`, which must be `https`, and `servername` and
+    `cert` where a line has them.
   - **Any other transport is a program**:
     `Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)`
     serves the bridges whose lines name `snowflake`, and the Tor client
     starts the program, by that absolute path, when such a bridge is
     needed. A program given for a transport that is built in is used in
-    its place. lyrebird given for `webtunnel` takes a line with the
-    placeholder, since it looks the name up itself, outside Tor.
+    its place. lyrebird given for `webtunnel` looks the server's name up
+    itself, whatever address the line has.
   - When the session starts, or tries a bridge through it, such a
     program must exist and be a file that only the user or the system
     administrator can change, and the same must hold for every folder
@@ -933,10 +949,9 @@ optional, for a program that wants more of Tor than private connections.
   }
 
   fn like_a_website() -> Result<Session, Box<dyn std::error::Error>> {
-      let line: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-                          url=https://example.com/path"
+      let bridge: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                            url=https://example.com/path"
           .parse()?;
-      let bridge = line.with_addr("192.0.2.7:443".parse()?)?;
       Ok(Session::new(Config::new("myapp").bridge(bridge))?)
   }
 
@@ -1406,12 +1421,15 @@ cannot show the same way to everyone. In a container with no other
 network, the distribution's C Tor runs three directory authorities, five
 exit relays and a bridge with an obfs4 port and the Tor Project's
 webtunnel server behind a web server, alongside a destination for
-the exits and a resolver that gives the exits its name, each on its own
-address on the loopback interface. Each scenario is traced as in the
+the exits, a resolver that gives the exits its name and one that gives
+the system the web server's, each on its own address on the loopback
+interface. Each scenario is traced as in the
 proof, with the lab's relays as the Tor network: a stream through an
 exit, a name looked up only by the exit, a bridge as the only relay
 connected to, an obfs4 bridge reached by the transport built in and
-through obfs4proxy, a webtunnel bridge reached by the transport built in, bridges that are tried and fail at each stage, onion
+through obfs4proxy, a webtunnel bridge reached by the transport built in,
+by its address and by the name of its server, which is then the only name
+the system is asked for, bridges that are tried and fail at each stage, onion
 services with their defences and with proof of work, an onion address
 whose clients are replaced while a client holds a stream open, and one
 kept from being published and published again while a client holds a
@@ -1480,7 +1498,8 @@ only what C Tor is built to provide.
 - webtunnel hides from whoever watches the network that a connection is
   Tor's, behind one to a website. It does not hide the website: its
   address, and its name, which TLS sends in the clear, are seen, as are
-  how much the connection carries and when. The TLS handshake is not that
+  how much the connection carries and when. Whoever answers the lookup of
+  the name learns it too, and can keep the bridge from being found. The TLS handshake is not that
   of a browser, so whoever compares the two can tell them apart.
 
 - webtunnel's TLS library, rustls, writes the name of the bridge's web

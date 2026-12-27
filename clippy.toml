@@ -9,7 +9,8 @@ allow-panic-in-tests = true
 # given with the call, take in one made elsewhere, or resolve a name. Only
 # `src/direct.rs` makes them, where the lint is lifted, for Arti's
 # connections to its relays and the direct connections to private addresses
-# the gate admits; none is allowed anywhere else in the crate.
+# the gate admits, and for the lookup of a bridge's own server; none is
+# allowed anywhere else in the crate.
 #
 # So do the calls that take in what comes from any source, a connection
 # accepted on a TCP listener and a datagram received on a UDP socket, which

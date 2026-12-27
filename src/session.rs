@@ -807,6 +807,12 @@ impl ConnectRelay for OwnRelays {
             crate::direct::relay(relay, self.setup.as_ref()).await
         })
     }
+
+    // Not an exposure: like the connection to a relay, it is what reaching
+    // Tor takes.
+    fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+        Box::pin(crate::direct::bridge_server(server, port))
+    }
 }
 
 impl Session {
@@ -840,7 +846,8 @@ impl Session {
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
     /// line lacks what a transport built in needs or gives it more than 510
     /// bytes of parameters, a webtunnel bridge with a placeholder for its
-    /// address ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), or
+    /// address and a server that is not on the Internet
+    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), or
     /// a bridge at a private address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
@@ -1119,6 +1126,10 @@ impl Session {
     /// transport that is not built in needs its
     /// [`Transport`](crate::bridge::Transport) in the configuration. The Tor
     /// client is not started, and one that runs is not affected.
+    ///
+    /// The name of a webtunnel bridge's server is looked up if its line has
+    /// a placeholder for the address, as
+    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) says.
     ///
     /// The bridge, and whoever watches this machine's network, sees the
     /// connection, as when the bridge is used. Many bridges tried in a short
@@ -2739,11 +2750,12 @@ mod tests {
         assert!(error.to_string().contains("reach no relay"), "{error}");
     }
 
-    /// A webtunnel bridge is reached at the address its line has, and one
-    /// with a placeholder is refused, since its name is never looked up.
+    /// A webtunnel bridge is reached at the address its line has. One with a
+    /// placeholder is taken, in a strict session too, if the server it names
+    /// is one to look for on the Internet.
     #[cfg(feature = "webtunnel")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_webtunnel_bridge_needs_the_address_of_its_server() {
+    async fn a_webtunnel_bridge_names_a_public_server_or_has_its_address() {
         let config = || {
             Config::new("underneath-test")
                 .keep(crate::Keep::Nothing)
@@ -2756,17 +2768,36 @@ mod tests {
         let session = Session::new(config()).unwrap();
         let given: crate::bridge::Bridge = "webtunnel [2001:db8:1:2::3]:443 \
                                             0123456789ABCDEF0123456789ABCDEF01234567 \
-                                            url=https://bridge.example/path"
+                                            url=https://bridge.example.com/path"
             .parse()
             .unwrap();
-        for error in [
-            session.check_bridge(&given).await.unwrap_err(),
-            Session::new(config().bridge(given.clone())).unwrap_err(),
+        assert!(Session::new(config().bridge(given.clone())).is_ok());
+        for host in [
+            "router",
+            "bridge.local",
+            "bridge.internal",
+            "localhost",
+            "10.0.0.1",
+            "127.0.0.1",
+            "[::1]",
+            "[fe80::1]",
+            "[::ffff:10.0.0.1]",
+            "100.64.0.5",
+            "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
         ] {
-            assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
-            let says = error.to_string();
-            assert!(says.contains("Bridge::with_addr"), "{says}");
-            assert!(!says.contains("bridge.example"), "{says}");
+            let line = given.line().replace("bridge.example.com", host);
+            let bridge: crate::bridge::Bridge = line.parse().unwrap();
+            for error in [
+                session.check_bridge(&bridge).await.unwrap_err(),
+                Session::new(config().bridge(bridge.clone())).unwrap_err(),
+            ] {
+                assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig), "{host}");
+                let says = error.to_string();
+                assert!(says.contains("Bridge::with_addr"), "{says}");
+                assert!(!says.contains(host), "{says}");
+            }
+            let bridge = bridge.with_addr("192.0.2.7:443".parse().unwrap()).unwrap();
+            assert!(Session::new(config().bridge(bridge)).is_ok(), "{host}");
         }
         let bridge = given.with_addr("192.0.2.7:443".parse().unwrap()).unwrap();
         assert!(Session::new(config().bridge(bridge.clone())).is_ok());

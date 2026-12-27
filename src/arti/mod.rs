@@ -1479,21 +1479,34 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<()
             "the parameters of the bridge's line are too long".to_owned()
         ));
     }
-    if let Err(mistake) = transport.client(target.settings()) {
-        return Some(Err(mistake.to_string()));
-    }
-    // A webtunnel bridge makes up the address of its line, in the block for
-    // documentation, and its server is looked up by name. That lookup would
-    // go around Tor.
-    if transport.name() == "webtunnel"
-        && let IpAddr::V6(address) = bridge.addr().ip()
-        && address.segments().starts_with(&[0x2001, 0xdb8])
+    let client = match transport.client(target.settings()) {
+        Ok(client) => client,
+        Err(mistake) => return Some(Err(mistake.to_string())),
+    };
+    // The server is then looked for by the host the line names. A name that
+    // is no public one would be asked of the local network for nothing, and
+    // an address there is the application's to give, through the gate.
+    if built_in::is_placeholder(bridge.addr())
+        && let Some((host, _)) = client.server()
+        && !is_public_host(host)
     {
-        return Some(Err("a webtunnel bridge line has a placeholder for its \
-                         address: give its web server's with Bridge::with_addr"
-            .to_owned()));
+        return Some(Err(
+            "the server that a bridge line names is not on the Internet: give its address with \
+             Bridge::with_addr"
+                .to_owned(),
+        ));
     }
     Some(Ok(()))
+}
+
+/// Returns whether `host` is a public address, or a name that the public
+/// DNS can have an address for.
+fn is_public_host(host: &str) -> bool {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return crate::net::zone::is_public(address);
+    }
+    crate::net::host_name(host)
+        .is_ok_and(|name| !crate::names::is_local_name(name) && !crate::net::names_onion(name))
 }
 
 /// Where a stream on a given circuit leads: an address, or a name with its

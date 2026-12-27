@@ -130,6 +130,23 @@ enum Kind {
 }
 
 impl Client {
+    /// Returns where the bridge's line says its server is, if it says so
+    /// apart from the address the line has: a host, which is a name or an
+    /// address, and a port. webtunnel's lines do.
+    ///
+    /// The crate looks nothing up: whoever connects decides what to do with
+    /// it. The host is part of the secret line.
+    pub fn server(&self) -> Option<(&str, u16)> {
+        // Matched in place: a build without transports has no kind, and a
+        // match on a reference would need an arm all the same.
+        match self.0 {
+            #[cfg(feature = "obfs4")]
+            Kind::Obfs4(_) => None,
+            #[cfg(feature = "webtunnel")]
+            Kind::Webtunnel(ref bridge) => Some(bridge.server()),
+        }
+    }
+
     /// Waits for `connecting`, which connects to the bridge, makes the
     /// transport's handshake over the connection, and returns the stream
     /// that carries Tor.

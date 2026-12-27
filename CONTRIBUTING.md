@@ -82,7 +82,7 @@ installed, and it fetches the advisory database.
 | `cargo xtask package-match <folder>` | Packages the crates again and fails unless each is byte for byte the `.crate` file in the folder that its `SHA256SUMS` lists: the same commit, lock file and toolchain give the same bytes. The release runs it before publishing. | |
 | `cargo xtask release-check <tag>` | Fails unless the tag can be released: `v` and the crate's version, `underneath-macros`, `underneath-system` and `underneath-transports` at the same version and each required at exactly it, no manifest keeping its crate from being published, and a changelog entry for the version with its date. | |
 | `cargo xtask release-notes <version>` | Prints the changelog's entry for the version, for the release's notes. | |
-| `cargo xtask lab [name]` | Runs the crate on a private Tor network of C Tor in its container, which has no network access, and traces each scenario as the proof does: a stream through an exit, a name looked up by the exit, the exit options keeping the exits they promise and a stream through an exit shut down, ended, peeked at and split, a kept state started from, discarded once shown broken and left alone when unread, a bridge alone, obfs4 with the transport built in and no program started, obfs4 with obfs4proxy as the only program started, webtunnel with the transport built in and its web server's name never looked up, bridges tried with and without a program that fail at the stage where each is wrong, onion services with their defences and proof of work and listened on again once their listener is gone, an address whose clients are replaced while a client holds a stream open, one kept from being published and published again, and a session that reconnects to its relays. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker |
+| `cargo xtask lab [name]` | Runs the crate on a private Tor network of C Tor in its container, which has no network access, and traces each scenario as the proof does: a stream through an exit, a name looked up by the exit, the exit options keeping the exits they promise and a stream through an exit shut down, ended, peeked at and split, a kept state started from, discarded once shown broken and left alone when unread, a bridge alone, obfs4 with the transport built in and no program started, obfs4 with obfs4proxy as the only program started, webtunnel with the transport built in, by its web server's address with no lookup and by its name, the only one the system is asked for, bridges tried with and without a program that fail at the stage where each is wrong, onion services with their defences and proof of work and listened on again once their listener is gone, an address whose clients are replaced while a client holds a stream open, one kept from being published and published again, and a session that reconnects to its relays. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker |
 
 Run `cargo xtask proof` and `cargo xtask lab` after any change to how the
 crate connects, listens or resolves, and after any change to the
@@ -126,6 +126,10 @@ names, pinned by digest: the plain one, and the Alpine one for musl.
 - anything left under its home, cache and temporary folders, or new in
   `/dev/shm`, other than the kept state and onion keys of an application
   it keeps state for, and the files it names.
+
+The lab's scenario of a webtunnel bridge reached by its server's name may
+ask one resolver, the lab's own, and read the files that name it. It fails if
+that resolver was asked for any name but those of the bridges it tries.
 
 A scenario that names a public address fails if that address belongs to a
 relay, because a direct connection there would look like one of Tor's.
@@ -265,8 +269,12 @@ version. After a release, start the next entry in `CHANGELOG.md` under
 
 ## Rules every change follows
 
-1. **Only private traffic leaves outside Tor.** No name is looked up on
-   this machine. Nothing reaches a public address except through Tor.
+1. **Only private traffic leaves outside Tor.** No name the application
+   uses is looked up on this machine. Nothing reaches a public address
+   except through Tor. What it takes to reach Tor is apart from this: the
+   Tor client's connections to its relays and bridges, and the lookup of a
+   webtunnel bridge's own server, which `src/direct.rs` makes for a name
+   from the bridge's line and for no other.
    Only private addresses the application gives, and Unix sockets, named
    pipes and FIFOs on this machine, are reached directly, through the gate,
    from `src/direct.rs`, and anything arriving from a public address

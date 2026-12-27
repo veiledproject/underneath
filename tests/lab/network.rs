@@ -1,7 +1,8 @@
 //! The lab's private Tor network: directory authorities, exit relays, a
 //! bridge with an obfs4 port and a webtunnel server behind a web server, a
-//! destination for the exits, and a resolver
-//! that gives the exits the destination's name. Each is a C Tor, socat or
+//! destination for the exits, a resolver that gives the exits the
+//! destination's name, and one that gives the container's system the name of
+//! the web server. Each is a C Tor, socat or
 //! dnsmasq process with its own address on the loopback interface of a
 //! container that has no other network.
 //!
@@ -17,7 +18,7 @@
 //! shell that stops it once the lab's end of a pipe closes, which happens
 //! however the lab ends.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -47,9 +48,12 @@ const OBFS4_PORT: u16 = 6000;
 const WEB_PORT: u16 = 6443;
 const WEBTUNNEL_PORT: u16 = 6001;
 
-/// The name of the bridge's web server, which nothing in the lab knows the
-/// address of, and the path webtunnel is behind.
-const WEB_NAME: &str = "website.example.net";
+/// The file that has what the system's resolver is asked.
+const ASKED: &str = "asked.log";
+
+/// The name of the bridge's web server, which only the system's resolver
+/// knows the address of, and the path webtunnel is behind.
+pub(crate) const WEB_NAME: &str = "website.example.net";
 const WEBTUNNEL_PATH: &str = "/a/path/that/is/secret";
 
 /// The destination the exits connect to, the name the lab's resolver gives
@@ -72,6 +76,10 @@ pub(crate) const ECHO_PORT: u16 = 83;
 /// The resolver the exits ask, which knows only the destination's name.
 /// C Tor's exits cannot answer any name without a resolver.
 const RESOLVER: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 53);
+
+/// The resolver of the container's system, which knows only the name of the
+/// bridge's web server and writes down every name it is asked for.
+const SYSTEM_RESOLVER: Ipv4Addr = Ipv4Addr::new(198, 19, 0, 54);
 
 /// How long the network may take to agree on its first consensus.
 const FORMING: Duration = Duration::from_secs(240);
@@ -116,6 +124,12 @@ impl Network {
         }
         add_address(DESTINATION_IP);
         add_address(RESOLVER);
+        add_address(SYSTEM_RESOLVER);
+        std::fs::write(
+            "/etc/resolv.conf",
+            format!("nameserver {SYSTEM_RESOLVER}\nsearch local.example.net\n"),
+        )
+        .expect("the system's resolver's configuration");
         std::fs::write(dir.join("resolv.conf"), format!("nameserver {RESOLVER}\n"))
             .expect("the exits' resolver's configuration");
 
@@ -150,6 +164,23 @@ impl Network {
                 // address's name (its PTR record) alike.
                 .arg(format!("--host-record={DESTINATION_NAME},{DESTINATION_IP}")),
             &dir.join("resolver.log"),
+        ));
+        lifelines.push(lifelong(
+            Command::new("dnsmasq")
+                .args([
+                    "--keep-in-foreground",
+                    "--conf-file=/dev/null",
+                    "--user=root",
+                    "--no-hosts",
+                    "--no-resolv",
+                    "--bind-interfaces",
+                    "--port=53",
+                    "--log-queries",
+                    "--log-facility=-",
+                ])
+                .arg(format!("--listen-address={SYSTEM_RESOLVER}"))
+                .arg(format!("--host-record={WEB_NAME},{}", address(BRIDGE))),
+            &dir.join(ASKED),
         ));
         lifelines.push(lifelong(
             Command::new("socat")
@@ -240,6 +271,29 @@ impl Network {
             ),
         )
         .expect("written");
+        // As Tor gives such a line out: with an address made up.
+        std::fs::write(
+            self.dir.join("bridge-webtunnel-named"),
+            format!(
+                "webtunnel [2001:db8:1:2::3]:443 {} url=https://{WEB_NAME}:{WEB_PORT}{WEBTUNNEL_PATH} \
+                 cert={}",
+                self.bridge_identity,
+                certificate_hash(&self.dir)
+            ),
+        )
+        .expect("written");
+    }
+
+    /// Returns the names the system's resolver has been asked for.
+    pub(crate) fn names_asked(&self) -> BTreeSet<String> {
+        std::fs::read_to_string(self.dir.join(ASKED))
+            .expect("the record of the system's resolver")
+            .lines()
+            .filter_map(|line| {
+                let (_, question) = line.split_once("query[")?;
+                question.split_whitespace().nth(1).map(str::to_owned)
+            })
+            .collect()
     }
 
     /// Returns the folder a scenario reads the network's description from.
@@ -254,6 +308,11 @@ pub(crate) fn relays() -> HashSet<SocketAddr> {
     (1..=AUTHORITIES + RELAYS)
         .map(|node| SocketAddr::new(address(node).into(), OR_PORT))
         .collect()
+}
+
+/// Returns where the container's system asks for names.
+pub(crate) fn system_resolver() -> SocketAddr {
+    SocketAddr::new(SYSTEM_RESOLVER.into(), 53)
 }
 
 /// Returns the bridge's onion router port.

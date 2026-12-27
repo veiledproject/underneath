@@ -481,6 +481,12 @@ impl Config {
     /// network, and tune it with [`TcpSocket`]'s methods. It cannot connect
     /// or listen on the socket. If `setup` fails, that connection fails and
     /// Tor tries another relay.
+    ///
+    /// It does not cover the lookup of a webtunnel bridge's server, which the
+    /// system's resolver makes by its own ways. An application that takes the
+    /// machine's traffic into a tunnel of its own, or keeps Tor's connections
+    /// to one interface, gives such a bridge its server's address with
+    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr).
     #[must_use]
     pub fn on_relay_socket(
         mut self,
@@ -601,6 +607,11 @@ impl Config {
     /// Turns on strict mode, which refuses every exposure, so nothing leaves
     /// this machine except through Tor and nothing reaches it except
     /// through Tor.
+    ///
+    /// What it takes to reach Tor is no exposure: the Tor client's
+    /// connections to its relays and bridges, and the lookup of a webtunnel
+    /// bridge's own server
+    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)).
     ///
     /// A system socket's own pair
     /// ([`io::system_socket`](crate::io::system_socket)), which joins two

@@ -182,6 +182,24 @@ async fn check_bridge(description: &Path) {
     assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
 }
 
+/// A name of a web server that no resolver knows.
+const NO_NAME: &str = "missing.example.net";
+
+/// Reaches a webtunnel bridge by the line Tor gives out, whose server the
+/// system looks up, and the destination by its name, which the system never
+/// sees.
+async fn webtunnel_named(description: &Path, destination: &str) {
+    let given = bridge(description, "bridge-webtunnel-named");
+    let missing = given.line().replace(network::WEB_NAME, NO_NAME);
+    let config = on_network(description).sandboxed().bridge(given.clone());
+    let session = Session::new(config).expect("a session");
+    session.check_bridge(&given).await.expect("a bridge");
+    assert_eq!(failing(&session, &missing).await, Stage::Connection);
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+    let named = format!("{DESTINATION_NAME}:{}", DESTINATION.port());
+    assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
+}
+
 /// Tries bridges through a transport's program, which all of them share.
 async fn check_bridge_by_program(description: &Path) {
     let transport = Transport::new(OBFS4, ["obfs4"]).expect("a transport");
@@ -357,6 +375,7 @@ async fn run(name: &str, description: &Path) {
             .expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
+        "webtunnel-named" => webtunnel_named(description, &destination).await,
         "check-bridge" => check_bridge(description).await,
         "check-bridge-program" => check_bridge_by_program(description).await,
         "onion" => {
@@ -1265,13 +1284,33 @@ fn an_obfs4_bridge_is_reached_by_the_transport_built_in() {
     }
 }
 
-/// The bridge's web server is the only thing connected to, and its name is
-/// never looked up.
+/// The bridge's web server is the only thing connected to: the line has its
+/// address, so its name is not looked up.
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn a_webtunnel_bridge_is_reached_by_the_transport_built_in() {
     let bridge = network::webtunnel_bridge();
     proved("webtunnel", &HashSet::from([bridge]), &keeping_its_state());
+}
+
+/// The system looks up the names of webtunnel's servers and no other: not
+/// the destination's, which the application reaches by name, and none made
+/// of a server's name and the domain of the local network.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn only_the_name_of_a_bridges_server_is_looked_up_outside_tor() {
+    proved(
+        "webtunnel-named",
+        &HashSet::from([network::webtunnel_bridge()]),
+        &Allowed {
+            resolver: Some(network::system_resolver()),
+            ..keeping_its_state()
+        },
+    );
+    assert_eq!(
+        network::network().names_asked(),
+        [NO_NAME, network::WEB_NAME].map(str::to_owned).into()
+    );
 }
 
 #[test]

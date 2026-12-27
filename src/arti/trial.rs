@@ -36,8 +36,10 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    /// Notes that `stage` has been passed.
+    /// Notes that `stage` has been passed, whatever failed on the way: the
+    /// first of two addresses, for one.
     pub(super) fn pass(&self, stage: Stage) {
+        *locked(&self.failure) = None;
         self.passed.fetch_max(number(stage) + 1, Ordering::SeqCst);
     }
 
@@ -253,5 +255,9 @@ impl ConnectRelay for Watched {
             self.progress.pass(Stage::Connection);
             Ok(stream)
         })
+    }
+
+    fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+        Box::pin(async move { self.progress.note(self.connect.find(server, port).await) })
     }
 }

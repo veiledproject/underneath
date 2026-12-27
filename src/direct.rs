@@ -12,7 +12,12 @@
 //! private and passed the use through the exposure gate. The one exception
 //! is a system socket's own pair, which joins two ends of this process and
 //! is no exposure: on Windows, a listener on loopback for one connection,
-//! checked to be its own. Nothing here looks up a name.
+//! checked to be its own.
+//!
+//! One name is looked up here with the system's resolver: that of a
+//! bridge's own server, where the bridge's line gives no address for it.
+//! It is part of connecting to Tor, as the connections to relays are, and
+//! no name the application uses comes here.
 //!
 //! Incoming traffic is accepted here too: a connection from a listener, or
 //! a datagram from a socket, each only if [`Inbound`] accepts its source,
@@ -41,9 +46,104 @@ pub(crate) type RelayConnecting<'a> =
 /// Makes the Tor client's connections to the relays it chooses: this
 /// machine's connections to the network, on which Tor is built.
 pub(crate) trait ConnectRelay: Send + Sync + 'static {
-    /// Connects to the relay at `relay`, an address from the Tor network's
-    /// directory, never one that was looked up.
+    /// Connects to the relay at `relay`: an address from the Tor network's
+    /// directory or from a bridge's line, or one [`ConnectRelay::find`]
+    /// returned.
     fn connect(&self, relay: SocketAddr) -> RelayConnecting<'_>;
+
+    /// Looks up the addresses of `server`, the name in a bridge's line of
+    /// the server the bridge is behind, and returns those to connect to at
+    /// `port`, of which there is at least one.
+    fn find<'a>(&'a self, server: &'a str, port: u16) -> Finding<'a> {
+        let _ = (server, port);
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
+}
+
+/// The addresses of a bridge's server, being looked up.
+pub(crate) type Finding<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + 'a>>;
+
+/// How long the name of a bridge's server is looked up.
+const FINDING: Duration = Duration::from_secs(8);
+
+/// How many addresses of a bridge's server are tried.
+const MOST_FOUND: usize = 4;
+
+/// Looks up `server`, the name of the server a bridge is behind, with the
+/// system's resolver, and returns its addresses at `port`.
+///
+/// This happens outside Tor, before there is a way through it. The caller
+/// passes only a name from a bridge's line, never one the application
+/// connects to or looks up.
+pub(crate) async fn bridge_server(server: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    // With a final dot, so that the resolver asks for this name alone and
+    // none made of it and a domain of the local network's.
+    let name = format!("{}.", server.trim_end_matches('.'));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the lookup of a bridge's own server, without which Tor is not reached"
+    )]
+    let looking = tokio::net::lookup_host((name, port));
+    let found = crate::runtime::on_own(async move {
+        // The timer is made here, with the runtime entered.
+        tokio::time::timeout(FINDING, looking).await
+    })
+    .await?
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    to_connect_to(found)
+}
+
+/// Returns the addresses among `found` that a bridge's server is tried at.
+///
+/// Only public ones: whoever answers the lookup, or changes the answer on
+/// its way, could otherwise point the connection at this machine or its
+/// network.
+fn to_connect_to(found: impl Iterator<Item = SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+    let public: Vec<SocketAddr> = found
+        .filter(|address| crate::net::zone::is_public(address.ip()))
+        .take(MOST_FOUND)
+        .collect();
+    if public.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the name of the bridge's server has no public address",
+        ));
+    }
+    Ok(public)
+}
+
+/// How long one address of a server is tried while there is another. Arti
+/// waits about ten seconds in all.
+const NEXT: Duration = Duration::from_secs(2);
+
+/// Connects to the first of `addresses` that answers, and notes it in
+/// `reached`.
+pub(crate) async fn first(
+    connect: &dyn ConnectRelay,
+    addresses: &[SocketAddr],
+    reached: &std::sync::OnceLock<SocketAddr>,
+) -> std::io::Result<TcpStream> {
+    let mut failure = None;
+    let mut left = addresses.iter().peekable();
+    while let Some(address) = left.next() {
+        let connecting = connect.connect(*address);
+        let connected = if left.peek().is_some() {
+            tokio::time::timeout(NEXT, connecting)
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        } else {
+            connecting.await
+        };
+        match connected {
+            Ok(stream) => {
+                let _ = reached.set(*address);
+                return Ok(stream);
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()))
 }
 
 /// Connects to the relay at `relay`, which the Tor client chose, set up by
@@ -2770,5 +2870,36 @@ mod tests {
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
         assert!(!is_v6_alone(mapped));
         assert!(is_v6_alone(v6));
+    }
+
+    /// Whoever answers the lookup of a bridge's server cannot point the
+    /// connection at this machine or its network.
+    #[test]
+    fn a_bridges_server_is_found_at_public_addresses_alone() {
+        let addresses = |texts: &[&str]| -> Vec<SocketAddr> {
+            texts.iter().map(|text| text.parse().unwrap()).collect()
+        };
+        let found = addresses(&[
+            "127.0.0.1:443",
+            "192.168.1.1:443",
+            "169.254.1.1:443",
+            "0.0.0.0:443",
+            "[::1]:443",
+            "[fd00::1]:443",
+            "[::ffff:10.0.0.1]:443",
+            "100.64.0.5:443",
+            "0.1.2.3:443",
+            "192.0.0.8:443",
+            "240.0.0.1:443",
+            "[fec0::1]:443",
+            "[64:ff9b::a00:1]:443",
+            "192.0.2.7:443",
+        ]);
+        let public = to_connect_to(found.clone().into_iter()).unwrap();
+        assert_eq!(public, addresses(&["192.0.2.7:443"]));
+        let none = to_connect_to(found.into_iter().take(13)).unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+        let many = (1..=9).map(|last| SocketAddr::from(([192, 0, 2, last], 443)));
+        assert_eq!(to_connect_to(many).unwrap().len(), MOST_FOUND);
     }
 }

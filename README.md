@@ -16,8 +16,8 @@ talks to. There is nothing to install, no proxy to configure and no server
 of your own to run.
 
 Every connection to the Internet travels through Tor™, with the Tor
-client built in. Names are never looked up on the machine, and anything
-that would step outside Tor's protection must first pass a single gate
+client built in. The names an application uses are never looked up on the
+machine, and anything that would step outside Tor's protection must first pass a single gate
 that the application controls, which reports it or refuses it.
 
 > Until 1.0, Underneath's interface may change between minor releases.
@@ -138,8 +138,8 @@ server could without Tor; use TLS for anything that should stay private.
   replaced while the address runs, and defences against floods of
   clients, including proof of work behind a feature.
 - **Bridges and pluggable transports**, for networks that block Tor:
-  obfs4 and webtunnel are built in, and others run as programs. A bridge can be tried
-  before it is used.
+  obfs4 and webtunnel are built in, and others run as programs. A bridge
+  can be tried before it is used.
 - **Warm starts**: a sealed state lets the next run connect sooner, and is
   kept current while a service runs for months.
 - **The exposure gate**: each kind of exposure is reported, can be refused

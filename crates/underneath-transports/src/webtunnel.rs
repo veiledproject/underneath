@@ -35,6 +35,8 @@ const LONGEST_ANSWER: usize = 8 * 1024;
 
 /// A bridge, as its line describes it.
 pub(super) struct Bridge {
+    /// The host and the port in the `url`: where the server is.
+    server: (String, u16),
     /// The name the server is asked for and has a certificate for.
     name: ServerName<'static>,
     /// The same name, as the request gives it.
@@ -66,8 +68,9 @@ impl Bridge {
             }
         }
         let url = url.ok_or("a webtunnel bridge line has no url")?;
-        let (host, path) =
+        let (host, port, path) =
             split(url).ok_or("the url of a webtunnel bridge line is not an https address")?;
+        let server = (host.to_owned(), port);
         let host = server_name.unwrap_or(host);
         let name = ServerName::try_from(host)
             .map_err(|_| "the server's name in a webtunnel bridge line is not one")?
@@ -85,6 +88,7 @@ impl Bridge {
             _ => host.to_owned(),
         };
         Ok(Self {
+            server,
             name,
             host,
             path: escaped(path)
@@ -92,12 +96,18 @@ impl Bridge {
             pinned,
         })
     }
+
+    /// Returns where the line says the server is: its host, a name or an
+    /// address without brackets, and its port.
+    pub(super) fn server(&self) -> (&str, u16) {
+        (&self.server.0, self.server.1)
+    }
 }
 
 /// Splits an `https` address into the host, without the brackets of an IPv6
-/// address, and the path, which is as it is sent: what follows it is not
-/// part of the request. Returns `None` for any other text.
-fn split(url: &str) -> Option<(&str, &str)> {
+/// address, the port, and the path: what follows it is not part of the
+/// request. Returns `None` for any other text.
+fn split(url: &str) -> Option<(&str, u16, &str)> {
     // Every character is a visible one, so nothing can end a line of the
     // request.
     if !url.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -116,12 +126,12 @@ fn split(url: &str) -> Option<(&str, &str)> {
         Some(inside) => inside.split_once(']')?,
         None => authority.split_at_checked(authority.find(':').unwrap_or(authority.len()))?,
     };
-    // The port is where the server is, which the connection has already
-    // reached. It is checked and not used.
-    if !after.is_empty() {
-        after.strip_prefix(':')?.parse::<u16>().ok()?;
-    }
-    (!host.is_empty()).then_some((host, path))
+    let port = if after.is_empty() {
+        443
+    } else {
+        after.strip_prefix(':')?.parse().ok()?
+    };
+    (!host.is_empty()).then_some((host, port, path))
 }
 
 /// Returns `path` with each character escaped that may not stand in a path

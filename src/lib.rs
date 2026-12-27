@@ -131,11 +131,15 @@
 //!   close one direction only: `shutdown` sends what was written and
 //!   refuses later writes, and the far end sees the stream end when it is
 //!   dropped.
-//! - **No name is looked up on this machine.** No resolver is asked: names
-//!   go to an exit relay. A name the application gives an address for, with
+//! - **No name the application uses is looked up on this machine.** No
+//!   resolver is asked: names go to an exit relay. A name the application gives an address for, with
 //!   [`Config::resolve`] or in the hosts file, read as a file, belongs to
 //!   the application and is never looked up. A lookup through Tor never
 //!   leads to a direct connection.
+//! - **Reaching Tor is the one thing done without it.** The Tor client
+//!   connects to its relays or bridges directly, and the name of a webtunnel
+//!   bridge's own server is looked up with the system's resolver. Nothing of
+//!   the application's is sent until there is a way through Tor.
 //! - **Every exposure goes through one gate.** Each way a connection can
 //!   leave Tor's protection is an [`Exposure`](gate::Exposure): a direct connection,
 //!   listener or datagram socket on loopback or on the local network, a
@@ -253,11 +257,9 @@
 //!     .parse()?;
 //! let session = Session::new(Config::new("myapp").bridge(bridge))?;
 //!
-//! // A webtunnel line has a placeholder where its web server's address goes.
-//! let line: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
-//!                     url=https://example.com/path"
+//! let bridge: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+//!                       url=https://example.com/path"
 //!     .parse()?;
-//! let bridge = line.with_addr("192.0.2.7:443".parse()?)?;
 //! let session = Session::new(Config::new("myapp").bridge(bridge))?;
 //!
 //! let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \

@@ -456,6 +456,9 @@ pub(crate) struct Allowed<'a> {
     pub(crate) connections: &'a [SocketAddr],
     /// Private addresses it sends datagrams to and receives them on.
     pub(crate) datagrams: &'a [SocketAddr],
+    /// The resolver the system asks for the name of a bridge's own server.
+    /// The names it is asked for are checked by whoever runs it.
+    pub(crate) resolver: Option<SocketAddr>,
     /// The local ports it binds Tor's relay connections to, on every
     /// interface, since those connections leave this machine.
     pub(crate) relay_ports: Option<std::ops::RangeInclusive<u16>>,
@@ -499,6 +502,14 @@ pub(crate) fn leaks(
                     "connected to {address}, where the proxy settings of the environment lead"
                 ));
             }
+            // The system's lookup of a bridge's server: its files, and
+            // questions to the one resolver.
+            Call::ConnectDatagram(address) | Call::SendTo(address)
+                if allowed.resolver == Some(*address) => {}
+            Call::Open(path)
+                if allowed.resolver.is_some()
+                    && (RESOLVER_FILES.contains(&path.as_str())
+                        || path == "/etc/nsswitch.conf") => {}
             Call::Raw(arguments) => {
                 wrong.push(format!("a raw or packet socket: {arguments}"));
             }
@@ -530,7 +541,9 @@ pub(crate) fn leaks(
                     "sent a datagram to the Unix socket {path}, which the scenario did not name"
                 ));
             }
-            Call::Datagram(arguments) if allowed.datagrams.is_empty() => {
+            Call::Datagram(arguments)
+                if allowed.datagrams.is_empty() && allowed.resolver.is_none() =>
+            {
                 wrong.push(format!("a socket that is not TCP: {arguments}"));
             }
             Call::Datagram(_) => {}

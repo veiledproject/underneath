@@ -45,7 +45,8 @@ pub struct Bridge {
 impl Bridge {
     /// Returns the address in the bridge's line: where Tor's connection goes
     /// or, with a transport that is a program, where most programs connect.
-    /// A program for webtunnel looks up the name in the line instead.
+    /// That of a webtunnel bridge can be a placeholder, as
+    /// [`Bridge::with_addr`] says.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -69,11 +70,14 @@ impl Bridge {
     /// Returns this bridge at the address `addr`, with everything else as
     /// its line has it.
     ///
-    /// A webtunnel bridge line names its web server in `url=`, and has a
-    /// placeholder in `2001:db8::/32` for the address. The transport built
-    /// in connects to the address in the line, since Underneath looks up no
-    /// name outside Tor: give it that of the web server, with the port of
-    /// the `url`, which is 443 if it has none.
+    /// A webtunnel bridge line names its web server in `url=`, and is given
+    /// out with a placeholder in `2001:db8::/32` for the address. The
+    /// transport built in then looks the name up with the system's
+    /// resolver, outside Tor, as it is how Tor is reached. The system sends
+    /// that question by its own ways, which
+    /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) does not
+    /// set up. With the server's address in the line, nothing is looked up. The port is that of the
+    /// `url`, which is 443 if it has none.
     ///
     /// # Errors
     ///
@@ -145,8 +149,9 @@ impl std::fmt::Debug for Bridge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Stage {
-    /// The connection to the bridge's address: the address does not answer,
-    /// or refuses, or this machine has no network.
+    /// The connection to the bridge: its address does not answer, or
+    /// refuses, the name of a webtunnel bridge's server has no public
+    /// address, or this machine has no network.
     Connection,
     /// The handshake of the bridge's pluggable transport: what is at the
     /// address does not speak it, the line's parameters are not the
@@ -441,7 +446,8 @@ impl Relay {
     }
 
     /// Returns the relay's address: one from the Tor network's directory,
-    /// or a bridge's, never one that was looked up.
+    /// or a bridge's. Only that of a webtunnel bridge can come from a lookup,
+    /// of the server its line names.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
