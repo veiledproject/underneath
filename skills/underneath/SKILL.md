@@ -82,8 +82,9 @@ async fn main() -> io::Result<()> {
   work in any tokio runtime.
 - The first connection joins the Tor network, which takes from a few
   seconds to a minute. Call `session.start().await?` first to wait for it
-  on its own. A short timeout around the first connection cancels the
-  start each time, so it never succeeds.
+  on its own. A timeout around the first connection cuts the start short,
+  and the next call goes on with it: give each at least ten seconds. A start
+  that gets nowhere fails by itself.
 - Underneath limits how long opening a stream may take, not how long the
   far end may stay silent. Put `tokio::time::timeout` around handshakes
   and reads (`cargo add tokio --features time`).
@@ -275,6 +276,16 @@ name. If the resolver's answers are blocked, give the server's address with
 `debug`, leave out the target `rustls`, which logs the server's name. A line of another
 transport also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.
+
+With `Config::bridge` the session uses the user's bridges and nothing else.
+To fall back to Tor's own relays when they fail, use
+`Config::reach(Reach::automatic().prefer(bridges))`. Once the relays have
+worked where the bridges did not, the next run begins with the relays. Ask
+the user first: where it is dangerous to be seen reaching for Tor, a try of
+the relays shows it.
+A start fails with `ErrorKind::TorUnreachable` when nothing works, and does
+not try again by itself: say what `Event::NotReached` gave as the reason, and
+let the user try again.
 
 To tell the user whether a bridge works, call
 `session.check_bridge(&bridge).await`. Try only the bridges the user

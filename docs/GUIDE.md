@@ -877,11 +877,70 @@ optional, for a program that wants more of Tor than private connections.
   Anything not set uses the Tor client's default. Defences describe how
   an address is run, not its key, and are not kept with it.
 
-- **Bridges**: `Config::bridge(line.parse()?)` takes a `Bridge` parsed
-  from a Tor bridge line, and the session then reaches the Tor network
-  only through the given bridges, for networks that block the listed
-  relays. A bridge that names a pluggable transport is reached in a form
-  a censor does not recognize.
+- **How Tor is reached**: `Config::reach` takes a `Reach`, which says what
+  the session tries, in what order:
+
+  | `Reach` | 1st | 2nd |
+  |---|---|---|
+  | `Reach::direct()`, the default | the relays | |
+  | `Reach::bridges([…])` | the bridges | |
+  | `Reach::automatic()` | the relays | |
+  | `Reach::automatic().prefer([…])` | the bridges | the relays |
+  | `Reach::automatic().never_direct().prefer([…])` | the bridges | |
+
+  "The relays" are those the Tor network's directory lists, reached without
+  a bridge, and "the bridges" are those given, which count as one way: the
+  Tor client goes from one to another by itself.
+  - **An automatic session begins with the way that worked last**, if it
+    keeps its state and is given the same bridges as then, and tries the
+    others in the order of the table.
+  - **Every start ends.** A way that gets nowhere for 30 seconds, or that
+    has not reached the Tor network after five minutes, is left. When none
+    is left to try, the start fails with `ErrorKind::TorUnreachable`, and so
+    does the connection it was made for. Once a missing network
+    shows, it fails without trying the ways left, since each needs one. The
+    session does not try again by itself: the next call does, from the first
+    way.
+  - **A start cut short is gone on with.** An application may put a shorter
+    timeout around a call: the next call goes on with the way that one was
+    at, and with what it had fetched. Give each at least ten seconds:
+    shorter ones, made far apart, never get beyond the first way.
+  - **What happens is reported**: `Event::Trying` for each way,
+    `Event::NotReached` with a `Blockage` for one that failed, and
+    `Event::Ready` with the way in use, which `Session::way` returns.
+  - **The way is chosen as the session starts**, and kept: if it fails
+    later, `Event::Offline` reports it, and the Tor client goes on trying.
+  - **A session that rules the relays out connects to none.** Its
+    connections to anything but its bridges are refused as they are about to
+    be made, whatever the Tor client asks for. A transport's program makes
+    its own, which the crate does not see, and `Session::check_bridge`
+    connects to the bridge it is given.
+  - **A failed try of the relays shows that the user reached for Tor.** In
+    an application whose users may be where that is dangerous, ask before
+    the first start, and use `Reach::bridges` or `never_direct`.
+
+  ```rust,no_run
+  use underneath::bridge::Bridge;
+  use underneath::{Config, Reach, Session};
+
+  /// The user's bridges if they work, and Tor's relays if not, unless the
+  /// user wants no one to see a connection to those.
+  fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
+      let reach = if hidden {
+          Reach::bridges(bridges)
+      } else {
+          Reach::automatic().prefer(bridges).into()
+      };
+      Session::new(Config::new("myapp").reach(reach))
+  }
+  ```
+
+- **Bridges**: `Config::bridge(line.parse()?)`, short for
+  `Config::reach` with `Reach::bridges`, takes a `Bridge` parsed from a
+  Tor bridge line, and the session then reaches the Tor network only
+  through the given bridges, for networks that block the listed relays.
+  A bridge that names a pluggable transport is reached in a form a
+  censor does not recognize.
 
   | Transport | In a bridge line | Provided by | Tested against, in the lab |
   |---|---|---|---|
@@ -974,7 +1033,32 @@ optional, for a program that wants more of Tor than private connections.
     neither started nor affected. Whoever watches the machine's network
     sees each bridge tried, and many tried at once can stand out to a
     censor, so try only those the user means to use. The crate tries none
-    by itself, and at most four at a time in one session.
+    by itself, and at most four at a time in one session, so an
+    application with a list starts a trial for each and takes the first that
+    works:
+
+    ```rust,no_run
+    use underneath::Session;
+    use underneath::bridge::Bridge;
+
+    /// Returns the first of `bridges` that works. The trials still under
+    /// way then end.
+    async fn first_that_works(session: &Session, bridges: Vec<Bridge>) -> Option<Bridge> {
+        let mut trials = tokio::task::JoinSet::new();
+        for bridge in bridges {
+            let session = session.clone();
+            trials.spawn(async move {
+                session.check_bridge(&bridge).await.ok().map(|_| bridge)
+            });
+        }
+        while let Some(tried) = trials.join_next().await {
+            if let Ok(Some(bridge)) = tried {
+                return Some(bridge);
+            }
+        }
+        None
+    }
+    ```
 
   ```rust,no_run
   use underneath::bridge::{Bridge, Transport};
@@ -1458,25 +1542,28 @@ receive.
 
 A lab repeats this on a private Tor network, for what the live network
 cannot show the same way to everyone. In a container with no other
-network, the distribution's C Tor runs three directory authorities, five
-exit relays and a bridge with an obfs4 port and the Tor Project's
-webtunnel server behind a web server, alongside a destination for
-the exits, a resolver that gives the exits its name and one that gives
-the system the web server's, each on its own address on the loopback
-interface. Each scenario is traced as in the
-proof, with the lab's relays as the Tor network: a stream through an
-exit, a name looked up only by the exit, a bridge as the only relay
-connected to, an obfs4 bridge reached by the transport built in and
-through obfs4proxy, a webtunnel bridge reached by the transport built in,
-by its address and by the name of its server, which is then the only name
-the system is asked for, bridges that are tried and fail at each stage, onion
-services with their defences and with proof of work, an onion address
-whose clients are replaced while a client holds a stream open, and one
-kept from being published and published again while a client holds a
-stream open. It needs only Docker, and no network once its image is
-built and its dependencies are fetched. It cannot test a network that
-requires what the build lacks, since C Tor's authorities require
-only what C Tor is built to provide.
+network, the distribution's C Tor runs three directory authorities,
+five exit relays and a bridge with an obfs4 port and the Tor Project's
+webtunnel server behind a web server, alongside a destination for the
+exits, a resolver that gives the exits its name and one that gives the
+system the web server's, each on its own address on the loopback
+interface. Each scenario is traced as in the proof, with the lab's
+relays as the Tor network: a stream through an exit, a name looked up
+only by the exit, a bridge as the only relay connected to, an obfs4
+bridge reached by the transport built in and through obfs4proxy, a
+webtunnel bridge reached by the transport built in, by its address and
+by the name of its server, which is then the only name the system is
+asked for, a session that goes from a bridge that is down to the
+relays, one that connects to nothing but the bridge it prefers and one
+that rules the relays out and connects to none, bridges that are tried
+and fail at each stage, onion services with their defences and with
+proof of work, an onion address whose clients are replaced while a
+client holds a stream open, and one kept from being published and
+published again while a client holds a stream open. It needs only
+Docker, and no network once its image is built and its dependencies
+are fetched. It cannot test a network that requires what the build
+lacks, since C Tor's authorities require only what C Tor is built to
+provide.
 
 ## Limitations
 

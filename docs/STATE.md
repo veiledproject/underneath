@@ -269,7 +269,7 @@ The packed files are a sequence of records, followed by a zero byte:
 
 | Bytes | What |
 |-------|------|
-| 1 | The kind: 1, the directory database; 2, a consensus document; 3, the guard set; 4, the vanguard sets; 5, a kept onion key, in the file of those |
+| 1 | The kind: 1, the directory database; 2, a consensus document; 3, the guard set; 4, the vanguard sets; 5, a kept onion key, in the file of those; 6, the way to the Tor network that worked last |
 | 2 | The length of the name |
 | that length | The name, in UTF-8: the document's file name for kind 2, the name the application keeps the key by for kind 5, and empty for the others |
 | 8 | The length of the data |
@@ -285,8 +285,8 @@ file. Nothing beyond those sizes and that count is written either: what
 could not be read back is not sealed, and so at most 64 onion keys are
 kept. A record is restored only where its kind says:
 the database as `cache/dir.sqlite3`, a document under `cache/dir_blobs/`
-and only under a plain name, and the guard and vanguard sets in
-`state/state/`. With `Keep::StateWithNewGuards` the guard and vanguard
+and only under a plain name, the guard and vanguard sets in
+`state/state/`, and the way as `way`, if it is 33 bytes long. With `Keep::StateWithNewGuards` the guard and vanguard
 sets are not restored, and the run keeps the new ones.
 
 ### The key
@@ -521,6 +521,7 @@ cold start.
 | `dir_blobs/` | Consensus documents, one file each | Only the kept consensus's file is stored |
 | `state/guards.json` | Guard set. The Tor client randomises its dates by about 12 days. | Stored unchanged |
 | `state/vanguards.json` | Vanguard sets, for onion services. Written because the crate builds the Tor client's `vanguards` feature. | Stored unchanged |
+| `way` | Written by the crate in an automatic session: a byte for the way that worked, and the SHA-256 digest of the bridges given. | Stored unchanged |
 | `state/circuit_timeouts.json` | Histogram of this user's circuit build times | Not stored |
 | `dir.lock`, `state/state.lock`, SQLite journal files | Locks and transient files | Not stored |
 | `pt_state/`, and the onion services' state folders | Pluggable transports' working state, and the replay logs and introduction points of onion services | Not stored |

@@ -38,7 +38,7 @@ use tor_proto::client::stream::{IpVersionPreference, StreamParameters};
 use tor_rtcompat::{CompoundRuntime, PreferredRuntime};
 
 pub(crate) use listen::{
-    Listening, Reach, address_of, address_of_public, client_public_of, expand, public_of,
+    Listening, Publication, address_of, address_of_public, client_public_of, expand, public_of,
 };
 pub(crate) use mistrust::{check_private, check_program};
 pub(crate) use trial::{Programs, try_bridge};
@@ -277,6 +277,29 @@ pub(crate) struct Tor {
     admitted: std::path::PathBuf,
 }
 
+/// Shows how a client that is being started fares, once there is one.
+#[derive(Default)]
+pub(crate) struct Gauge(std::sync::OnceLock<Box<dyn Fn() -> Fares + Send + Sync>>);
+
+/// How a client fares.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fares {
+    /// How far it has come, from 0 to 1.
+    pub(crate) fraction: f32,
+    /// Whether it is connected to a relay and can carry traffic.
+    pub(crate) ready: bool,
+    /// What it finds wrong, if anything.
+    pub(crate) blockage: Option<crate::Blockage>,
+    /// The bytes that have arrived from relays.
+    pub(crate) arrived: u64,
+}
+
+impl Gauge {
+    pub(crate) fn read(&self) -> Fares {
+        self.0.get().map_or_else(Fares::default, |read| read())
+    }
+}
+
 impl Tor {
     /// Starts Arti with its state and cache in `dir`, on the crate's own
     /// runtime, and waits until it can build circuits.
@@ -285,6 +308,7 @@ impl Tor {
     /// anything to end, so a start in progress can be ended from outside. A
     /// start that is cut short, by its future being dropped at any point,
     /// ends what it began: no Arti task is left, and no connection.
+    /// `gauge` shows how the client fares, for as long as it exists.
     ///
     /// Client authorization keys go in an in-memory key store, never on
     /// disk; they are added and removed after the client has started.
@@ -293,6 +317,7 @@ impl Tor {
         relays: Arc<dyn ConnectRelay>,
         ways: Ways<'_>,
         begun: &(dyn Fn(Ender) + Sync),
+        gauge: &Gauge,
     ) -> Result<Self, Error> {
         // Arti's TLS takes the process's default cryptography provider, and
         // panics when it builds its configuration if there is none. A
@@ -314,6 +339,19 @@ impl Tor {
                 .create_unbootstrapped()
                 .map_err(|error| local_failure(&error))?
         };
+        let (gauged, connected) = (Arc::downgrade(&client), relays.clone());
+        let _ = gauge.0.set(Box::new(move || {
+            let Some(client) = gauged.upgrade() else {
+                return Fares::default();
+            };
+            let status = client.bootstrap_status();
+            Fares {
+                fraction: status.as_frac(),
+                ready: status.ready_for_traffic(),
+                blockage: status.blocked().map(|why| blockage_of(&why.kind())),
+                arrived: connected.arrived(),
+            }
+        }));
         // Watched from before it starts: its directory is created as the
         // start begins, before any consensus arrives, and a consensus that
         // requires what the build lacks then keeps Arti's timers from
@@ -1503,6 +1541,22 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<bo
     Some(Ok(host.parse::<IpAddr>().is_err()))
 }
 
+/// Returns the address that `bridge` is connected to in place of a
+/// placeholder in its line, if the line gives the server's address and not
+/// its name.
+pub(crate) fn address_for_placeholder(bridge: &crate::bridge::Bridge) -> Option<SocketAddr> {
+    use arti_client::config::{ChannelMethod, HasChanMethod as _};
+    let transport = underneath_transports::Transport::named(bridge.transport()?)?;
+    let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
+    let ChannelMethod::Pluggable(target) = read.chan_method() else {
+        return None;
+    };
+    let client = transport.client(target.settings()).ok()?;
+    let (host, port) = client.server()?;
+    let address = host.parse::<IpAddr>().ok()?;
+    built_in::is_placeholder(bridge.addr()).then(|| SocketAddr::new(address, port))
+}
+
 /// Returns whether `host` is a public address, or a name that the public
 /// DNS can have an address for.
 fn is_public_host(host: &str) -> bool {
@@ -1865,11 +1919,13 @@ mod tests {
     #[tokio::test]
     async fn a_start_waits_for_the_network() {
         let dir = folder("start");
+        let gauge = Gauge::default();
         let starting = Tor::start(
             &dir,
             Arc::new(NoRelays::default()),
             Ways::default(),
             &|_| {},
+            &gauge,
         );
         let waited = tokio::time::timeout(std::time::Duration::from_secs(2), starting).await;
         assert!(
@@ -1890,7 +1946,14 @@ mod tests {
         let relays = Arc::new(NoRelays::default());
         let begun = Mutex::new(None);
         let took = |ender| *locked(&begun) = Some(ender);
-        let mut starting = Box::pin(Tor::start(&dir, relays.clone(), Ways::default(), &took));
+        let gauge = Gauge::default();
+        let mut starting = Box::pin(Tor::start(
+            &dir,
+            relays.clone(),
+            Ways::default(),
+            &took,
+            &gauge,
+        ));
         // Cut short once it has asked for a relay, however long a slow
         // machine takes to get there; a minute is only a guard.
         let asked_in_time = tokio::time::timeout(LONG, async {
@@ -1932,9 +1995,15 @@ mod tests {
             let dir = dir.clone();
             let relays = Arc::clone(&relays);
             tokio::spawn(async move {
-                Tor::start(&dir, relays, Ways::default(), &move |ender| {
-                    let _ = begun.send(ender);
-                })
+                Tor::start(
+                    &dir,
+                    relays,
+                    Ways::default(),
+                    &move |ender| {
+                        let _ = begun.send(ender);
+                    },
+                    &Gauge::default(),
+                )
                 .await
                 .map(|_| ())
             })
@@ -2160,7 +2229,9 @@ mod tests {
                     bridges: &[bridge],
                     ..Ways::default()
                 };
-                Tor::start(&dir, relays, ways, &|_| {}).await.map(drop)
+                Tor::start(&dir, relays, ways, &|_| {}, &Gauge::default())
+                    .await
+                    .map(drop)
             }
         });
         // The shortest request obfs4 makes, of random bytes.

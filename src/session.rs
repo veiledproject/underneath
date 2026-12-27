@@ -3,7 +3,7 @@
 //! when the client starts, and taken back when the session ends.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ use crate::config::{Config, RelaySetup};
 use crate::direct::{ConnectRelay, RelayConnecting};
 use crate::error::{Error, ErrorKind};
 use crate::gate::Exposure;
+use crate::pathfinder::{Pathfinder, Reading, Verdict};
+use crate::reach::{Mode, Way};
 use crate::state::{Restored, Store};
 use crate::working_dir::WorkingDir;
 
@@ -68,6 +70,31 @@ pub enum Event {
     /// Reported to the session's observer, and to the observer of the
     /// handle whose call started it.
     Starting,
+    /// The session tries to reach the Tor network by `way`, as its
+    /// [`Reach`](crate::Reach) allows.
+    ///
+    /// Reported for each way as it is tried, to the same observers as
+    /// [`Event::Starting`].
+    #[non_exhaustive]
+    Trying {
+        /// The way being tried.
+        way: Way,
+    },
+    /// The session could not reach the Tor network by `way`, and has left
+    /// it. If there is another to try, [`Event::Trying`] follows; if not,
+    /// the start fails.
+    ///
+    /// Reported to the same observers as [`Event::Starting`].
+    #[non_exhaustive]
+    NotReached {
+        /// The way that was left.
+        way: Way,
+        /// What was wrong, as far as the session can tell in that time. A
+        /// clock that is wrong is often reported as
+        /// [`Blockage::Filtered`], since the Tor client takes longer to be
+        /// sure of it.
+        why: Blockage,
+    },
     /// What the session kept from its last run could not be used, and has
     /// been discarded: this start takes as long as a first one.
     ///
@@ -89,6 +116,8 @@ pub enum Event {
     /// Reported to the same observers as [`Event::Starting`].
     #[non_exhaustive]
     Ready {
+        /// The way it is connected by.
+        way: Way,
         /// Whether the client started from what the session kept from its
         /// last run. `false` for a first start, and for a start whose kept
         /// state was discarded or could not be kept.
@@ -360,7 +389,7 @@ struct Trials {
     /// Ends each trial under way, by its number, and the programs.
     under_way: Mutex<std::collections::HashMap<u64, crate::arti::Ender>>,
     /// The number of the next trial.
-    next: std::sync::atomic::AtomicU64,
+    next: AtomicU64,
     /// The programs of the transports, once a trial has needed one, with
     /// the folder they work in, which is removed after they are ended.
     programs: Mutex<Option<(Arc<crate::arti::Programs>, WorkingDir)>>,
@@ -371,7 +400,7 @@ impl Default for Trials {
         Self {
             turns: tokio::sync::Semaphore::new(MOST_TRIALS),
             under_way: Mutex::default(),
-            next: std::sync::atomic::AtomicU64::new(0),
+            next: AtomicU64::new(0),
             programs: Mutex::default(),
         }
     }
@@ -544,7 +573,7 @@ impl OnionIncoming {
     /// Waits until the address is reachable, or fails at the first failure
     /// to publish it. `ended` gives the error for a client that has ended.
     pub(crate) async fn reachable(
-        mut reach: tokio::sync::watch::Receiver<crate::arti::Reach>,
+        mut reach: tokio::sync::watch::Receiver<crate::arti::Publication>,
         ended: impl Fn() -> std::io::Error,
     ) -> std::io::Result<()> {
         loop {
@@ -554,11 +583,11 @@ impl OnionIncoming {
                 return Err(ended());
             }
             match *reach.borrow_and_update() {
-                crate::arti::Reach::Reachable => return Ok(()),
-                crate::arti::Reach::Broken => {
+                crate::arti::Publication::Reachable => return Ok(()),
+                crate::arti::Publication::Broken => {
                     return Err(Error::new(ErrorKind::NotPublished).into());
                 }
-                crate::arti::Reach::Publishing => {}
+                crate::arti::Publication::Publishing => {}
             }
             // The address's state is watched until the client ends.
             reach.changed().await.map_err(|_| ended())?;
@@ -583,7 +612,7 @@ impl OnionIncoming {
     }
 
     /// Returns how close the address is to being reachable, as it changes.
-    pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<crate::arti::Reach> {
+    pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<crate::arti::Publication> {
         self.listening.reach()
     }
 }
@@ -644,6 +673,8 @@ struct Starting {
     working: Option<WorkingDir>,
     /// The kept state, once the client has started with it.
     store: Option<Store>,
+    /// Where the search for a way to the Tor network has got to.
+    finder: Option<Pathfinder>,
     /// Whether the working folder holds the restored kept state and no
     /// start from it has failed. When one fails, whichever call it fails
     /// in starts again from nothing.
@@ -752,11 +783,120 @@ struct OwnRelays {
     told: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
     /// Whether the names of bridges' servers may be looked up.
     lookup: bool,
+    /// The bridges that alone may be connected to, if the relays may not.
+    only: Option<OnlyBridges>,
+    /// How the connections went, in all.
+    went: Went,
+}
+
+/// How many connections to relays were begun, and how many of them were made
+/// or failed for want of a network.
+///
+/// The Tor client gives up on a connection that nothing answers by dropping
+/// it, so one is counted as it begins.
+#[derive(Default)]
+struct Went {
+    begun: AtomicU64,
+    no_network: AtomicU64,
+    made: AtomicU64,
+}
+
+impl Went {
+    fn note<T>(&self, tried: &std::io::Result<T>) {
+        use std::io::ErrorKind as Io;
+        let count = match tried {
+            Ok(_) => &self.made,
+            Err(error) if matches!(error.kind(), Io::NetworkUnreachable | Io::NetworkDown) => {
+                &self.no_network
+            }
+            Err(_) => return,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the counts, with what `fares` says of the client.
+    fn reading(&self, fares: &crate::arti::Fares, ready: bool) -> Reading {
+        let no_network = self.no_network.load(Ordering::Relaxed);
+        Reading {
+            ready,
+            fraction: fares.fraction,
+            arrived: fares.arrived,
+            blockage: fares.blockage,
+            no_network,
+            others: self
+                .begun
+                .load(Ordering::Relaxed)
+                .saturating_sub(no_network),
+            made: self.made.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// What a client that uses bridges alone may connect to.
+struct OnlyBridges {
+    /// The addresses the bridges' lines give.
+    at: Vec<std::net::SocketAddr>,
+    /// The addresses found for the servers that lines name. Those of an
+    /// earlier lookup stay: a connection to one may be open or under way.
+    found: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
+    /// Whether a program serves one of the bridges: the client reaches it at
+    /// a loopback address that the program chooses.
+    by_program: bool,
+}
+
+impl OnlyBridges {
+    fn new(config: &Config) -> Self {
+        let by_program = |bridge: &crate::bridge::Bridge| {
+            bridge.transport().is_some_and(|name| {
+                config
+                    .transports
+                    .iter()
+                    .any(|transport| transport.serves(name))
+            })
+        };
+        Self {
+            // The program connects to its bridges, not the client.
+            at: config
+                .bridges
+                .iter()
+                .filter(|bridge| !by_program(bridge))
+                .map(|bridge| {
+                    crate::arti::address_for_placeholder(bridge).unwrap_or_else(|| bridge.addr())
+                })
+                .collect(),
+            found: Mutex::default(),
+            by_program: config.bridges.iter().any(by_program),
+        }
+    }
+
+    fn admits(&self, relay: std::net::SocketAddr) -> bool {
+        self.at.contains(&relay)
+            || self.is_a_program(relay)
+            || crate::locked(&self.found).contains(&relay)
+    }
+
+    /// Returns whether `relay` is where a transport's program listens. A
+    /// connection to it says nothing about the network.
+    fn is_a_program(&self, relay: std::net::SocketAddr) -> bool {
+        self.by_program && relay.ip().is_loopback() && !self.at.contains(&relay)
+    }
+
+    fn found(&self, addresses: &[std::net::SocketAddr]) {
+        let mut found = crate::locked(&self.found);
+        if found.len() >= MOST_FOUND {
+            found.clear();
+        }
+        found.extend(addresses);
+    }
 }
 
 /// How many private relay addresses are remembered as reported before they
 /// are forgotten and reported again.
 const MOST_TOLD: usize = 256;
+
+/// How many addresses of bridges' servers are remembered before they are
+/// forgotten: several lookups of every bridge a session takes.
+const MOST_FOUND: usize = 4096;
 
 impl OwnRelays {
     fn new(config: &Config) -> Self {
@@ -769,6 +909,16 @@ impl OwnRelays {
             observer: config.observer.clone(),
             told: Mutex::default(),
             lookup: config.bridge_lookup,
+            only: None,
+            went: Went::default(),
+        }
+    }
+
+    /// Returns the connections of a client that goes by `way`.
+    fn by(way: Way, config: &Config) -> Self {
+        Self {
+            only: (way == Way::Bridges).then(|| OnlyBridges::new(config)),
+            ..Self::new(config)
         }
     }
 
@@ -782,6 +932,13 @@ impl OwnRelays {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "a relay at an address no connection can be made to",
+            ));
+        }
+        // Whatever the Tor client asks for, and whyever.
+        if self.only.as_ref().is_some_and(|only| !only.admits(relay)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a relay that is none of the bridges the session uses",
             ));
         }
         let Some(exposure) = Exposure::of(crate::net::zone::zone_of(relay)) else {
@@ -807,7 +964,17 @@ impl ConnectRelay for OwnRelays {
     fn connect(&self, relay: std::net::SocketAddr) -> RelayConnecting<'_> {
         Box::pin(async move {
             self.admit(relay)?;
-            crate::direct::relay(relay, self.setup.as_ref()).await
+            if self
+                .only
+                .as_ref()
+                .is_some_and(|only| only.is_a_program(relay))
+            {
+                return crate::direct::relay(relay, self.setup.as_ref()).await;
+            }
+            self.went.begun.fetch_add(1, Ordering::Relaxed);
+            let connected = crate::direct::relay(relay, self.setup.as_ref()).await;
+            self.went.note(&connected);
+            connected
         })
     }
 
@@ -823,7 +990,13 @@ impl ConnectRelay for OwnRelays {
                 ))
             });
         }
-        Box::pin(crate::direct::bridge_server(server, port))
+        Box::pin(async move {
+            let found = crate::direct::bridge_server(server, port).await?;
+            if let Some(only) = &self.only {
+                only.found(&found);
+            }
+            Ok(found)
+        })
     }
 }
 
@@ -932,12 +1105,13 @@ impl Session {
     /// Tor client refused its configuration, [`ErrorKind::Failed`] if the
     /// client could not be built on this machine, such as for want of a
     /// thread or of its working folder, with the reason as the error's
-    /// source, [`ErrorKind::TorUnreachable`] if it was built but could not
-    /// reach the Tor network,
+    /// source, [`ErrorKind::TorUnreachable`] if no way to the Tor network
+    /// that the session may use works, as [`Reach`](crate::Reach) describes,
+    /// and its message says what is wrong,
     /// [`ErrorKind::Stopped`] if the session has stopped, or stopped while
     /// the client started, and [`ErrorKind::Obsolete`] if the Tor network
-    /// requires what the build lacks. The next call tries again, in a fresh
-    /// folder, unless the session has stopped or the build is obsolete.
+    /// requires what the build lacks. The next call tries again, unless the
+    /// session has stopped or the build is obsolete.
     pub async fn start(&self) -> std::io::Result<()> {
         self.net().start().await
     }
@@ -964,6 +1138,12 @@ impl Session {
     /// goes.
     pub fn is_started(&self) -> bool {
         self.shared.started().is_some()
+    }
+
+    /// Returns the way by which the session is connected to the Tor network,
+    /// or `None` if [`Session::is_started`] is false.
+    pub fn way(&self) -> Option<Way> {
+        self.shared.started().map(|client| client.way)
     }
 
     /// Gives `addresses` for `name` for the rest of the session, replacing
@@ -2214,7 +2394,7 @@ impl Shared {
         let begun_at = std::time::Instant::now();
         let started = self.start(&mut starting, &mut both).await;
         let (client, from_kept_state) = match started {
-            Ok((tor, warm)) => (Arc::new(Client { tor }), warm),
+            Ok((client, warm)) => (Arc::new(client), warm),
             Err(error) if error.kind() == ErrorKind::Obsolete => {
                 // The network, not the state, is the cause: the state stays,
                 // and no start is tried again.
@@ -2241,6 +2421,7 @@ impl Shared {
         // the session finds it started, and a stop can no longer undo it.
         both(Event::Ready {
             from_kept_state,
+            way: client.way,
             took: begun_at.elapsed(),
         });
         if let Some(lacking) = client.tor.lacking_protocols() {
@@ -2300,13 +2481,13 @@ impl Shared {
         Err(self.ended())
     }
 
-    /// Starts the client, and returns it with whether it started from the
-    /// kept state.
+    /// Starts the client by the first of the session's ways that works, and
+    /// returns it with whether it started from the kept state.
     async fn start<E: FnMut(Event)>(
         &self,
         starting: &mut Starting,
         events: &mut E,
-    ) -> Result<(Tor, bool), Error> {
+    ) -> Result<(Client, bool), Error> {
         // Checked by `Session::new` already: a second line of defence.
         self.config.check()?;
         let admitted = self.admit_ways(self.transports(), &self.config.bridges)?;
@@ -2317,6 +2498,96 @@ impl Shared {
         // A start from nothing that was cut short found nothing out, so
         // this one begins where that one's call did, with the kept state.
         starting.forget_a_start_over_cut_short();
+        if let Some(finder) = &mut starting.finder
+            && let Some(looked) = finder.looked
+        {
+            finder.resume(looked.elapsed());
+        }
+        loop {
+            let dir = self.prepare(starting, events).await?;
+            let way = if let Some(finder) = &starting.finder {
+                finder.way()
+            } else {
+                let ways = self.config.mode.ways(!self.config.bridges.is_empty());
+                let last = crate::state::noted_way(&dir, &self.config.bridges);
+                let finder = Pathfinder::new(ways, last)
+                    .ok_or_else(|| Error::invalid_config("the session has no way to go"))?;
+                starting.finder.insert(finder).way()
+            };
+            events(Event::Trying { way });
+            let why = match self.start_by(way, &dir, starting, events).await {
+                Ok(tor) => {
+                    if matches!(self.config.mode, Mode::Automatic { .. }) {
+                        crate::state::note_way(&dir, way, &self.config.bridges);
+                    }
+                    starting.finder = None;
+                    // Still set only if the kept state was restored and the
+                    // client started with it, not from nothing after it.
+                    let warm = std::mem::take(&mut starting.warm);
+                    // A kept state that did not open is shown to have failed
+                    // only now that a start without it has worked: it is
+                    // discarded, and this run's state takes its place.
+                    if let Some(store) = &mut starting.store {
+                        if store.started() {
+                            events(Event::StateDiscarded);
+                        }
+                        if store.keeps_nothing() {
+                            events(Event::StateNotKept);
+                        }
+                    }
+                    return Ok((Client { tor, way }, warm));
+                }
+                Err(NotStarted::Left(why)) => why,
+                Err(NotStarted::Failed(error)) => {
+                    // The working files of a failed start are not reused;
+                    // the next attempt starts fresh.
+                    starting.working = None;
+                    starting.warm = false;
+                    return Err(error);
+                }
+            };
+            self.may_start()?;
+            events(Event::NotReached { way, why });
+            // What the client has fetched serves the next one, unless a task
+            // of its own may still be writing there.
+            if !self.begun_is_quiet() {
+                starting.working = None;
+                starting.warm = false;
+            }
+            if !starting
+                .finder
+                .as_mut()
+                .is_some_and(|finder| finder.leave(why))
+            {
+                // Otherwise the kind says it all.
+                return Err(if why == Blockage::TorUnreachable {
+                    Error::new(ErrorKind::TorUnreachable)
+                } else {
+                    Error::io(
+                        ErrorKind::TorUnreachable,
+                        std::io::Error::other(why.description()),
+                    )
+                });
+            }
+        }
+    }
+
+    /// Waits, briefly, for the tasks of the client a start last began, which
+    /// has been ended, and returns whether they have stopped. One that runs
+    /// on could write in the working folder.
+    fn begun_is_quiet(&self) -> bool {
+        // Not waited for with the lock held, which a stop needs.
+        let begun = crate::locked(&self.begun).clone();
+        begun.is_none_or(|ender| ender.wait())
+    }
+
+    /// Returns the working folder for the client, with the kept state in it
+    /// if there is one.
+    async fn prepare<E: FnMut(Event)>(
+        &self,
+        starting: &mut Starting,
+        events: &mut E,
+    ) -> Result<std::path::PathBuf, Error> {
         // The store is opened before the folder is taken: a call cut short
         // while it waits for the machine's identifier then leaves no folder
         // that the next call would take for one the state was restored
@@ -2344,8 +2615,8 @@ impl Shared {
                 None
             });
         }
-        // A folder kept from a start that was cut short already has the
-        // state in it.
+        // A folder kept from a start that was cut short, or that found its
+        // way blocked, already has the state in it.
         let fresh = starting.working.is_none();
         let working = match starting.working.take() {
             Some(working) => working,
@@ -2366,21 +2637,42 @@ impl Shared {
             Restored::Warm => starting.warm = true,
             Restored::Nothing => {}
         }
-        let relays: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
+        Ok(dir)
+    }
+
+    /// Starts the client in `dir`, reaching the Tor network by `way` alone:
+    /// from the kept state, if it is there, and from nothing if the client
+    /// cannot start with it.
+    async fn start_by<E: FnMut(Event)>(
+        &self,
+        way: Way,
+        dir: &std::path::Path,
+        starting: &mut Starting,
+        events: &mut E,
+    ) -> Result<Tor, NotStarted> {
         // The means of ending each client this start begins is kept where
         // a stop can find it.
         let begun = |ender| self.began(ender);
         let begun: &(dyn Fn(crate::arti::Ender) + Sync) = &begun;
-        let ways = crate::arti::Ways {
-            bridges: &self.config.bridges,
-            transports: &self.config.transports,
-            #[cfg(feature = "private-network")]
-            network: self.config.network.as_deref(),
+        let ways = match way {
+            Way::Bridges => crate::arti::Ways {
+                bridges: &self.config.bridges,
+                transports: &self.config.transports,
+                #[cfg(feature = "private-network")]
+                network: self.config.network.as_deref(),
+            },
+            Way::Relays => crate::arti::Ways {
+                #[cfg(feature = "private-network")]
+                network: self.config.network.as_deref(),
+                ..Default::default()
+            },
         };
-        let mut started = Tor::start(&dir, Arc::clone(&relays), ways, begun).await;
-        if started
-            .as_ref()
-            .is_err_and(|error| error.kind() != ErrorKind::Obsolete)
+        let Some(finder) = &mut starting.finder else {
+            return Err(NotStarted::Left(Blockage::TorUnreachable));
+        };
+        let mut started = self.follow(finder, dir, way, ways, begun).await;
+        if let Err(NotStarted::Failed(error)) = &started
+            && error.kind() != ErrorKind::Obsolete
             && starting.warm
             && self.may_start().is_ok()
             && let Some(store) = &mut starting.store
@@ -2393,53 +2685,107 @@ impl Shared {
             // folder is emptied for the next: one still running could write
             // into it. If one is, the next start takes a fresh folder, and
             // the old one goes with it.
-            let quiet = crate::locked(&self.begun)
-                .clone()
-                .is_none_or(|ender| ender.wait());
-            let dir = if quiet {
-                dir.clone()
+            let dir = if self.begun_is_quiet() {
+                dir.to_owned()
             } else {
                 let fresh = WorkingDir::create(
                     &self.config.application,
                     self.config.working_folder.as_deref(),
                 )
-                .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
+                .map_err(|error| NotStarted::Failed(Error::io(ErrorKind::WorkingDir, error)))?;
                 starting.working.insert(fresh).path().to_owned()
             };
+            finder.start_over();
             started = store
-                .start_over(&dir, || Tor::start(&dir, relays, ways, begun))
+                .start_over(&dir, || self.follow(finder, &dir, way, ways, begun))
                 .await;
             starting.over = false;
-            if started.is_ok() && store.take_discarded() {
+            if started.is_err() {
+                // The next start begins with the kept state again.
+                starting.working = None;
+            } else if store.take_discarded() {
                 events(Event::StateDiscarded);
             }
         }
         match started {
-            Ok(tor) => {
-                // Still set only if the kept state was restored and the
-                // client started with it, not from nothing after it.
-                let warm = std::mem::take(&mut starting.warm);
-                // A kept state that did not open is shown to have failed
-                // only now that a start without it has worked: it is
-                // discarded, and this run's state takes its place.
-                if let Some(store) = &mut starting.store {
-                    if store.started() {
-                        events(Event::StateDiscarded);
-                    }
-                    if store.keeps_nothing() {
-                        events(Event::StateNotKept);
+            Err(NotStarted::Failed(error)) if error.kind() == ErrorKind::TorUnreachable => {
+                Err(NotStarted::Left(Blockage::TorUnreachable))
+            }
+            started => started,
+        }
+    }
+
+    /// Starts one client, and follows how it fares until it is ready or
+    /// `finder` leaves the way it goes by.
+    async fn follow(
+        &self,
+        finder: &mut Pathfinder,
+        dir: &std::path::Path,
+        way: Way,
+        ways: crate::arti::Ways<'_>,
+        begun: &(dyn Fn(crate::arti::Ender) + Sync),
+    ) -> Result<Tor, NotStarted> {
+        // With a kept state a client is started before it has connected to
+        // anything. That a way works shows only once it has.
+        let until_connected = matches!(self.config.mode, Mode::Automatic { .. });
+        let gauge = crate::arti::Gauge::default();
+        let relays = Arc::new(OwnRelays::by(way, &self.config));
+        let connect = Arc::clone(&relays) as Arc<dyn ConnectRelay>;
+        let mut starting = std::pin::pin!(Tor::start(dir, connect, ways, begun, &gauge));
+        let mut started = None;
+        let mut looked = std::time::Instant::now();
+        finder.begin();
+        loop {
+            let polled = crate::runtime::on_own(async {
+                if started.is_some() {
+                    tokio::time::sleep(LOOK_AT_START).await;
+                    return None;
+                }
+                tokio::time::timeout(LOOK_AT_START, &mut starting)
+                    .await
+                    .ok()
+            })
+            .await
+            .map_err(|error| Error::io(ErrorKind::Failed, error))?;
+            if let Some(tor) = polled {
+                started = Some(tor?);
+            }
+            self.may_start()?;
+            let fares = gauge.read();
+            let ready = started.is_some() && (fares.ready || !until_connected);
+            let reading = relays.went.reading(&fares, ready);
+            // A machine that slept, or a task that was not polled, says
+            // nothing about the way.
+            let passed = looked.elapsed().min(LOOK_AT_START * 10);
+            looked = std::time::Instant::now();
+            finder.looked = Some(looked);
+            match finder.look(reading, passed) {
+                Verdict::Ready => {
+                    if let Some(tor) = started.take() {
+                        return Ok(tor);
                     }
                 }
-                Ok((tor, warm))
-            }
-            Err(error) => {
-                // The working files of a failed start are not reused; the
-                // next attempt starts fresh.
-                starting.working = None;
-                starting.warm = false;
-                Err(error)
+                Verdict::GoOn => {}
+                Verdict::Leave(why) => return Err(NotStarted::Left(why)),
             }
         }
+    }
+}
+
+/// How often a client that is starting is looked at.
+const LOOK_AT_START: Duration = Duration::from_millis(100);
+
+/// Why a client was not started.
+enum NotStarted {
+    /// The Tor network was not reached by the way it was to go by.
+    Left(Blockage),
+    /// Something else failed, which another way would not change.
+    Failed(Error),
+}
+
+impl From<Error> for NotStarted {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
     }
 }
 
@@ -2971,6 +3317,224 @@ mod tests {
         session.close().unwrap();
     }
 
+    /// Starts a session of `config`, which gives up each way after a moment,
+    /// and returns the error and which ways it said it tried and left.
+    async fn given_up(config: Config) -> (std::io::Error, Vec<(Way, Option<Blockage>)>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let session = Session::new(config.on_event(move |event| match event {
+            Event::Trying { way } => crate::locked(&told).push((*way, None)),
+            Event::NotReached { way, why } => crate::locked(&told).push((*way, Some(*why))),
+            _ => {}
+        }))
+        .unwrap();
+        let config = &session.shared.config;
+        let ways = config.mode.ways(!config.bridges.is_empty());
+        let finder = Pathfinder::new(ways, None)
+            .unwrap()
+            .patient_for(Duration::from_millis(1500));
+        session.shared.starting.lock().await.finder = Some(finder);
+        let error = tokio::time::timeout(Duration::from_secs(30), session.start())
+            .await
+            .expect("the start goes on")
+            .unwrap_err();
+        assert!(!session.is_started() && session.way().is_none());
+        session.close().unwrap();
+        let seen = crate::locked(&seen).clone();
+        (error, seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_that_no_way_serves_tries_each_and_fails() {
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let reach = crate::Reach::automatic().prefer([bridge]);
+        let (error, seen) = given_up(offline("underneath-test-ways").reach(reach)).await;
+        assert_eq!(kind_of(&error), Some(ErrorKind::TorUnreachable));
+        let why = Blockage::TorUnreachable;
+        assert_eq!(
+            seen,
+            [
+                (Way::Bridges, None),
+                (Way::Bridges, Some(why)),
+                (Way::Relays, None),
+                (Way::Relays, Some(why)),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_goes_on_where_one_cut_short_was() {
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let reach = crate::Reach::automatic().prefer([bridge]);
+        let config = offline("underneath-test-goes-on").reach(reach);
+        let session = Session::new(config).unwrap();
+        let finder = Pathfinder::new(vec![Way::Bridges, Way::Relays], None)
+            .unwrap()
+            .patient_for(Duration::from_secs(2));
+        session.shared.starting.lock().await.finder = Some(finder);
+        // No single start lasts long enough to see the bridges fail.
+        let mut went = Vec::new();
+        for _ in 0..3 {
+            let cut = tokio::time::timeout(Duration::from_millis(1200), session.start()).await;
+            assert!(cut.is_err(), "the start ended: {cut:?}");
+            let starting = session.shared.starting.lock().await;
+            went.push(starting.finder.as_ref().unwrap().way());
+        }
+        assert_eq!(went[0], Way::Bridges);
+        assert!(went.contains(&Way::Relays), "{went:?}");
+        session.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_without_a_network_fails_after_the_first_way() {
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let config = Config::new("underneath-test-nowhere")
+            .keep(crate::Keep::Nothing)
+            .on_relay_socket(|_, _| Err(std::io::ErrorKind::NetworkUnreachable.into()))
+            .reach(crate::Reach::automatic().prefer([bridge]));
+        let (error, seen) = given_up(config).await;
+        assert_eq!(kind_of(&error), Some(ErrorKind::TorUnreachable));
+        let why = Blockage::NoNetwork.description();
+        assert!(error.to_string().ends_with(why), "{error}");
+        assert_eq!(
+            seen,
+            [
+                (Way::Bridges, None),
+                (Way::Bridges, Some(Blockage::NoNetwork))
+            ]
+        );
+    }
+
+    /// Whatever the Tor client asks for: the refusal is at the socket.
+    #[tokio::test]
+    async fn a_client_that_uses_bridges_alone_connects_to_nothing_else() {
+        let plain = bridge_at("192.0.2.7:443".parse().unwrap());
+        let config = Config::new("underneath-test-only").bridge(plain.clone());
+        assert_eq!(config.mode, Mode::Bridges);
+        let relays = OwnRelays::by(Way::Bridges, &config);
+        assert!(relays.admit(plain.addr()).is_ok());
+        for other in ["192.0.2.7:9001", "192.0.2.8:443", "127.0.0.1:443"] {
+            let error = relays.connect(other.parse().unwrap()).await.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{other}"
+            );
+        }
+        assert!(
+            OwnRelays::by(Way::Relays, &config)
+                .admit("192.0.2.8:443".parse().unwrap())
+                .is_ok()
+        );
+        // A program's bridge is the program's to connect to, at the address
+        // the client reaches the program at.
+        let line = format!("other {}", plain.line());
+        let transport = crate::bridge::Transport::new("/usr/bin/other", ["other"]).unwrap();
+        let config = Config::new("underneath-test-only")
+            .bridge(line.parse().unwrap())
+            .transport(transport);
+        let relays = OwnRelays::by(Way::Bridges, &config);
+        assert!(relays.admit("127.0.0.1:4000".parse().unwrap()).is_ok());
+        assert!(relays.admit(plain.addr()).is_err());
+    }
+
+    /// A webtunnel bridge is at the address of its server, not at the
+    /// placeholder of its line.
+    #[cfg(feature = "webtunnel")]
+    #[test]
+    fn a_bridges_server_is_connected_to_wherever_it_was_found() {
+        let line = |url: &str| -> crate::bridge::Bridge {
+            let who = "0123456789ABCDEF0123456789ABCDEF01234567";
+            format!("webtunnel [2001:db8::1]:443 {who} url=https://{url}/path")
+                .parse()
+                .unwrap()
+        };
+        let config = Config::new("underneath-test-found")
+            .bridges([line("198.51.100.7:8443"), line("example.com")]);
+        config.check().unwrap();
+        let relays = OwnRelays::by(Way::Bridges, &config);
+        let admitted = |at: &str| relays.admit(at.parse().unwrap()).is_ok();
+        assert!(admitted("198.51.100.7:8443"));
+        assert!(!admitted("198.51.100.7:443") && !admitted("192.0.2.1:443"));
+        let only = relays.only.as_ref().unwrap();
+        only.found(&["192.0.2.1:443".parse().unwrap()]);
+        // Another answer takes nothing from the one before it.
+        only.found(&["192.0.2.2:443".parse().unwrap()]);
+        assert!(admitted("192.0.2.1:443") && admitted("192.0.2.2:443"));
+        for port in 1..10_000 {
+            only.found(&[std::net::SocketAddr::from(([192, 0, 2, 1], port))]);
+        }
+        assert!(crate::locked(&only.found).len() <= MOST_FOUND);
+    }
+
+    /// Relays at IPv6 addresses fail at once on a machine without IPv6,
+    /// while those a censor blocks are never heard of again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_nothing_answers_are_not_taken_for_a_missing_network() {
+        let config = Config::new("underneath-test-silent").on_relay_socket(|_, relay| {
+            Err(if relay.addr().is_ipv6() {
+                std::io::ErrorKind::NetworkUnreachable.into()
+            } else {
+                std::io::ErrorKind::TimedOut.into()
+            })
+        });
+        let relays = OwnRelays::new(&config);
+        let read = || relays.went.reading(&crate::arti::Fares::default(), false);
+        relays
+            .connect("[2001:db8::7]:443".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!((read().no_network, read().others), (1, 0));
+        // Dropped without an end counts too: it is counted as it begins.
+        relays
+            .connect("192.0.2.7:443".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!((read().no_network, read().others, read().made), (1, 1, 0));
+    }
+
+    #[test]
+    fn each_reach_is_what_it_was_made_with() {
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let config = || Config::new("underneath-test-reach");
+        let automatic = crate::Reach::automatic;
+        for none in [
+            config().reach(crate::Reach::bridges([])),
+            config().reach(automatic().never_direct()),
+        ] {
+            assert_eq!(mistake(none).0, ErrorKind::InvalidConfig);
+        }
+        for (config, ways) in [
+            (config(), &[Way::Relays][..]),
+            (config().bridges([]), &[Way::Relays]),
+            (config().reach(automatic()), &[Way::Relays]),
+            (config().bridge(bridge.clone()), &[Way::Bridges]),
+            (
+                config().reach(automatic()).bridge(bridge.clone()),
+                &[Way::Bridges, Way::Relays],
+            ),
+            (
+                config().reach(automatic().never_direct().prefer([bridge.clone()])),
+                &[Way::Bridges],
+            ),
+            // The last one set holds, and takes its bridges with it.
+            (
+                config()
+                    .bridge(bridge.clone())
+                    .reach(crate::Reach::direct()),
+                &[Way::Relays],
+            ),
+        ] {
+            assert_eq!(config.mode.ways(!config.bridges.is_empty()), ways);
+            assert!(Session::new(config).is_ok());
+        }
+        let many = config().reach(crate::Reach::bridges(vec![bridge.clone(); 257]));
+        assert_eq!(mistake(many).0, ErrorKind::InvalidConfig);
+        // No bridge is shown.
+        let shown = format!("{:?}", automatic().prefer([bridge]));
+        assert!(!shown.contains("192.0.2.7"), "{shown}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_that_waited_for_a_start_starts_nothing_after_a_stop() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3000,7 +3564,11 @@ mod tests {
                 .unwrap_err();
             assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
         }
-        assert_eq!(*crate::locked(&seen), [Event::Starting]);
+        let way = Way::Relays;
+        assert_eq!(
+            *crate::locked(&seen),
+            [Event::Starting, Event::Trying { way }]
+        );
         assert!(crate::locked(&session.shared.begun).is_none());
         session.close().unwrap();
     }
@@ -3025,6 +3593,7 @@ mod tests {
             .unwrap();
         let client = Arc::new(Client {
             tor: Tor::unstarted(&dir),
+            way: Way::Relays,
         });
         let client = session
             .shared
@@ -3042,6 +3611,7 @@ mod tests {
         // taken in.
         let late = Arc::new(Client {
             tor: Tor::unstarted(&dir),
+            way: Way::Relays,
         });
         let refused = session
             .shared
@@ -3063,6 +3633,7 @@ mod tests {
         };
         let client = Arc::new(Client {
             tor: Tor::unstarted(&dir),
+            way: Way::Relays,
         });
         let client = session
             .shared
@@ -3121,6 +3692,7 @@ mod tests {
         let mut starting = Starting {
             working: Some(working),
             store: None,
+            finder: None,
             warm: false,
             over: true,
         };
@@ -3157,17 +3729,20 @@ mod tests {
     async fn an_onion_address_not_published_or_ended_says_why() {
         let ended = || std::io::Error::from(Error::new(ErrorKind::Stopped));
         let kind = |result: std::io::Result<()>| kind_of(&result.unwrap_err());
-        let (told, reach) = tokio::sync::watch::channel(crate::arti::Reach::Broken);
+        let (told, reach) = tokio::sync::watch::channel(crate::arti::Publication::Broken);
         assert_eq!(
             kind(OnionIncoming::reachable(reach, ended).await),
             Some(ErrorKind::NotPublished)
         );
-        told.send_replace(crate::arti::Reach::Publishing);
+        told.send_replace(crate::arti::Publication::Publishing);
         let waiting = OnionIncoming::reachable(told.subscribe(), ended);
         drop(told);
         assert_eq!(kind(waiting.await), Some(ErrorKind::Stopped));
         // What the client last reported no longer holds once it has ended.
-        for last in [crate::arti::Reach::Reachable, crate::arti::Reach::Broken] {
+        for last in [
+            crate::arti::Publication::Reachable,
+            crate::arti::Publication::Broken,
+        ] {
             let (told, reach) = tokio::sync::watch::channel(last);
             drop(told);
             assert_eq!(

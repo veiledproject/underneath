@@ -250,9 +250,10 @@ impl From<BridgeError> for std::io::Error {
 /// not ended with the session. The Tor client ends it the next time the
 /// program writes to its standard output after the client has gone, which
 /// an idle transport does not do, or when the process ends and its
-/// standard input closes. A process that creates many sessions with
-/// transports therefore has one program left running for each until then,
-/// and another for each that has tried bridges through one.
+/// standard input closes. Nor is it ended when a start leaves its bridges
+/// for another way. A process therefore has one program left running, until
+/// then, for each start of a session that went by such a bridge, and another
+/// for each session that has tried bridges through one.
 ///
 /// When the session starts, the program must be a file that only the user
 /// or the system's administrator may change, and so must every folder

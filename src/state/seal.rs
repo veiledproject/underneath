@@ -60,6 +60,8 @@ pub(crate) enum Kind {
     /// The expanded secret key of an onion address, under the name the
     /// application keeps it by.
     OnionKey,
+    /// The way to the Tor network that worked last.
+    Way,
 }
 
 impl Kind {
@@ -70,6 +72,7 @@ impl Kind {
             Self::Guards => 3,
             Self::Vanguards => 4,
             Self::OnionKey => 5,
+            Self::Way => 6,
         }
     }
 
@@ -80,6 +83,7 @@ impl Kind {
             3 => Self::Guards,
             4 => Self::Vanguards,
             5 => Self::OnionKey,
+            6 => Self::Way,
             _ => return None,
         })
     }

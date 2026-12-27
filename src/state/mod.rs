@@ -25,7 +25,9 @@ pub(crate) use identity::Basis;
 pub(crate) use keys::Keys;
 use seal::{Identity, Kept, Kind};
 
+use crate::bridge::Bridge;
 use crate::config::Keep;
+use crate::reach::Way;
 
 /// The longest name an application's folders can have.
 const LONGEST_NAME: usize = 64;
@@ -96,6 +98,9 @@ const DATED: Duration = Duration::from_hours(271_752);
 pub(crate) const CACHE: &str = "cache";
 pub(crate) const STATE: &str = "state";
 const ARTI_STATE: &str = "state/state";
+
+/// The way that worked last, in the working folder: [`note_way`] writes it.
+const WAY: &str = "way";
 
 /// The guard set and the vanguard sets, in Arti's state folder.
 const GUARDS: &str = "guards.json";
@@ -418,6 +423,9 @@ impl Store {
         }
         if files.is_empty() {
             return Ok(());
+        }
+        if let Ok(note) = fs::read(work.join(WAY)) {
+            files.push(kept(Kind::Way, "", note));
         }
         let digest = digest_of(&files);
         if only_changed && self.sealed == Some(digest) {
@@ -1017,11 +1025,54 @@ fn place(files: &[Kept], work: &Path, drop_guards: bool) -> Option<()> {
             Kind::Guards | Kind::Vanguards if drop_guards => continue,
             Kind::Guards if file.name.is_empty() => state.join(GUARDS),
             Kind::Vanguards if file.name.is_empty() => state.join(VANGUARDS),
+            Kind::Way if file.name.is_empty() && file.data.len() == WAY_LENGTH => work.join(WAY),
             _ => return None,
         };
         private_file(&path).ok()?.write_all(&file.data).ok()?;
     }
     Some(())
+}
+
+/// How long the note of the way that worked last is: which way, and the
+/// SHA-256 digest of the bridges the session was given.
+const WAY_LENGTH: usize = 33;
+
+/// Returns the note that `way` worked with `bridges` given.
+fn way_note(way: Way, bridges: &[Bridge]) -> Vec<u8> {
+    let mut lines = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    for bridge in bridges {
+        // A line holds no newline.
+        lines.update(bridge.line().as_bytes());
+        lines.update(b"\n");
+    }
+    let mut note = vec![match way {
+        Way::Relays => 1,
+        Way::Bridges => 2,
+    }];
+    note.extend_from_slice(lines.finish().as_ref());
+    note
+}
+
+/// Notes in `work` that `way` worked, for the state to keep. Without the
+/// note, the next run only begins with another way.
+pub(crate) fn note_way(work: &Path, way: Way, bridges: &[Bridge]) {
+    let path = work.join(WAY);
+    let _ = fs::remove_file(&path);
+    let _ = private_file(&path)
+        .and_then(|mut file| file.write_all(&way_note(way, bridges)))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        });
+}
+
+/// Returns the way noted in `work`, if the session was given the same
+/// `bridges` then: a user who gives another means it to be tried.
+pub(crate) fn noted_way(work: &Path, bridges: &[Bridge]) -> Option<Way> {
+    // Restored at its one length, or written here.
+    let note = fs::read(work.join(WAY)).ok()?;
+    [Way::Relays, Way::Bridges]
+        .into_iter()
+        .find(|way| note == way_note(*way, bridges))
 }
 
 /// Leaves `work` empty, overwriting its files first where it is on a
@@ -2228,6 +2279,34 @@ mod tests {
         let refused = purge_in("state", "app").unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_way_that_worked_is_kept_for_the_same_bridges() {
+        let dir = folder_for("way");
+        let work = dir.join("work");
+        let bridge = |line: &str| line.parse::<Bridge>().unwrap();
+        let one = bridge("192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413");
+        let two = bridge("192.0.2.8:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413");
+        assert_eq!(noted_way(&work, &[]), None);
+        files_arti_leaves(&work);
+        note_way(&work, Way::Bridges, &[]);
+        note_way(&work, Way::Relays, std::slice::from_ref(&one));
+        let mut store = store(&dir);
+        store.save(&work).unwrap();
+        let fresh = dir.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        assert_eq!(store.restore(&fresh), Restored::Warm);
+        let noted = |bridges: &[Bridge]| noted_way(&fresh, bridges);
+        assert_eq!(noted(std::slice::from_ref(&one)), Some(Way::Relays));
+        // Another bridge is given to be tried.
+        for others in [&[][..], std::slice::from_ref(&two), &[one, two.clone()]] {
+            assert_eq!(noted(others), None);
+        }
+        // Only a note of its length is restored.
+        let long = [kept(Kind::Way, "", vec![1; WAY_LENGTH + 1])];
+        assert_eq!(place(&long, &dir.join("long"), false), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

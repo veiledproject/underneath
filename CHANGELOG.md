@@ -14,6 +14,31 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Added
+
+- `Config::reach`, with `Reach`: how the session reaches the Tor network.
+  `Reach::direct`, the default, uses the relays alone, and `Reach::bridges`
+  the bridges given alone, as `Config::bridge` does. `Reach::automatic`
+  tries each way in turn, the bridges it is told to prefer first, and begins
+  the next run with the one that worked. With `never_direct` it connects to
+  no relay without a bridge. The guide lists what each tries, in order.
+- `Session::way`, `Event::Trying`, `Event::NotReached` and the field `way`
+  of `Event::Ready`: which way is tried, was left and is in use.
+
+### Changed
+
+- Every start of a session ends. One that gets nowhere for 30 seconds, or
+  has not reached the Tor network after five minutes, fails with
+  `ErrorKind::TorUnreachable`, whose message says what is wrong. Before, it
+  went on until the application stopped waiting for it. The next call tries
+  again.
+- A session given bridges refuses any connection of its Tor client to
+  another address, as it is about to be made.
+- A state kept by an automatic session does not open in an earlier release,
+  which discards it and starts from nothing.
+
 ## [0.2.6] - 2026-12-27
 
 ### Added

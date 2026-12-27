@@ -405,11 +405,13 @@ mod mangle;
 pub mod names;
 pub mod net;
 pub mod onion;
+mod pathfinder;
 mod private;
 #[cfg(feature = "private-network")]
 #[cfg_attr(docsrs, doc(cfg(feature = "private-network")))]
 pub mod private_network;
 mod random;
+mod reach;
 pub mod runtime;
 mod session;
 mod state;
@@ -420,6 +422,7 @@ pub use client::IpVersion;
 pub use config::{Config, Keep};
 pub use error::{Error, ErrorKind};
 pub use net::handle::Net;
+pub use reach::{Automatic, Reach, Way};
 pub use session::{Blockage, Event, Session};
 pub use state::{purge, purge_in};
 pub(crate) use stream::Stream;

@@ -139,7 +139,8 @@ server could without Tor; use TLS for anything that should stay private.
   clients, including proof of work behind a feature.
 - **Bridges and pluggable transports**, for networks that block Tor:
   obfs4 and webtunnel are built in, and others, such as snowflake, run as
-  programs. A bridge can be tried before it is used. The guide lists
+  programs. A bridge can be tried before it is used. A session uses the
+  bridges alone, or goes by whatever way works. The guide lists
   [each transport and what it needs](docs/GUIDE.md#tors-own-features).
 - **Warm starts**: a sealed state lets the next run connect sooner, and is
   kept current while a service runs for months.

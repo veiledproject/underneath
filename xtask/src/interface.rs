@@ -407,6 +407,14 @@ const GROUPS: &[Group] = &[
             "bridge::Transport::*",
             "bridge::TransportError",
             "bridge::TransportError::*",
+            "Config::reach",
+            "Reach",
+            "Reach::*",
+            "Automatic",
+            "Automatic::*",
+            "Way",
+            "Way::*",
+            "Session::way",
             "Config::bridge",
             "Config::bridges",
             "Config::without_bridge_lookup",
@@ -537,6 +545,11 @@ const REVISIONS: &[(&str, u32)] = &[
     ("net::windows::named_pipe::ServerOptions::admit", 2),
     // 0.2.2: shutting it down closes its descriptor.
     ("net::unix::pipe::Sender", 2),
+    // After 0.2.6: a start that reaches nothing ends with an error by itself.
+    ("Net::blocking_start", 2),
+    ("Net::start", 2),
+    ("Session::blocking_start", 2),
+    ("Session::start", 2),
 ];
 
 /// Folds a view's entries into one form for each path: an `impl` entry

@@ -41,6 +41,8 @@ pub(crate) struct Relays {
 struct Open {
     /// How many have been made: the number of the next.
     made: u64,
+    /// How many bytes have arrived on all of them.
+    arrived: u64,
     connections: HashMap<u64, Held>,
 }
 
@@ -73,6 +75,11 @@ impl Relays {
             progress: Some(progress),
             ..Self::new(Arc::new(connect))
         }
+    }
+
+    /// Returns how many bytes have arrived from relays.
+    pub(crate) fn arrived(&self) -> u64 {
+        crate::locked(&self.open).arrived
     }
 
     /// Holds `stream`, connected to `relay`, for as long as Arti does.
@@ -227,15 +234,19 @@ impl futures_io::AsyncRead for RelayStream {
         self.check(cx)?;
         let mut read = tokio::io::ReadBuf::new(buffer);
         let this = &mut *self;
-        match &mut this.stream {
+        let polled = match &mut this.stream {
             Carrier::Direct(stream) => {
                 tokio::io::AsyncRead::poll_read(Pin::new(stream), cx, &mut read)
             }
             Carrier::BuiltIn(carried) => {
                 carried.poll_read(cx, &mut read, |bridge| this.listed.reaches(bridge))
             }
+        };
+        let arrived = read.filled().len();
+        if arrived > 0 {
+            crate::locked(&this.listed.open).arrived += arrived as u64;
         }
-        .map_ok(|()| read.filled().len())
+        polled.map_ok(|()| arrived)
     }
 }
 

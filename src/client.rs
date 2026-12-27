@@ -90,6 +90,8 @@ pub(crate) fn fresh_isolation() -> String {
 /// circuit per host must write the host in one case.
 pub(crate) struct Client {
     pub(crate) tor: Tor,
+    /// How it reaches the Tor network.
+    pub(crate) way: crate::reach::Way,
 }
 
 impl std::fmt::Debug for Client {

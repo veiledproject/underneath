@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use underneath::net::TcpStream;
 use underneath::onion::{ClientKey, ClientPublicKey, OnionAddr, OnionKey};
-use underneath::{Config, Keep, Session};
+use underneath::{Config, Keep, Reach, Session};
 
 /// Text far longer than any input Underneath takes.
 fn huge() -> String {
@@ -46,6 +46,14 @@ fn a_configuration_given_too_much_is_refused() {
     refused(Config::new("bounds").transport(transport.clone().args(std::iter::repeat("a"))));
     refused(Config::new("bounds").transport(transport.clone().arg(huge())));
     refused(Config::new("bounds").transport(transport.arg("a\0b")));
+    let bridge: underneath::bridge::Bridge =
+        "192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413"
+            .parse()
+            .unwrap();
+    let bridges = || std::iter::repeat(bridge.clone());
+    refused(Config::new("bounds").bridges(bridges()));
+    refused(Config::new("bounds").reach(Reach::bridges(bridges())));
+    refused(Config::new("bounds").reach(Reach::automatic().prefer(bridges())));
 }
 
 #[test]

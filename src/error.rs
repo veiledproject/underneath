@@ -22,9 +22,10 @@ pub enum ErrorKind {
     /// The session could not connect to the Tor network, so no connection
     /// through it can be made yet.
     ///
-    /// This machine may be offline, or its network may block Tor; the
-    /// session's [`Event::Offline`](crate::Event::Offline) says which, as
-    /// far as it can tell. A later call tries again.
+    /// This machine may be offline, or its network may block Tor:
+    /// [`Event::NotReached`](crate::Event::NotReached) says which as the
+    /// session starts, and [`Event::Offline`](crate::Event::Offline) later,
+    /// as far as it can tell. A later call tries again.
     TorUnreachable,
     /// A bridge that [`Session::check_bridge`](crate::Session::check_bridge)
     /// tried does not work: it failed at the stage given. The error's

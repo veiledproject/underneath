@@ -41,6 +41,9 @@ fn every_public_type_can_cross_threads() {
     unwind_safe::<underneath::onion::OnionAddrError>();
     unwind_safe::<underneath::onion::OnionKey>();
     unwind_safe::<underneath::onion::NotPrivate>();
+    unwind_safe::<underneath::Automatic>();
+    unwind_safe::<underneath::Reach>();
+    unwind_safe::<underneath::Way>();
     unwind_safe::<underneath::Blockage>();
     unwind_safe::<underneath::Event>();
     unwind_safe::<underneath::IpVersion>();

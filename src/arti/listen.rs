@@ -117,7 +117,7 @@ enum Refusal {
 
 /// How close an address being listened on is to being reachable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reach {
+pub(crate) enum Publication {
     /// Its descriptor is not yet published, or the trouble with it has
     /// lasted too long for clients to be likely to reach it.
     Publishing,
@@ -148,7 +148,7 @@ pub(crate) struct Listening {
     /// not change them; only [`Listening::admit`] does.
     admits: Mutex<(Vec<[u8; 32]>, bool)>,
     ports: Ports,
-    reach: tokio::sync::watch::Receiver<Reach>,
+    reach: tokio::sync::watch::Receiver<Publication>,
     handing: tokio::task::AbortHandle,
     forwarding: tokio::task::AbortHandle,
     watching: tokio::task::AbortHandle,
@@ -169,7 +169,7 @@ impl Listening {
     }
 
     /// Returns how close the address is to being reachable, as it changes.
-    pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<Reach> {
+    pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<Publication> {
         self.reach.clone()
     }
 
@@ -396,7 +396,7 @@ const GRACE: std::time::Duration = std::time::Duration::from_mins(6);
 /// trouble began or since the last client reached it.
 #[derive(Debug)]
 struct Follow {
-    reach: Reach,
+    reach: Publication,
     /// What the client reported last.
     last: Seen,
     /// Since when the client has reported trouble with an address that is
@@ -407,7 +407,7 @@ struct Follow {
 impl Follow {
     fn new() -> Self {
         Self {
-            reach: Reach::Publishing,
+            reach: Publication::Publishing,
             last: Seen::Uploading,
             troubled: None,
         }
@@ -415,25 +415,25 @@ impl Follow {
 
     /// Takes in what the client reports at `now`, and returns how close the
     /// address is to being reachable.
-    fn see(&mut self, seen: Seen, now: std::time::Instant) -> Reach {
+    fn see(&mut self, seen: Seen, now: std::time::Instant) -> Publication {
         self.last = seen;
-        let reachable = self.reach == Reach::Reachable;
+        let reachable = self.reach == Publication::Reachable;
         self.reach = match seen {
-            Seen::Reachable => Reach::Reachable,
-            Seen::Broken => Reach::Broken,
-            Seen::Unpublished | Seen::Stopped => Reach::Publishing,
-            Seen::Uploading if reachable => Reach::Reachable,
+            Seen::Reachable => Publication::Reachable,
+            Seen::Broken => Publication::Broken,
+            Seen::Unpublished | Seen::Stopped => Publication::Publishing,
+            Seen::Uploading if reachable => Publication::Reachable,
             Seen::Troubled if reachable => {
                 let since = *self.troubled.get_or_insert(now);
                 if now.saturating_duration_since(since) < GRACE {
-                    Reach::Reachable
+                    Publication::Reachable
                 } else {
-                    Reach::Publishing
+                    Publication::Publishing
                 }
             }
-            Seen::Uploading | Seen::Troubled => Reach::Publishing,
+            Seen::Uploading | Seen::Troubled => Publication::Publishing,
         };
-        if seen != Seen::Troubled || self.reach != Reach::Reachable {
+        if seen != Seen::Troubled || self.reach != Publication::Reachable {
             self.troubled = None;
         }
         self.reach
@@ -446,11 +446,11 @@ impl Follow {
     /// so: the client maintains nothing of it any more. So does one kept
     /// from being published, which a client may still reach from a
     /// descriptor it read before, but no new client can find.
-    fn introduced(&mut self, now: std::time::Instant) -> Reach {
+    fn introduced(&mut self, now: std::time::Instant) -> Publication {
         if matches!(self.last, Seen::Broken | Seen::Unpublished | Seen::Stopped) {
             return self.reach;
         }
-        self.reach = Reach::Reachable;
+        self.reach = Publication::Reachable;
         self.troubled = (self.last == Seen::Troubled).then_some(now);
         self.reach
     }
@@ -458,14 +458,14 @@ impl Follow {
     /// Takes in that time has passed until `now`, as when the trouble being
     /// followed outlasts its grace, and returns how close the address is
     /// to being reachable.
-    fn recheck(&mut self, now: std::time::Instant) -> Reach {
+    fn recheck(&mut self, now: std::time::Instant) -> Publication {
         self.see(self.last, now)
     }
 
     /// Takes in that the address is to be published again at `now`, and
     /// returns how close it is to being reachable: being published, unless
     /// the Tor client reports otherwise first.
-    fn published(&mut self, now: std::time::Instant) -> Reach {
+    fn published(&mut self, now: std::time::Instant) -> Publication {
         if self.last == Seen::Unpublished {
             self.see(Seen::Uploading, now)
         } else {
@@ -626,7 +626,7 @@ impl Tor {
         let watching = held.spawn(async move {
             // Reported from here and not when the address is launched,
             // because whoever launches it may hold what `reached` needs.
-            if was == Reach::Reachable {
+            if was == Publication::Reachable {
                 reached(true);
             }
             loop {
@@ -649,11 +649,11 @@ impl Tor {
                 };
                 if now != was {
                     match now {
-                        Reach::Reachable => reached(true),
-                        Reach::Broken => reached(false),
+                        Publication::Reachable => reached(true),
+                        Publication::Broken => reached(false),
                         // "Not yet published" is not news; "no longer" is.
-                        Reach::Publishing if was == Reach::Reachable => reached(false),
-                        Reach::Publishing => {}
+                        Publication::Publishing if was == Publication::Reachable => reached(false),
+                        Publication::Publishing => {}
                     }
                     let _ = told.send(now);
                     was = now;
@@ -739,11 +739,11 @@ mod tests {
     fn a_new_round_of_uploads_leaves_a_reachable_address_reachable() {
         let start = Instant::now();
         let mut follow = Follow::new();
-        assert_eq!(follow.see(Seen::Uploading, start), Reach::Publishing);
-        assert_eq!(follow.see(Seen::Reachable, start), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Uploading, start), Publication::Publishing);
+        assert_eq!(follow.see(Seen::Reachable, start), Publication::Reachable);
         // However long the round takes, the last descriptor still stands.
         let later = start + Duration::from_secs(3600);
-        assert_eq!(follow.see(Seen::Uploading, later), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Uploading, later), Publication::Reachable);
         assert_eq!(follow.deadline(), None);
     }
 
@@ -753,23 +753,23 @@ mod tests {
         let mut follow = Follow::new();
         follow.see(Seen::Reachable, start);
         let troubled = start + Duration::from_secs(10);
-        assert_eq!(follow.see(Seen::Troubled, troubled), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Troubled, troubled), Publication::Reachable);
         assert_eq!(follow.deadline(), Some(troubled + GRACE));
         // Trouble seen again keeps the time it started.
         let again = troubled + GRACE / 2;
-        assert_eq!(follow.see(Seen::Troubled, again), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Troubled, again), Publication::Reachable);
         assert_eq!(follow.deadline(), Some(troubled + GRACE));
         assert_eq!(
             follow.see(Seen::Troubled, troubled + GRACE),
-            Reach::Publishing
+            Publication::Publishing
         );
         assert_eq!(follow.deadline(), None);
         // It stays unreachable until the client reports it reachable.
         let after = troubled + GRACE * 2;
-        assert_eq!(follow.see(Seen::Uploading, after), Reach::Publishing);
-        assert_eq!(follow.see(Seen::Troubled, after), Reach::Publishing);
+        assert_eq!(follow.see(Seen::Uploading, after), Publication::Publishing);
+        assert_eq!(follow.see(Seen::Troubled, after), Publication::Publishing);
         assert_eq!(follow.deadline(), None);
-        assert_eq!(follow.see(Seen::Reachable, after), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Reachable, after), Publication::Reachable);
     }
 
     #[test]
@@ -779,10 +779,13 @@ mod tests {
         follow.see(Seen::Reachable, start);
         follow.see(Seen::Troubled, start);
         let recovered = start + GRACE.saturating_sub(Duration::from_secs(1));
-        assert_eq!(follow.see(Seen::Uploading, recovered), Reach::Reachable);
+        assert_eq!(
+            follow.see(Seen::Uploading, recovered),
+            Publication::Reachable
+        );
         assert_eq!(follow.deadline(), None);
         let troubled = recovered + Duration::from_secs(1);
-        assert_eq!(follow.see(Seen::Troubled, troubled), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Troubled, troubled), Publication::Reachable);
         assert_eq!(follow.deadline(), Some(troubled + GRACE));
     }
 
@@ -790,17 +793,17 @@ mod tests {
     fn a_broken_or_stopped_address_is_unreachable_at_once() {
         let start = Instant::now();
         let mut follow = Follow::new();
-        assert_eq!(follow.see(Seen::Troubled, start), Reach::Publishing);
+        assert_eq!(follow.see(Seen::Troubled, start), Publication::Publishing);
         assert_eq!(follow.deadline(), None);
-        assert_eq!(follow.see(Seen::Broken, start), Reach::Broken);
+        assert_eq!(follow.see(Seen::Broken, start), Publication::Broken);
         // The client tries again after it found the address broken.
-        assert_eq!(follow.see(Seen::Uploading, start), Reach::Publishing);
+        assert_eq!(follow.see(Seen::Uploading, start), Publication::Publishing);
         follow.see(Seen::Reachable, start);
         follow.see(Seen::Troubled, start);
-        assert_eq!(follow.see(Seen::Broken, start), Reach::Broken);
+        assert_eq!(follow.see(Seen::Broken, start), Publication::Broken);
         assert_eq!(follow.deadline(), None);
         follow.see(Seen::Reachable, start);
-        assert_eq!(follow.see(Seen::Stopped, start), Reach::Publishing);
+        assert_eq!(follow.see(Seen::Stopped, start), Publication::Publishing);
     }
 
     #[test]
@@ -810,30 +813,33 @@ mod tests {
         follow.see(Seen::Reachable, start);
         // Not a failure, and no trouble with a grace: the address is no
         // longer published, and no client makes it so.
-        assert_eq!(follow.see(Seen::Unpublished, start), Reach::Publishing);
+        assert_eq!(
+            follow.see(Seen::Unpublished, start),
+            Publication::Publishing
+        );
         assert_eq!(follow.deadline(), None);
-        assert_eq!(follow.introduced(start), Reach::Publishing);
+        assert_eq!(follow.introduced(start), Publication::Publishing);
         // Published again, it is reachable once the uploads end, or once a
         // client reaches it.
-        assert_eq!(follow.published(start), Reach::Publishing);
-        assert_eq!(follow.introduced(start), Reach::Reachable);
+        assert_eq!(follow.published(start), Publication::Publishing);
+        assert_eq!(follow.introduced(start), Publication::Reachable);
         follow.see(Seen::Unpublished, start);
         follow.published(start);
-        assert_eq!(follow.see(Seen::Reachable, start), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Reachable, start), Publication::Reachable);
         // Told so while it is published, nothing changes.
-        assert_eq!(follow.published(start), Reach::Reachable);
+        assert_eq!(follow.published(start), Publication::Reachable);
     }
 
     #[test]
     fn a_client_that_reaches_an_address_makes_it_reachable_before_the_uploads_end() {
         let start = Instant::now();
         let mut follow = Follow::new();
-        assert_eq!(follow.see(Seen::Uploading, start), Reach::Publishing);
-        assert_eq!(follow.introduced(start), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Uploading, start), Publication::Publishing);
+        assert_eq!(follow.introduced(start), Publication::Reachable);
         assert_eq!(follow.deadline(), None);
         // The round still under way does not change that.
-        assert_eq!(follow.see(Seen::Uploading, start), Reach::Reachable);
-        assert_eq!(follow.see(Seen::Reachable, start), Reach::Reachable);
+        assert_eq!(follow.see(Seen::Uploading, start), Publication::Reachable);
+        assert_eq!(follow.see(Seen::Reachable, start), Publication::Reachable);
     }
 
     #[test]
@@ -843,17 +849,17 @@ mod tests {
         follow.see(Seen::Reachable, start);
         follow.see(Seen::Troubled, start);
         let reached = start + GRACE.saturating_sub(Duration::from_secs(1));
-        assert_eq!(follow.introduced(reached), Reach::Reachable);
+        assert_eq!(follow.introduced(reached), Publication::Reachable);
         assert_eq!(follow.deadline(), Some(reached + GRACE));
-        assert_eq!(follow.recheck(start + GRACE), Reach::Reachable);
-        assert_eq!(follow.recheck(reached + GRACE), Reach::Publishing);
+        assert_eq!(follow.recheck(start + GRACE), Publication::Reachable);
+        assert_eq!(follow.recheck(reached + GRACE), Publication::Publishing);
         assert_eq!(follow.deadline(), None);
         // A client that reaches it later makes it reachable again, for as
         // long as the grace lasts.
         let again = reached + GRACE * 2;
-        assert_eq!(follow.introduced(again), Reach::Reachable);
+        assert_eq!(follow.introduced(again), Publication::Reachable);
         assert_eq!(follow.deadline(), Some(again + GRACE));
-        assert_eq!(follow.recheck(again + GRACE), Reach::Publishing);
+        assert_eq!(follow.recheck(again + GRACE), Publication::Publishing);
     }
 
     #[test]
@@ -861,9 +867,9 @@ mod tests {
         let start = Instant::now();
         let mut follow = Follow::new();
         follow.see(Seen::Broken, start);
-        assert_eq!(follow.introduced(start), Reach::Broken);
+        assert_eq!(follow.introduced(start), Publication::Broken);
         follow.see(Seen::Stopped, start);
-        assert_eq!(follow.introduced(start), Reach::Publishing);
+        assert_eq!(follow.introduced(start), Publication::Publishing);
     }
 
     #[tokio::test]

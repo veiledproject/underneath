@@ -10,6 +10,7 @@ use crate::gate::{Exposure, Gate};
 use crate::names::Names;
 use crate::net::TcpSocket;
 use crate::onion::ClientKey;
+use crate::reach::{MOST_BRIDGES, Mode, Reach};
 use crate::session::Event;
 
 /// Sets up each of Tor's own connections to its relays: application code,
@@ -76,16 +77,17 @@ pub(crate) const MOST_CLIENT_KEYS: usize = 1024;
 /// The most onion keys a session holds.
 pub(crate) const MOST_ONION_KEYS: usize = 1024;
 
-/// The most bridges a configuration names.
-const MOST_BRIDGES: usize = 256;
-
 /// The most pluggable transports a configuration names.
 const MOST_TRANSPORTS: usize = 16;
 
 /// Extends `list` with `items` up to `most` in all, and returns whether
 /// more were given. At most one item past the limit is taken from `items`,
 /// so an endless iterator is never drained.
-fn bounded_extend<T>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>, most: usize) -> bool {
+pub(crate) fn bounded_extend<T>(
+    list: &mut Vec<T>,
+    items: impl IntoIterator<Item = T>,
+    most: usize,
+) -> bool {
     let mut items = items.into_iter();
     while list.len() < most {
         match items.next() {
@@ -108,6 +110,7 @@ pub struct Config {
     pub(crate) relay_setup: Option<RelaySetup>,
     /// Whether the names of bridges' own servers may be looked up.
     pub(crate) bridge_lookup: bool,
+    pub(crate) mode: Mode,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
     pub(crate) transports: Vec<crate::bridge::Transport>,
     pub(crate) client_keys: Vec<ClientKey>,
@@ -131,6 +134,7 @@ impl std::fmt::Debug for Config {
             .field("sandboxed", &self.sandboxed)
             .field("relay_setup", &self.relay_setup.is_some())
             .field("bridge_lookup", &self.bridge_lookup)
+            .field("mode", &self.mode)
             .field("bridges", &self.bridges.len())
             .field("transports", &self.transports.len())
             .field("client_keys", &self.client_keys.len())
@@ -169,6 +173,7 @@ impl Config {
             sandboxed: false,
             relay_setup: None,
             bridge_lookup: true,
+            mode: Mode::default(),
             bridges: Vec::new(),
             transports: Vec::new(),
             client_keys: Vec::new(),
@@ -269,6 +274,11 @@ impl Config {
                 )
                 .concerning(program()));
             }
+        }
+        if self.mode.ways(!self.bridges.is_empty()).is_empty() {
+            return Err(Error::invalid_config(
+                "the session may use bridges alone, and is given none",
+            ));
         }
         self.bridges
             .iter()
@@ -531,18 +541,45 @@ impl Config {
         self
     }
 
+    /// Sets how the session reaches the Tor network, in place of what was set
+    /// before, with the bridges given before.
+    ///
+    /// By default it is [`Reach::direct`]. [`Reach`] lists what each choice
+    /// tries, in what order, and when it fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::{Config, Reach};
+    ///
+    /// let config = Config::new("myapp").reach(Reach::automatic());
+    /// # let _ = config;
+    /// ```
+    #[must_use]
+    pub fn reach(mut self, reach: impl Into<Reach>) -> Self {
+        let reach = reach.into();
+        if reach.too_many {
+            self.names.fail("more than 256 bridges are given");
+        }
+        self.mode = reach.mode;
+        self.bridges = reach.bridges;
+        self
+    }
+
     /// Reaches the Tor network through `bridge`, along with any other
     /// bridges given.
     ///
-    /// With any bridge, Tor's own connections go to the bridges alone and
-    /// never to a relay listed in the directory, for networks that block
-    /// those. A bridge without a transport, or with one that is built in, is
+    /// This is short for [`Config::reach`] with [`Reach::bridges`]: Tor's own
+    /// connections go to the bridges alone and never to a relay listed in
+    /// the directory, for networks that block those. In a session that is
+    /// [`Reach::automatic`] already, it adds the bridge to those preferred.
+    ///
+    /// A bridge without a transport, or with one that is built in, is
     /// reached like any of Tor's connections, set up by
     /// [`Config::on_relay_socket`]; a bridge whose transport is served by a
     /// [`Config::transport`] is reached by that program. A bridge is still a
-    /// relay: its operator sees the
-    /// address the application connects from, as a first relay's operator
-    /// does.
+    /// relay: its operator sees the address the application connects from,
+    /// as a first relay's operator does.
     #[must_use]
     pub fn bridge(self, bridge: crate::bridge::Bridge) -> Self {
         self.bridges(std::iter::once(bridge))
@@ -550,10 +587,16 @@ impl Config {
 
     /// Reaches the Tor network through each of `bridges`, as
     /// [`Config::bridge`] does.
+    ///
+    /// An empty list changes nothing: a session given no bridge uses the
+    /// relays. [`Reach::bridges`] with an empty list is refused instead.
     #[must_use]
     pub fn bridges(mut self, bridges: impl IntoIterator<Item = crate::bridge::Bridge>) -> Self {
         if bounded_extend(&mut self.bridges, bridges, MOST_BRIDGES) {
             self.names.fail("more than 256 bridges are given");
+        }
+        if self.mode == Mode::Direct && !self.bridges.is_empty() {
+            self.mode = Mode::Bridges;
         }
         self
     }

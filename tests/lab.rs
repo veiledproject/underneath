@@ -44,7 +44,7 @@ use underneath::names::{Source, lookup, lookup_addr};
 use underneath::net::{TcpListener, TcpStream};
 use underneath::onion::{ClientKey, Defences, OnionKey};
 use underneath::private_network::DirectoryAuthority;
-use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Session};
+use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Reach, Session, Way};
 
 use lab::network::{self, ANSWER, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
 use support::trace::{Allowed, Printed, checked, traced};
@@ -198,6 +198,73 @@ async fn webtunnel_named(description: &Path, destination: &str) {
     assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
     let named = format!("{DESTINATION_NAME}:{}", DESTINATION.port());
     assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
+}
+
+/// Returns the lab's bridge at a port where nothing listens.
+fn closed_bridge(description: &Path) -> Bridge {
+    let bridge = bridge(description, "bridge");
+    let closed = SocketAddr::new(bridge.addr().ip(), 9).to_string();
+    bridge
+        .line()
+        .replace(&bridge.addr().to_string(), &closed)
+        .parse()
+        .expect("a bridge")
+}
+
+/// Returns what `events` say of the ways: each tried, and left or used.
+fn ways(events: &[Event]) -> Vec<(Way, &'static str)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Trying { way, .. } => Some((*way, "tried")),
+            Event::NotReached { way, .. } => Some((*way, "left")),
+            Event::Ready { way, .. } => Some((*way, "used")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Goes from a bridge that does not work to the relays, and begins with
+/// those the next time.
+async fn reach_falls_back(description: &Path, destination: &str) {
+    let config = || {
+        let closed = closed_bridge(description);
+        on_network(description).reach(Reach::automatic().prefer([closed]))
+    };
+    let (bridges, relays) = (Way::Bridges, Way::Relays);
+    let first = a_run_of(config(), destination).await;
+    let went = [
+        (bridges, "tried"),
+        (bridges, "left"),
+        (relays, "tried"),
+        (relays, "used"),
+    ];
+    assert_eq!(ways(&first), went);
+    let second = a_run_of(config(), destination).await;
+    assert_eq!(ways(&second), [(relays, "tried"), (relays, "used")]);
+    assert!(from_kept_state(&second), "{second:?}");
+}
+
+/// Fails to reach a bridge that does not work, and tries nothing else,
+/// though the relays would do.
+async fn reach_never_direct(description: &Path) {
+    let closed = closed_bridge(description);
+    for reach in [
+        Reach::from(Reach::automatic().never_direct().prefer([closed.clone()])),
+        Reach::bridges([closed]),
+    ] {
+        let session = Session::new(on_network(description).reach(reach)).expect("a session");
+        let started = tokio::time::timeout(Duration::from_secs(60), session.start())
+            .await
+            .expect("an end to the start");
+        let error = started.expect_err("a start without a way");
+        assert_eq!(
+            Error::of(&error).map(Error::kind),
+            Some(ErrorKind::TorUnreachable),
+            "{error}"
+        );
+        session.close().expect("closed");
+    }
 }
 
 /// Tries bridges through a transport's program, which all of them share.
@@ -376,6 +443,14 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "webtunnel-named" => webtunnel_named(description, &destination).await,
+        "reach-falls-back" => reach_falls_back(description, &destination).await,
+        "reach-prefers" => {
+            let reach = Reach::automatic().prefer([bridge(description, "bridge")]);
+            let session = Session::new(on_network(description).reach(reach)).expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+            assert_eq!(session.way(), Some(Way::Bridges));
+        }
+        "reach-never-direct" => reach_never_direct(description).await,
         "check-bridge" => check_bridge(description).await,
         "check-bridge-program" => check_bridge_by_program(description).await,
         "onion" => {
@@ -534,16 +609,17 @@ async fn circuits(description: &Path) {
 /// destination, and ends it, sealing the state. Returns the events it
 /// reported.
 async fn a_run(description: &Path) -> Vec<Event> {
+    a_run_of(on_network(description), &DESTINATION.to_string()).await
+}
+
+/// Runs a session of `config` as [`a_run`] does.
+async fn a_run_of(config: Config, destination: &str) -> Vec<Event> {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = std::sync::Arc::clone(&events);
-    let session = Session::new(
-        on_network(description).on_event(move |event| seen.lock().unwrap().push(event.clone())),
-    )
-    .expect("a session");
-    assert_eq!(
-        fetched(&session, &DESTINATION.to_string()).await.trim(),
-        ANSWER
-    );
+    let session =
+        Session::new(config.on_event(move |event| seen.lock().unwrap().push(event.clone())))
+            .expect("a session");
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
     session
         .close()
         .expect("the state sealed as the session ends");
@@ -1310,6 +1386,33 @@ fn only_the_name_of_a_bridges_server_is_looked_up_outside_tor() {
     assert_eq!(
         network::network().names_asked(),
         [NO_NAME, network::WEB_NAME].map(str::to_owned).into()
+    );
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_that_prefers_a_bridge_falls_back_to_the_relays() {
+    let mut reached = network::relays();
+    reached.insert(SocketAddr::new(network::bridge().ip(), 9));
+    proved("reach-falls-back", &reached, &keeping_its_state());
+}
+
+/// No relay is connected to while the bridge works, not even beside it.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_that_prefers_a_bridge_connects_to_it_alone() {
+    let bridge = HashSet::from([network::bridge()]);
+    proved("reach-prefers", &bridge, &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_that_rules_out_the_relays_connects_to_none() {
+    let closed = SocketAddr::new(network::bridge().ip(), 9);
+    proved(
+        "reach-never-direct",
+        &HashSet::from([closed]),
+        &keeping_its_state(),
     );
 }
 
