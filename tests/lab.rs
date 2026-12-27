@@ -216,25 +216,31 @@ fn service(description: &Path, manner: &str) -> Request {
 /// finds the one that works among them.
 async fn fetch(description: &Path) {
     let session = Session::new(on_network(description).sandboxed()).expect("a session");
-    let some = service(description, "some").country("DE");
-    let answer = session.fetch_bridges(&some).await.expect("bridges");
-    assert_eq!(answer.country(), Some("de"));
+    let once = service(description, "once");
+    let given = session.fetch_bridges(&once.clone().country("DE")).await;
+    let given = given.expect("bridges");
     let mut worked = Vec::new();
-    for offer in answer.offers() {
-        assert!(!offer.is_public());
-        worked.push(session.check_bridge(offer.bridge()).await.is_ok());
+    for bridge in &given {
+        worked.push(session.check_bridge(bridge).await.is_ok());
     }
     assert_eq!(worked, [false, true]);
+    // The program has its list: neither another country nor another session
+    // has the service asked again.
+    let other = Session::new(on_network(description)).expect("a session");
+    for (session, country) in [(&session, "FR"), (&other, "DE")] {
+        let again = session.fetch_bridges(&once.clone().country(country)).await;
+        assert_eq!(again.expect("bridges"), given);
+    }
     let unneeded = service(description, "unneeded");
-    let answer = session.fetch_bridges(&unneeded).await.expect("an answer");
-    assert!(!answer.is_needed() && answer.offers().is_empty());
+    let bridges = session.fetch_bridges(&unneeded).await;
+    assert_eq!(bridges.expect("an answer"), []);
     let none = service(description, "none");
     let error = session.fetch_bridges(&none).await.expect_err("no bridges");
     let kind = |error: &std::io::Error| Error::of(error).map(Error::kind);
     let expected = ErrorKind::NoBridges(NotFetched::NoneForCountry);
     assert_eq!(kind(&error), Some(expected));
     let defaults = session.fetch_bridges(&none.defaults()).await;
-    assert_eq!(defaults.expect("bridges").offers().len(), 2);
+    assert_eq!(defaults.expect("bridges").len(), 2);
     // An authority of the web's does not vouch for the lab's service.
     let stranger = service(description, "some").service(
         format!(
@@ -263,8 +269,8 @@ async fn fetch_at(description: &Path) {
     let kind = Error::of(&error).map(Error::kind);
     assert_eq!(kind, Some(ErrorKind::InvalidConfig));
     let request = request.at(network::service());
-    let answer = session.fetch_bridges(&request).await.expect("bridges");
-    assert_eq!(answer.offers().len(), 2);
+    let bridges = session.fetch_bridges(&request).await.expect("bridges");
+    assert_eq!(bridges.len(), 2);
 }
 
 /// Returns `config` with every connection to a relay refused, as where they
@@ -327,11 +333,17 @@ async fn reach_fetches_hidden(description: &Path, destination: &str) {
     let reflector = bridge(description, "reflector");
     let closed = SocketAddr::new(network::service().ip(), 9);
     let blocked = reflector.with_addr(closed).expect("an address");
-    let request = service(description, "some")
+    // What the automatic session was given is there for a call, which asks
+    // nobody.
+    let listed = session.fetch_bridges(&service(description, "some")).await;
+    assert_eq!(listed.expect("bridges").len(), 2);
+    assert!(seen.lock().expect("the addresses").is_empty());
+    let request = service(description, "none")
+        .defaults()
         .by_meek(blocked)
         .by_meek(reflector);
-    let answer = session.fetch_bridges(&request).await.expect("bridges");
-    assert_eq!(answer.offers().len(), 2);
+    let bridges = session.fetch_bridges(&request).await.expect("bridges");
+    assert_eq!(bridges.len(), 2);
     let seen = seen.lock().expect("the addresses").clone();
     assert!(seen.contains(&closed), "{seen:?}");
     assert!(!seen.contains(&network::service()), "{seen:?}");
@@ -1819,6 +1831,8 @@ fn bridges_are_fetched_and_tried_without_a_client() {
     let mut reached = HashSet::from(given());
     reached.insert(network::service());
     proved_to_look_up("fetch", &reached, &[network::SERVICE_NAME]);
+    let asked = ["POST /once/settings HTTP/1.1"];
+    assert_eq!(network::network().requests("once"), asked);
 }
 
 #[test]

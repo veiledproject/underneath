@@ -908,7 +908,9 @@ optional, for a program that wants more of Tor than private connections.
     tried a few at a time until one works, those of the transports built in
     first. How often a start is made is the application's to decide: the
     service gives everyone on the same network the same bridges for a day
-    or so, so to ask it more often gains nothing.
+    or so, so to ask it more often gains nothing. A program gets a limited
+    number of answers, as "Bridges can be fetched" below says, which no
+    ordinary use comes near.
     A session on a private network asks only a service of its own.
   - **What the session asks can be changed**, with a `bridge::Request` given
     to `fetch_with`: the country, where the user names one; the address of
@@ -1098,17 +1100,33 @@ optional, for a program that wants more of Tor than private connections.
 
   - **Bridges can be fetched** from the Tor Project, whose service knows what
     works in which country: `session.fetch_bridges(&Request::new()).await`
-    asks it once, over a connection of its own outside Tor, and returns an
-    `Answer`. It has the bridges of every transport the session has, those
-    built in and those of its programs, and bridges without one, each with whether it is one that everybody gets, and whether
-    the service holds that a bridge is needed at all. They come in the order to try them
-    in: the transports built in first, and one of each of the service's
-    lists in turn. If there are none, `ErrorKind::NoBridges` says why. No bridge is tried, the Tor client is
-    neither started nor needed, and nothing is kept. This needs the feature
-    `fetch-bridges`, which is on by default. An automatic session does it by
-    itself; do it in an application that shows the user what it found.
-    Bridges are few: ask when the user wants one, or when nothing else
-    works. `Request::by_meek` takes a meek bridge that leads to the service, and
+    asks it, over a connection of its own outside Tor, and returns those the
+    session can use, of the transports built in and those of its programs,
+    and bridges without one. They come in the order to try them in: the
+    transports built in first, and one of each of the service's lists in
+    turn. If there are none, `ErrorKind::NoBridges` says why. No bridge is
+    tried, and the Tor client is neither started nor needed. This needs the
+    feature `fetch-bridges`, which is on by default. An automatic session
+    does it by itself; do it in an application that shows the user what it
+    found.
+
+    **The program has one list of them, good for an hour.** Every session's
+    call returns that list, whatever it asks for, and connects to nothing.
+    It does so too if an automatic session has asked by itself meanwhile.
+    Bridges are few, a censor who collects them blocks them, and the service
+    gives a network the same ones for a day or so, so to ask sooner gains
+    nothing. The list is kept in memory alone, so an application that is
+    started again asks again. A call that fails lists nothing: the next one
+    asks again, such as with the country the user names.
+
+    Only an automatic session with nothing else left asks before the hour is
+    over. For that and for calls together, a program gets 10 answers, and one
+    more every five minutes; a request that was not answered does not count.
+    Beyond that, the list it has is used, however old, and without one a call
+    fails with `NotFetched::TooOften`. A service of the application's own, on
+    a private network, is not counted.
+
+    `Request::by_meek` takes a meek bridge that leads to the service, and
     can be called for several, since such bridges are blocked and replaced:
     the request goes through the first that works, and openly only if none
     does. The crate ships none, and the application has them from whoever
@@ -1122,11 +1140,9 @@ optional, for a program that wants more of Tor than private connections.
     /// Finds a bridge that works and has the session use it. Returns whether
     /// there was one.
     async fn found_a_bridge(session: &Session) -> std::io::Result<bool> {
-        let answer = session.fetch_bridges(&Request::new()).await?;
-        for offer in answer.offers() {
-            if session.check_bridge(offer.bridge()).await.is_ok() {
-                let reach = Reach::bridges([offer.bridge().clone()]);
-                session.set_reach(reach).await?;
+        for bridge in session.fetch_bridges(&Request::new()).await? {
+            if session.check_bridge(&bridge).await.is_ok() {
+                session.set_reach(Reach::bridges([bridge])).await?;
                 return Ok(true);
             }
         }

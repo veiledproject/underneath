@@ -354,9 +354,9 @@
 //! - `obfs4`, `webtunnel` and `meek`, on by default: the transport of that
 //!   name built in, for bridges whose line names it. Without it, they need a
 //!   program.
-//! - `fetch-bridges`, on by default: `Session::fetch_bridges`, which asks the
-//!   Tor Project for bridges, and an automatic session that does so when
-//!   nothing else works.
+//! - `fetch-bridges`, on by default: `Session::fetch_bridges`, which returns
+//!   bridges the Tor Project gives, and an automatic session that asks for
+//!   them when nothing else works.
 //! - `static-sqlite`: compiles SQLite, which holds the Tor client's
 //!   directory cache, into the build instead of linking the system's.
 //! - `proof-of-work`: Tor's proof of work for onion services, both requested

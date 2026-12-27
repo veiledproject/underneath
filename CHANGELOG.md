@@ -33,15 +33,17 @@ follows Underneath's pin, as the guide's Building section says.
 - `ErrorKind::WayChanged`, for what waited on the way that was left.
 - The meek pluggable transport is built in, behind the feature `meek`, which
   is on by default. It serves the bridge lines that begin with `meek_lite`.
-- `Session::fetch_bridges`, and `Session::blocking_fetch_bridges`: ask the Tor
-  Project for bridges that suit the user's country, as a `bridge::Request`
-  says. `bridge::Answer` and `bridge::Offer` are what it gives, and
-  `ErrorKind::NoBridges` says why there are none. They are behind the feature
-  `fetch-bridges`, which is on by default.
-- An automatic session asks for bridges by itself when nothing else works,
-  tries them, and keeps them for its next runs.
-  `fetch_with` changes what it asks, and `without_fetching` has it ask
-  nobody. The session's ways are then `Way::Kept` and `Way::Fetched`.
+- An automatic session asks the Tor Project for bridges that suit the user's
+  country when nothing else works, tries them, and keeps them for its next
+  runs. `Automatic::fetch_with` changes what it asks, as a `bridge::Request`
+  says, and `without_fetching` has it ask nobody. The session's ways are then
+  `Way::Kept` and `Way::Fetched`. This is behind the feature `fetch-bridges`,
+  which is on by default.
+- `Session::fetch_bridges`, and `Session::blocking_fetch_bridges`: bridges
+  that the Tor Project gives, for an application to show or use itself. The
+  program has one list of them, which every session returns for an hour, so
+  that it is no tool for collecting bridges. `ErrorKind::NoBridges` says why
+  there are none.
 
 ### Changed
 

@@ -372,6 +372,8 @@ mod tests {
             ErrorKind::NoBridges(crate::bridge::NotFetched::Unreachable),
             #[cfg(feature = "fetch-bridges")]
             ErrorKind::NoBridges(crate::bridge::NotFetched::NoneForCountry),
+            #[cfg(feature = "fetch-bridges")]
+            ErrorKind::NoBridges(crate::bridge::NotFetched::TooOften),
             ErrorKind::Stopped,
             ErrorKind::WayChanged,
             ErrorKind::Obsolete,
@@ -425,6 +427,7 @@ mod tests {
                     ErrorKind::NoBridges(why) => match why {
                         crate::bridge::NotFetched::Unreachable => Io::HostUnreachable,
                         crate::bridge::NotFetched::Refused => Io::ConnectionRefused,
+                        crate::bridge::NotFetched::TooOften => Io::QuotaExceeded,
                         _ => Io::NotFound,
                     },
                     ErrorKind::OnionKeyInUse => Io::ResourceBusy,

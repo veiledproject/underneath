@@ -1,21 +1,26 @@
 //! Bridges asked for from the Tor Project.
 //!
 //! The Tor Project gives bridges to those who cannot reach its network
-//! without one, by a web service called Moat. A session asks it once for
-//! each call, over a connection of its own outside Tor, as it connects to a
-//! relay. What comes back is outside data: its length is bounded before it
-//! is read, and each line in it is judged as one a user types in.
+//! without one, by a web service called Moat. A session asks it over a
+//! connection of its own outside Tor, as it connects to a relay. What comes
+//! back is outside data: its length is bounded before it is read, and each
+//! line in it is judged as one a user types in.
+//!
+//! The program has one list of the bridges it was given, and an application
+//! gets that list for as long as it is fresh, whichever session asked and
+//! whatever for. Only an automatic session that has nothing else left asks
+//! before that. So no program on Underneath is a tool for collecting bridges.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use underneath_transports::Service;
 
 use crate::bridge::Bridge;
 use crate::direct::ConnectRelay;
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
 use crate::reach::MOST_BRIDGES;
 use crate::session::{Tried, Tries};
 
@@ -28,6 +33,111 @@ const ASKING: Duration = Duration::from_secs(30);
 
 /// The most bytes of an answer. The longest known has a few thousand.
 pub(crate) const LONGEST_ANSWER: usize = 64 * 1024;
+
+/// How many answered requests the program may make at once, and how long until
+/// it may make one more.
+///
+/// A start asks once or twice, and one that fails takes a minute or so: no
+/// user comes near this, and whoever collects bridges does.
+const AT_ONCE: u32 = 10;
+const ONE_MORE: Duration = Duration::from_mins(5);
+
+/// What the program has left to ask the Tor Project, whichever of its sessions
+/// asks. It hinders nobody who writes a client of their own, but keeps this one
+/// from being the easy way to collect bridges.
+static ALLOWANCE: Mutex<Allowance> = Mutex::new(Allowance {
+    spent: 0,
+    since: None,
+});
+
+/// How many requests were answered, less one for each [`ONE_MORE`] since.
+struct Allowance {
+    spent: u32,
+    /// When the time to the next one given back began, if any is spent.
+    since: Option<Instant>,
+}
+
+impl Allowance {
+    /// Takes one request at `now`, and returns whether there was one.
+    fn take(&mut self, now: Instant) -> bool {
+        if let Some(since) = self.since {
+            let passed = now.saturating_duration_since(since);
+            let back = u32::try_from(passed.as_secs() / ONE_MORE.as_secs()).unwrap_or(u32::MAX);
+            self.spent = self.spent.saturating_sub(back);
+            self.since = since.checked_add(ONE_MORE.saturating_mul(back));
+        }
+        if self.spent == 0 {
+            self.since = Some(now);
+        }
+        let any = self.spent < AT_ONCE;
+        self.spent += u32::from(any);
+        any
+    }
+
+    /// Gives back a request that was not answered.
+    fn give_back(&mut self) {
+        self.spent = self.spent.saturating_sub(1);
+    }
+}
+
+/// One request taken from an allowance, given back when dropped unless it was
+/// answered.
+struct Taken<'a> {
+    from: &'a Mutex<Allowance>,
+    answered: bool,
+}
+
+impl<'a> Taken<'a> {
+    fn new(from: &'a Mutex<Allowance>) -> Option<Self> {
+        let any = crate::locked(from).take(Instant::now());
+        // Made only if there was one, since dropping it gives one back.
+        any.then(|| Self {
+            from,
+            answered: false,
+        })
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            crate::locked(self.from).give_back();
+        }
+    }
+}
+
+/// For how long the application is given the list the program has. The service
+/// gives a network the same bridges for longer than this.
+const FRESH_FOR: Duration = Duration::from_hours(1);
+
+/// The bridges the program was given last.
+static LIST: Mutex<Option<List>> = Mutex::new(None);
+
+/// Held while an application's call asks, so that another one made meanwhile
+/// waits for the list in place of asking too.
+static ONE_CALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Bridges that were given, by which service and when.
+struct List {
+    /// Another service than the Tor Project's, as in [`Request`].
+    service: Option<(String, Vec<u8>)>,
+    given: Instant,
+    bridges: Vec<Bridge>,
+}
+
+impl List {
+    /// Returns the bridges, if `service` gave them and they are fresh at
+    /// `now`.
+    fn fresh(&self, service: Option<&(String, Vec<u8>)>, now: Instant) -> Option<Vec<Bridge>> {
+        let fresh = now.saturating_duration_since(self.given) < FRESH_FOR;
+        fresh.then(|| self.of(service))?
+    }
+
+    /// Returns the bridges, if `service` gave them.
+    fn of(&self, service: Option<&(String, Vec<u8>)>) -> Option<Vec<Bridge>> {
+        (self.service.as_ref() == service).then(|| self.bridges.clone())
+    }
+}
 
 /// What to ask the Tor Project for, given to
 /// [`Session::fetch_bridges`](crate::Session::fetch_bridges) or to
@@ -209,6 +319,21 @@ impl Request {
         Ok(())
     }
 
+    /// Returns the service that is asked, unless it is the Tor Project's own.
+    #[cfg_attr(
+        not(feature = "private-network"),
+        expect(
+            clippy::unused_self,
+            reason = "another service is asked on a private network"
+        )
+    )]
+    fn other_service(&self) -> Option<&(String, Vec<u8>)> {
+        #[cfg(feature = "private-network")]
+        return self.service.as_ref();
+        #[cfg(not(feature = "private-network"))]
+        None
+    }
+
     /// Returns the service, for the country or by default.
     #[cfg_attr(
         not(feature = "private-network"),
@@ -265,22 +390,52 @@ impl Request {
         self.meek.iter().map(Some).chain(openly).collect()
     }
 
+    /// Returns the list the program has while it is fresh, and otherwise asks
+    /// as [`Request::ask`] does.
+    pub(crate) async fn listed_or_ask(
+        &self,
+        transports: &[&str],
+        connect: Arc<dyn ConnectRelay>,
+    ) -> Result<Vec<Bridge>, NotFetched> {
+        let _one = ONE_CALL.lock().await;
+        let listed = crate::locked(&LIST)
+            .as_ref()
+            .and_then(|list| list.fresh(self.other_service(), Instant::now()));
+        if let Some(bridges) = listed {
+            return Ok(bridges);
+        }
+        self.ask(transports, connect, &Tries::default()).await
+    }
+
     /// Asks for bridges a session with `transports` can use, over connections
-    /// made by `connect`, in each way that is not over in `tries`.
+    /// made by `connect`, in each way that is not over in `tries`, and lists
+    /// them for the program. Once its allowance is used up, returns those
+    /// listed before, however old they are.
     pub(crate) async fn ask(
         &self,
         transports: &[&str],
         connect: Arc<dyn ConnectRelay>,
         tries: &Tries,
-    ) -> Result<Answer, Error> {
-        let service = self.reached(self.defaults)?;
+    ) -> Result<Vec<Bridge>, NotFetched> {
+        let service = self
+            .reached(self.defaults)
+            .map_err(|_| NotFetched::Refused)?;
         let mut body = serde_json::Map::new();
         if let Some(country) = &self.country {
             body.insert("country".to_owned(), country.to_ascii_lowercase().into());
         }
         body.insert("transports".to_owned(), self.kinds(transports).into());
         let body = Value::Object(body).to_string();
-        let mut failed = None;
+        let mut taken = None;
+        if self.other_service().is_none() {
+            taken = Taken::new(&ALLOWANCE);
+            if taken.is_none() {
+                return crate::locked(&LIST)
+                    .as_ref()
+                    .and_then(|list| list.of(None))
+                    .ok_or(NotFetched::TooOften);
+            }
+        }
         for meek in self.ways() {
             let way = meek.map_or(Tried::AskingOpenly, |bridge| {
                 Tried::AskingThrough(bridge.clone())
@@ -292,21 +447,32 @@ impl Request {
             let asking = self.post(&service, meek, body.as_bytes(), &connect);
             let asked = crate::runtime::on_own(tokio::time::timeout(ASKING, Box::pin(asking)))
                 .await
-                .map_err(|error| Error::io(ErrorKind::Failed, error))?
+                .map_err(|_| NotFetched::Refused)?
                 .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
             this.ended(asked.is_ok());
+            if let Some(taken) = &mut taken {
+                taken.answered = asked.is_ok();
+            }
             match asked {
-                Ok((200, answer)) => return Answer::read(&answer),
+                Ok((200, answer)) => {
+                    let bridges = read(&answer)?;
+                    // With none, the defaults may be asked for next.
+                    if !bridges.is_empty() {
+                        *crate::locked(&LIST) = Some(List {
+                            service: self.other_service().cloned(),
+                            given: Instant::now(),
+                            bridges: bridges.clone(),
+                        });
+                    }
+                    return Ok(bridges);
+                }
                 // Something on the way may have answered in its place, though
                 // none that has its certificate.
-                Ok(_) => return Err(refused("the service did not answer the request")),
-                Err(error) => failed = Some(error),
+                Ok(_) => return Err(NotFetched::Refused),
+                Err(_) => {}
             }
         }
-        Err(Error::io(
-            ErrorKind::NoBridges(NotFetched::Unreachable),
-            failed.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()),
-        ))
+        Err(NotFetched::Unreachable)
     }
 
     async fn post(
@@ -341,151 +507,6 @@ impl std::fmt::Debug for Request {
     }
 }
 
-/// What the Tor Project answered, returned by
-/// [`Session::fetch_bridges`](crate::Session::fetch_bridges).
-#[derive(Clone, Debug)]
-pub struct Answer {
-    offers: Vec<Offer>,
-    needed: bool,
-    country: Option<String>,
-}
-
-impl Answer {
-    /// Returns the bridges, in the order to try them in.
-    ///
-    /// The service has a list for each kind of bridge, the most useful for
-    /// the country first, and those everybody gets apart from those for this
-    /// user. The bridges are of each list in turn, so that every kind comes
-    /// early, and begin with the kinds that need no
-    /// [`Transport`](crate::bridge::Transport).
-    ///
-    /// Those the session could not use are left out: one of a transport it
-    /// lacks, or at an address it does not connect to, or one whose line
-    /// has no fingerprint, since whoever answered there would be taken for
-    /// it. None of them has been tried.
-    pub fn offers(&self) -> &[Offer] {
-        &self.offers
-    }
-
-    /// Returns whether a bridge is needed in the country, as far as the
-    /// service knows. If not, there are no offers.
-    pub fn is_needed(&self) -> bool {
-        self.needed
-    }
-
-    /// Returns the code of the country the answer is for, in lowercase, if
-    /// the service says.
-    pub fn country(&self) -> Option<&str> {
-        self.country.as_deref()
-    }
-
-    /// Leaves out the bridges `usable` refuses.
-    pub(crate) fn retain(&mut self, usable: impl Fn(&Bridge) -> bool) {
-        self.offers.retain(|offer| usable(&offer.bridge));
-    }
-
-    /// Returns the bridges alone.
-    pub(crate) fn into_bridges(self) -> Vec<Bridge> {
-        self.offers.into_iter().map(|offer| offer.bridge).collect()
-    }
-
-    /// Reads the service's answer.
-    fn read(answer: &[u8]) -> Result<Self, Error> {
-        let unread = || refused("the service's answer is not one it should give");
-        let answer: Value = serde_json::from_slice(answer).map_err(|_| unread())?;
-        if let Some(errors) = answer.get("errors") {
-            let code = errors.get(0).and_then(|error| error.get("code")?.as_u64());
-            return Err(match code {
-                Some(404) => Error::new(ErrorKind::NoBridges(NotFetched::NoneForCountry)),
-                Some(406) => Error::new(ErrorKind::NoBridges(NotFetched::CountryUnknown)),
-                _ => refused("the service refused the request"),
-            });
-        }
-        let settings = answer
-            .get("settings")
-            .and_then(Value::as_array)
-            .ok_or_else(unread)?;
-        let mut lists = Vec::new();
-        for setting in settings {
-            let Some(bridges) = setting.get("bridges") else {
-                continue;
-            };
-            // Anything but the list Tor Browser ships is for this user.
-            let public = bridges.get("source").and_then(Value::as_str) == Some("builtin");
-            let lines = bridges.get("bridge_strings").and_then(Value::as_array);
-            let list: Vec<_> = lines
-                .into_iter()
-                .flatten()
-                .filter_map(|line| line.as_str()?.parse().ok())
-                .map(|bridge| Offer { bridge, public })
-                .take(MOST_BRIDGES)
-                .collect();
-            if !list.is_empty() {
-                lists.push(list);
-            }
-        }
-        let country = answer
-            .get("country")
-            .and_then(Value::as_str)
-            .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
-            .map(str::to_ascii_lowercase);
-        Ok(Self {
-            offers: in_turn(lists),
-            needed: !settings.is_empty(),
-            country,
-        })
-    }
-}
-
-/// A bridge the Tor Project gave, in an [`Answer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Offer {
-    bridge: Bridge,
-    public: bool,
-}
-
-impl Offer {
-    /// Returns the bridge.
-    pub fn bridge(&self) -> &Bridge {
-        &self.bridge
-    }
-
-    /// Returns whether the bridge is one everybody is given.
-    ///
-    /// Any other was given to this user, and is for no one else: it is blocked
-    /// once a censor learns of it. Don't pass it on, show it in a log or send
-    /// it anywhere.
-    pub fn is_public(&self) -> bool {
-        self.public
-    }
-}
-
-/// Returns the offers of `lists`, one of each in turn, beginning with the
-/// lists whose transport needs no program.
-///
-/// Each list is of one kind of bridge, and a kind that is blocked is blocked
-/// as a whole, as the public ones are first: whoever goes through the first
-/// few should meet every kind.
-fn in_turn(mut lists: Vec<Vec<Offer>>) -> Vec<Offer> {
-    lists.sort_by_key(|list| {
-        list.first()
-            .is_some_and(|offer| crate::session::by_program(&offer.bridge))
-    });
-    let longest = lists.iter().map(Vec::len).max().unwrap_or_default();
-    let mut offers: Vec<Offer> = Vec::new();
-    for turn in 0..longest {
-        for offer in lists.iter().filter_map(|list| list.get(turn)) {
-            if offers.len() == MOST_BRIDGES {
-                return offers;
-            }
-            if !offers.iter().any(|before| before.bridge == offer.bridge) {
-                offers.push(offer.clone());
-            }
-        }
-    }
-    offers
-}
-
 /// Why no bridges were fetched, in
 /// [`ErrorKind::NoBridges`](crate::ErrorKind::NoBridges).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -494,6 +515,10 @@ pub enum NotFetched {
     /// The service was not reached. It may be blocked: ask through meek
     /// ([`Request::by_meek`]), or ask the user for a bridge.
     Unreachable,
+    /// The program has asked too often, and has no bridges from before. The
+    /// service was not connected to. A program gets 10 answers, and one more
+    /// every five minutes.
+    TooOften,
     /// The service refused the request, or answered with what is not an
     /// answer.
     Refused,
@@ -510,6 +535,7 @@ impl NotFetched {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Unreachable => "the service that gives bridges was not reached",
+            Self::TooOften => "the program has asked for bridges too often",
             Self::Refused => "the service that gives bridges refused the request",
             Self::NoneForCountry => "there are no bridges for the country the session could use",
             Self::CountryUnknown => "the country to ask for bridges in is not known",
@@ -519,17 +545,68 @@ impl NotFetched {
     pub(crate) fn io_kind(self) -> std::io::ErrorKind {
         match self {
             Self::Unreachable => std::io::ErrorKind::HostUnreachable,
+            Self::TooOften => std::io::ErrorKind::QuotaExceeded,
             Self::Refused => std::io::ErrorKind::ConnectionRefused,
             Self::NoneForCountry | Self::CountryUnknown => std::io::ErrorKind::NotFound,
         }
     }
 }
 
-fn refused(why: &'static str) -> Error {
-    Error::io(
-        ErrorKind::NoBridges(NotFetched::Refused),
-        std::io::Error::new(std::io::ErrorKind::InvalidData, why),
-    )
+/// Reads the service's answer, and returns the bridges in the order to try
+/// them in. There are none if none is needed in the country.
+fn read(answer: &[u8]) -> Result<Vec<Bridge>, NotFetched> {
+    let answer: Value = serde_json::from_slice(answer).map_err(|_| NotFetched::Refused)?;
+    if let Some(errors) = answer.get("errors") {
+        let code = errors.get(0).and_then(|error| error.get("code")?.as_u64());
+        return Err(match code {
+            Some(404) => NotFetched::NoneForCountry,
+            Some(406) => NotFetched::CountryUnknown,
+            _ => NotFetched::Refused,
+        });
+    }
+    let settings = answer
+        .get("settings")
+        .and_then(Value::as_array)
+        .ok_or(NotFetched::Refused)?;
+    let mut lists = Vec::new();
+    for setting in settings {
+        let lines = setting
+            .get("bridges")
+            .and_then(|bridges| bridges.get("bridge_strings")?.as_array());
+        let list: Vec<Bridge> = lines
+            .into_iter()
+            .flatten()
+            .filter_map(|line| line.as_str()?.parse().ok())
+            .take(MOST_BRIDGES)
+            .collect();
+        if !list.is_empty() {
+            lists.push(list);
+        }
+    }
+    Ok(in_turn(lists))
+}
+
+/// Returns the bridges of `lists`, one of each in turn, beginning with the
+/// lists whose transport needs no program.
+///
+/// Each list is of one kind of bridge, and a kind that is blocked is blocked
+/// as a whole, as the public ones are first: whoever goes through the first
+/// few should meet every kind.
+fn in_turn(mut lists: Vec<Vec<Bridge>>) -> Vec<Bridge> {
+    lists.sort_by_key(|list| list.first().is_some_and(crate::session::by_program));
+    let longest = lists.iter().map(Vec::len).max().unwrap_or_default();
+    let mut bridges: Vec<Bridge> = Vec::new();
+    for turn in 0..longest {
+        for bridge in lists.iter().filter_map(|list| list.get(turn)) {
+            if bridges.len() == MOST_BRIDGES {
+                return bridges;
+            }
+            if !bridges.contains(bridge) {
+                bridges.push(bridge.clone());
+            }
+        }
+    }
+    bridges
 }
 
 #[cfg(test)]
@@ -539,10 +616,6 @@ mod tests {
     const ONE: &str =
         "obfs4 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 cert=a iat-mode=0";
     const TWO: &str = "192.0.2.8:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413";
-
-    fn kind(answer: &str) -> ErrorKind {
-        Answer::read(answer.as_bytes()).unwrap_err().kind()
-    }
 
     #[test]
     fn an_answer_is_read_whatever_else_is_in_it() {
@@ -554,25 +627,14 @@ mod tests {
                 {{"bridges": {{"type": "", "source": "builtin", "bridge_strings": ["{TWO}"]}}}}
             ], "country": "DE"}}"#
         );
-        let answer = Answer::read(answer.as_bytes()).unwrap();
-        let read: Vec<_> = answer
-            .offers()
-            .iter()
-            .map(|offer| (offer.bridge().line(), offer.is_public()))
-            .collect();
-        let [one, two] = [ONE, TWO].map(|line| line.parse::<Bridge>().unwrap());
-        let mut expected = [(one.line(), false), (two.line(), true)];
+        let bridges = read(answer.as_bytes()).unwrap();
+        let mut expected = [ONE, TWO].map(|line| line.parse::<Bridge>().unwrap());
         if cfg!(not(feature = "obfs4")) {
             // It needs a program, and the other needs none.
             expected.reverse();
         }
-        assert_eq!(read, expected);
-        assert!(answer.is_needed());
-        assert_eq!(answer.country(), Some("de"));
-        let none = Answer::read(br#"{"settings": [], "country": "se"}"#).unwrap();
-        assert!(!none.is_needed() && none.offers().is_empty());
-        // The debug output shows no bridge.
-        assert!(!format!("{answer:?}").contains("192.0.2"));
+        assert_eq!(bridges, expected);
+        assert_eq!(read(br#"{"settings": [], "country": "se"}"#), Ok(vec![]));
     }
 
     /// The kinds the session has built in come first, and no long list keeps
@@ -598,11 +660,10 @@ mod tests {
             list("obfs4", 10..50),
             list("obfs4", 100..102),
         );
-        let answer = Answer::read(answer.as_bytes()).unwrap();
-        let order: Vec<_> = answer
-            .offers()
+        let order: Vec<_> = read(answer.as_bytes())
+            .unwrap()
             .iter()
-            .map(|offer| offer.bridge().addr().ip().to_string())
+            .map(|bridge| bridge.addr().ip().to_string())
             .map(|ip| ip.rsplit('.').next().unwrap().parse::<u32>().unwrap())
             .collect();
         #[cfg(feature = "obfs4")]
@@ -621,6 +682,55 @@ mod tests {
         // A bridge without a transport is seen to be Tor's.
         let hidden = Request::new().never_direct();
         assert_eq!(hidden.kinds(&transports), kinds[..4]);
+    }
+
+    #[test]
+    fn only_answered_requests_are_counted_and_each_comes_back_in_time() {
+        let mut allowance = Allowance {
+            spent: 0,
+            since: None,
+        };
+        let begun = Instant::now();
+        let second = Duration::from_secs(1);
+        assert!((0..AT_ONCE).all(|_| allowance.take(begun)));
+        assert!(!allowance.take(begun + ONE_MORE.saturating_sub(second)));
+        // One more for each interval, and no more than that.
+        assert!(allowance.take(begun + ONE_MORE));
+        assert!(!allowance.take(begun + ONE_MORE + second));
+        assert!(!allowance.take(begun + (2 * ONE_MORE).saturating_sub(second)));
+        assert!(allowance.take(begun + 2 * ONE_MORE));
+        // None is saved up beyond the most.
+        let later = begun + 1000 * ONE_MORE;
+        assert!((0..AT_ONCE).all(|_| allowance.take(later)));
+        assert!(!allowance.take(later));
+
+        let shared = Mutex::new(allowance);
+        crate::locked(&shared).give_back();
+        for _ in 0..2 * AT_ONCE {
+            drop(Taken::new(&shared).expect("one that was not answered is given back"));
+        }
+        Taken::new(&shared).expect("the last").answered = true;
+        assert!(Taken::new(&shared).is_none());
+    }
+
+    #[test]
+    fn a_list_is_the_programs_until_it_is_an_hour_old() {
+        let given = Instant::now();
+        let bridges: Vec<Bridge> = vec![ONE.parse().unwrap()];
+        let list = List {
+            service: None,
+            given,
+            bridges: bridges.clone(),
+        };
+        let second = Duration::from_secs(1);
+        let last = given + FRESH_FOR.saturating_sub(second);
+        assert_eq!(list.fresh(None, last), Some(bridges.clone()));
+        assert_eq!(list.fresh(None, given + FRESH_FOR), None);
+        // It is still there for a session that may not ask.
+        assert_eq!(list.of(None), Some(bridges));
+        let other = ("https://192.0.2.1/".to_owned(), Vec::new());
+        assert_eq!(list.fresh(Some(&other), given), None);
+        assert_eq!(list.of(Some(&other)), None);
     }
 
     #[test]
@@ -657,9 +767,9 @@ mod tests {
         ] {
             let answer =
                 format!(r#"{{"settings": [{{"bridges": {{"bridge_strings": [{line:?}]}}}}]}}"#);
-            let answer = Answer::read(answer.as_bytes()).unwrap();
-            assert_eq!(answer.offers().len(), 1, "{line}");
-            let at = answer.offers()[0].bridge().addr();
+            let bridges = read(answer.as_bytes()).unwrap();
+            assert_eq!(bridges.len(), 1, "{line}");
+            let at = bridges[0].addr();
             assert!(crate::net::zone::is_public(at.ip()), "{at}");
         }
     }
@@ -667,10 +777,10 @@ mod tests {
     #[test]
     fn an_error_says_which_it_is_and_another_answer_is_refused() {
         let error = |code: u32| format!(r#"{{"errors": [{{"code": {code}, "detail": "x"}}]}}"#);
-        let no = ErrorKind::NoBridges;
-        assert_eq!(kind(&error(400)), no(NotFetched::Refused));
-        assert_eq!(kind(&error(404)), no(NotFetched::NoneForCountry));
-        assert_eq!(kind(&error(406)), no(NotFetched::CountryUnknown));
+        let why = |answer: &str| read(answer.as_bytes()).unwrap_err();
+        assert_eq!(why(&error(400)), NotFetched::Refused);
+        assert_eq!(why(&error(404)), NotFetched::NoneForCountry);
+        assert_eq!(why(&error(406)), NotFetched::CountryUnknown);
         let deep = "[".repeat(50_000);
         for other in [
             "",
@@ -681,7 +791,7 @@ mod tests {
             r#"{"errors": 1}"#,
             &deep,
         ] {
-            assert_eq!(kind(other), no(NotFetched::Refused), "{other:.20}");
+            assert_eq!(why(other), NotFetched::Refused, "{other:.20}");
         }
     }
 
@@ -699,9 +809,7 @@ mod tests {
             r#"{{"settings": [{{"bridges": {{"bridge_strings": [{}]}}}}]}}"#,
             lines.join(",")
         );
-        let answer = Answer::read(answer.as_bytes()).unwrap();
-        assert_eq!(answer.offers().len(), MOST_BRIDGES);
-        assert_eq!(answer.country(), None);
+        assert_eq!(read(answer.as_bytes()).unwrap().len(), MOST_BRIDGES);
     }
 
     #[test]

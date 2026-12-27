@@ -429,16 +429,12 @@ const GROUPS: &[Group] = &[
     Group {
         id: "bridge_fetching",
         summary: "Bridges from the Tor Project's service, asked for by the application or by an \
-                  automatic session.",
+                  automatic session, in one list for the program.",
         rust_only: false,
         feature: Some("fetch-bridges"),
         items: &[
             "bridge::Request",
             "bridge::Request::*",
-            "bridge::Answer",
-            "bridge::Answer::*",
-            "bridge::Offer",
-            "bridge::Offer::*",
             "bridge::NotFetched",
             "bridge::NotFetched::*",
             "Session::fetch_bridges",

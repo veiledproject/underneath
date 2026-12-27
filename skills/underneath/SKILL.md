@@ -300,9 +300,12 @@ To tell the user whether a bridge works, call
 gives, never a list of them: each one tried is seen by whoever watches the
 network.
 
-If the user has no bridge, `session.fetch_bridges(&Request::new()).await`
-asks the Tor Project for some. Do it when the user asks for it, not at every
-start: the request is made outside Tor, and bridges are few.
+If the user has no bridge, use `Reach::automatic()`: the session asks the Tor
+Project for some when nothing else works. To show the user some, call
+`session.fetch_bridges(&Request::new()).await` when they ask for it, not at
+every start: the request is made outside Tor. The program has one list, which
+each call returns for an hour, so to call it again brings no others. These
+bridges are secrets too.
 
 ## Find out more
 

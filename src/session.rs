@@ -1626,18 +1626,26 @@ impl Session {
         self.net().block_on(self.check_bridge(bridge))?
     }
 
-    /// Asks the Tor Project for bridges, once, as `request` says.
+    /// Returns bridges the Tor Project gives, in the order to try them in,
+    /// having asked it once if the program has no fresh list of them.
     ///
-    /// Its service knows what works in which country. None of the bridges has
-    /// been tried: [`Session::check_bridge`] tries one, and
-    /// [`Session::set_reach`] has the session use it. The Tor client is
-    /// neither started nor needed, and nothing is changed or kept.
+    /// The list is the program's: every session of it returns the same one for
+    /// an hour, whatever the `request` says, and so it does if an automatic
+    /// session ([`Reach::automatic`]) has asked by itself meanwhile. A
+    /// request that fails lists nothing, so the next call asks again. The
+    /// list is kept in memory alone.
     ///
-    /// Bridges are few, and the Tor Project gives them to those who cannot do
-    /// without, so ask when the user wants one or nothing else works. It
-    /// gains nothing to ask often: the service gives everyone on the same
-    /// network the same ones for a day or so. An automatic session
-    /// ([`Reach::automatic`]) asks by itself when it has to.
+    /// Bridges are few, a censor who collects them blocks them, and the
+    /// service gives everyone on the same network the same ones for a day or
+    /// so. That is why no call has it asked sooner, and why a program gets
+    /// 10 answers, and one more every five minutes.
+    ///
+    /// None of the bridges has been tried: [`Session::check_bridge`] tries
+    /// one, and [`Session::set_reach`] has the session use it. Those the
+    /// session could not use are left out. There are none if the service
+    /// holds that the country needs no bridge. The Tor client is neither
+    /// started nor needed. Most of the bridges were given to this network
+    /// alone, so don't write them to a log or send them anywhere.
     ///
     /// The request goes outside Tor, over a connection that
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) sets up.
@@ -1649,13 +1657,13 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Fails with [`ErrorKind::NoBridges`], which says why, if there are none
-    /// to return; with [`ErrorKind::InvalidConfig`] if the session cannot
-    /// make such a request; with [`ErrorKind::Stopped`] if the session has
-    /// stopped or stops meanwhile; and with [`ErrorKind::Obsolete`] if the
-    /// Tor network requires what the build lacks. It takes 30 seconds at
-    /// most for each way of asking: every meek bridge given, and openly. The error holds the crate's
-    /// [`Error`].
+    /// Fails with [`ErrorKind::NoBridges`], which says why, if the service
+    /// gave no answer to return; with [`ErrorKind::InvalidConfig`] if the
+    /// session cannot make such a request; with [`ErrorKind::Stopped`] if the
+    /// session has stopped or stops meanwhile; and with
+    /// [`ErrorKind::Obsolete`] if the Tor network requires what the build
+    /// lacks. It takes 30 seconds at most for each way of asking: every meek
+    /// bridge given, and openly. The error holds the crate's [`Error`].
     ///
     /// # Examples
     ///
@@ -1664,11 +1672,9 @@ impl Session {
     /// use underneath::{Reach, Session};
     ///
     /// # async fn find(session: &Session) -> std::io::Result<()> {
-    /// let answer = session.fetch_bridges(&Request::new()).await?;
-    /// for offer in answer.offers() {
-    ///     if session.check_bridge(offer.bridge()).await.is_ok() {
-    ///         let reach = Reach::bridges([offer.bridge().clone()]);
-    ///         return session.set_reach(reach).await;
+    /// for bridge in session.fetch_bridges(&Request::new()).await? {
+    ///     if session.check_bridge(&bridge).await.is_ok() {
+    ///         return session.set_reach(Reach::bridges([bridge])).await;
     ///     }
     /// }
     /// # Ok(())
@@ -1679,11 +1685,11 @@ impl Session {
     pub async fn fetch_bridges(
         &self,
         request: &crate::bridge::Request,
-    ) -> std::io::Result<crate::bridge::Answer> {
+    ) -> std::io::Result<Vec<crate::bridge::Bridge>> {
         self.shared.fetch_bridges(request).await.map_err(Into::into)
     }
 
-    /// Asks the Tor Project for bridges, blocking the current thread, as
+    /// Returns bridges the Tor Project gives, blocking the current thread, as
     /// [`Session::fetch_bridges`] does.
     ///
     /// # Errors
@@ -1695,7 +1701,7 @@ impl Session {
     pub fn blocking_fetch_bridges(
         &self,
         request: &crate::bridge::Request,
-    ) -> std::io::Result<crate::bridge::Answer> {
+    ) -> std::io::Result<Vec<crate::bridge::Bridge>> {
         self.net().block_on(self.fetch_bridges(request))?
     }
 
@@ -3422,7 +3428,6 @@ impl Shared {
         asking: Asking,
         tries: &Tries,
     ) -> Result<Asking, NotStarted> {
-        use crate::bridge::NotFetched;
         let Some(mut request) = reach.request(&self.config) else {
             return Err(NotStarted::Left(Blockage::TorUnreachable));
         };
@@ -3432,26 +3437,36 @@ impl Shared {
         let names = self.config.transport_names();
         let connect = Arc::new(OwnRelays::new(&self.config));
         let went = Arc::clone(&connect.went);
-        let (bridges, more) = match request.ask(&names, connect, tries).await {
-            Ok(answer) => (answer.into_bridges(), true),
-            Err(error) => match error.kind() {
-                // Not reached, it was not asked. A network that wants a login
-                // first looks like that too.
-                ErrorKind::NoBridges(NotFetched::Unreachable) => {
-                    return Err(NotStarted::Left(went.why()));
-                }
-                ErrorKind::NoBridges(NotFetched::NoneForCountry | NotFetched::CountryUnknown) => {
-                    (Vec::new(), true)
-                }
-                _ => (Vec::new(), false),
-            },
+        let asked = request.ask(&names, connect, tries).await;
+        self.hold_on_to(reach, asked, request.is_for_defaults())
+            .map_err(|()| NotStarted::Left(went.why()))
+    }
+
+    /// Holds on to the bridges in what the Tor Project was `asked`, and
+    /// returns what it is still to be asked for. Fails if it was not reached.
+    #[cfg(feature = "fetch-bridges")]
+    fn hold_on_to(
+        &self,
+        reach: &Reach,
+        asked: Result<Vec<crate::bridge::Bridge>, crate::fetch::NotFetched>,
+        defaults: bool,
+    ) -> Result<Asking, ()> {
+        use crate::fetch::NotFetched;
+        let (bridges, more) = match asked {
+            Ok(bridges) => (bridges, true),
+            Err(NotFetched::NoneForCountry | NotFetched::CountryUnknown) => (Vec::new(), true),
+            Err(NotFetched::TooOften | NotFetched::Refused) => (Vec::new(), false),
+            // Not reached, it was not asked. A network that wants a login
+            // first looks like that too.
+            Err(NotFetched::Unreachable) => return Err(()),
         };
         let usable: Vec<_> = bridges
             .into_iter()
             .filter(|bridge| self.takes(reach, bridge))
             .collect();
-        let more = more && usable.is_empty() && !request.is_for_defaults();
-        // Those given before are better than none.
+        let more = more && usable.is_empty() && !defaults;
+        // Those given before are better than none, and what is left where the
+        // program has asked too often.
         if !usable.is_empty() {
             *crate::locked(&self.given) = Some(usable);
         }
@@ -3533,31 +3548,30 @@ impl Shared {
         }
     }
 
-    /// Asks the Tor Project for bridges, as [`Session::fetch_bridges`]
-    /// describes.
+    /// Returns the bridges the program was given, or asks for some, as
+    /// [`Session::fetch_bridges`] describes.
     #[cfg(feature = "fetch-bridges")]
     async fn fetch_bridges(
         &self,
         request: &crate::bridge::Request,
-    ) -> Result<crate::bridge::Answer, Error> {
+    ) -> Result<Vec<crate::bridge::Bridge>, Error> {
         self.may_start()?;
         self.config.check_request(request)?;
         let names = self.config.transport_names();
         let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
-        let tries = Tries::default();
-        let mut asking = std::pin::pin!(request.ask(&names, connect, &tries));
+        let mut asking = std::pin::pin!(request.listed_or_ask(&names, connect));
         loop {
             let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut asking));
             if let Ok(answer) = looked
                 .await
                 .map_err(|error| Error::io(ErrorKind::Failed, error))?
             {
-                let mut answer = answer?;
-                answer.retain(|bridge| {
+                let mut bridges = answer.map_err(|why| Error::new(ErrorKind::NoBridges(why)))?;
+                bridges.retain(|bridge| {
                     crate::net::zone::is_public(bridge.addr().ip())
                         && self.config.check_bridge(bridge).is_ok()
                 });
-                return Ok(answer);
+                return Ok(bridges);
             }
             self.may_start()?;
         }
@@ -4282,6 +4296,27 @@ mod tests {
         let mut starting = session.shared.starting.lock().await;
         starting.finder = Some(finder.patient_for(patience));
         starting.sought = Some(reach);
+    }
+
+    #[cfg(feature = "fetch-bridges")]
+    #[test]
+    fn a_start_goes_on_with_the_bridges_it_has_once_it_may_not_ask() {
+        use crate::fetch::NotFetched;
+        let session = session();
+        let shared = &session.shared;
+        let automatic = Reach::from(Reach::automatic());
+        let given = Some(vec![bridge_at("198.51.100.7:443".parse().unwrap())]);
+        crate::locked(&shared.given).clone_from(&given);
+        for (why, next) in [
+            (NotFetched::TooOften, Ok(Asking::Nothing)),
+            (NotFetched::Refused, Ok(Asking::Nothing)),
+            (NotFetched::NoneForCountry, Ok(Asking::Defaults)),
+            (NotFetched::CountryUnknown, Ok(Asking::Defaults)),
+            (NotFetched::Unreachable, Err(())),
+        ] {
+            assert_eq!(shared.hold_on_to(&automatic, Err(why), false), next);
+            assert_eq!(*crate::locked(&shared.given), given);
+        }
     }
 
     #[cfg(feature = "fetch-bridges")]

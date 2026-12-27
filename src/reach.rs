@@ -26,8 +26,11 @@ use crate::bridge::Bridge;
 /// - **The Tor Project is asked only when nothing else works**: every way
 ///   before it has been tried and failed, on a machine that has a network
 ///   and a clock that is right. It is asked once in a start, and how often to
-///   start is the application's to decide. The bridges it gives are tried a
-///   few at a time until one works, those of the transports built in first.
+///   start is the application's to decide, but a program gets 10 answers, and
+///   one more every five minutes, for all its sessions together. Beyond that,
+///   a start goes on with the bridges it was given before. The bridges are
+///   tried a few at a time until one works, those of the transports built in
+///   first.
 ///   `without_fetching` rules it out, as does a session that refuses the
 ///   lookup of the service's name
 ///   ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)).

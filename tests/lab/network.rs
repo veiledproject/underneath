@@ -406,6 +406,7 @@ impl Network {
         let unneeded = r#"{"settings": [], "country": "se"}"#;
         for (folder, asked, answer) in [
             ("some", "settings", given.as_str()),
+            ("once", "settings", &given),
             ("unneeded", "settings", unneeded),
             ("none", "settings", none),
             ("none", "defaults", &given),

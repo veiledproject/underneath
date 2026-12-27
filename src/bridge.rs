@@ -9,8 +9,8 @@
 //! given as a [`Transport`]. A session given bridges
 //! makes Tor's own connections to them alone.
 //! [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
-//! before it is used, and `Session::fetch_bridges` asks the Tor Project for
-//! some. A [`Relay`] is what
+//! before it is used, and `Session::fetch_bridges` returns some that
+//! the Tor Project gives. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
 //! each connection to a relay.
 
@@ -20,7 +20,7 @@ use std::str::FromStr;
 
 #[cfg(feature = "fetch-bridges")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
-pub use crate::fetch::{Answer, NotFetched, Offer, Request};
+pub use crate::fetch::{NotFetched, Request};
 
 /// A bridge, read from a bridge line in Tor's format.
 ///
