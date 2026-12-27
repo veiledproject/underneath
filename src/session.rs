@@ -110,13 +110,16 @@ pub enum Event {
     ///
     /// Reported to the same observers as [`Event::Starting`].
     StateNotKept,
-    /// The session is connected to the Tor network, and connections through
-    /// it can be made.
+    /// The session has started, and connections through the Tor network can
+    /// be made.
+    ///
+    /// Only an automatic session has always connected by then: another that
+    /// starts from what it kept can be ready before.
     ///
     /// Reported to the same observers as [`Event::Starting`].
     #[non_exhaustive]
     Ready {
-        /// The way it is connected by.
+        /// The way it goes by.
         way: Way,
         /// Whether the client started from what the session kept from its
         /// last run. `false` for a first start, and for a start whose kept
@@ -215,7 +218,7 @@ pub enum Event {
     /// Connections and lookups through Tor wait or fail until
     /// [`Event::Online`] reports that it is back. The session keeps trying on
     /// its own, and an automatic one ([`Reach::automatic`]) goes another way
-    /// after three minutes. Only reported once the session has connected, and
+    /// after three minutes. Only reported once the session has started, and
     /// to the session's observer alone.
     #[non_exhaustive]
     Offline {
@@ -1372,8 +1375,7 @@ impl Session {
         self.net().blocking_start()
     }
 
-    /// Returns whether the session has connected to the Tor network and has
-    /// not stopped since.
+    /// Returns whether the session has started and has not stopped since.
     ///
     /// It stays true while the session is offline: it keeps trying on its
     /// own, and [`Event::Offline`] and [`Event::Online`] report how it
@@ -1382,7 +1384,7 @@ impl Session {
         self.shared.started().is_some()
     }
 
-    /// Returns the way by which the session is connected to the Tor network,
+    /// Returns the way by which the session reaches the Tor network,
     /// or `None` if [`Session::is_started`] is false.
     pub fn way(&self) -> Option<Way> {
         self.shared.started().map(|client| client.way)
@@ -1394,12 +1396,12 @@ impl Session {
     /// Before the session has started, this decides how it will. A start under
     /// way goes over to `reach`, and this returns at once: the call that
     /// starts the session says how it went. A session that has started stays
-    /// as it is if `reach` allows the way it uses, with the same bridges if it
-    /// goes by those. Otherwise its Tor client is ended and another started,
+    /// as it is if `reach` allows the way it uses, with the same bridges in the
+    /// same order if it goes by those. Otherwise its Tor client is ended and another started,
     /// by the ways of `reach` alone:
     ///
     /// - No connection the way before used is left. Every stream through Tor
-    ///   ends, and what waits on one fails, most of it with
+    ///   ends with an error, and what was waiting fails, most of it with
     ///   [`ErrorKind::WayChanged`]. Connections made meanwhile wait for the
     ///   new way.
     /// - Listeners on onion addresses go on, with their keys, clients and
@@ -5174,6 +5176,7 @@ mod tests {
         session.close().unwrap();
     }
 
+    #[cfg(feature = "webtunnel")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_start_says_that_a_bridges_server_was_not_found() {
         let bridge = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 \

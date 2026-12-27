@@ -63,7 +63,7 @@ impl UnixDatagram {
     ///
     /// # Errors
     ///
-    /// Returns any error from the system.
+    /// Returns any error from the system, and fails outside a tokio runtime.
     pub fn pair() -> std::io::Result<(UnixDatagram, UnixDatagram)> {
         let (one, two) = crate::direct::unix_datagram_pair()?;
         Ok((
@@ -84,7 +84,7 @@ impl UnixDatagram {
     ///
     /// # Errors
     ///
-    /// Returns any error from the system.
+    /// Returns any error from the system, and fails outside a tokio runtime.
     pub fn unbound(net: &Net) -> std::io::Result<UnixDatagram> {
         Ok(Self::of(net, crate::direct::unix_datagram_unbound()?))
     }

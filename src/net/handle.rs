@@ -228,7 +228,8 @@ impl Net {
     /// the session admits. On a session given a
     /// [`Transport`](crate::bridge::Transport), whose program is itself an
     /// exposure, the handle reaches nothing at all, because Tor would go
-    /// through that program.
+    /// through that program. Nor does it on a private Tor network, whose
+    /// relays may be on this machine or its network.
     ///
     /// As with [`Net::refusing`], this binds code given only this handle,
     /// and does not apply to the session. Use

@@ -265,13 +265,13 @@ network.
 
 ## Networks that block Tor
 
-Ask the user for a bridge line, and give it to
-`Config::bridge(line.parse()?)`. A plain line and one that begins with
-`obfs4`, `webtunnel` or `meek_lite` need nothing else: all three are built
-in. For a webtunnel or meek line, the library looks up the bridge's own web
-server, which is part of reaching Tor, and it does the same for the Tor
-Project's service when bridges are fetched. It looks up no other name outside
-Tor. `Config::bridge_lookup` says who answers:
+Ask the user for a bridge line, and give it to `Config::bridge(line.parse()?)`.
+A plain line and one that begins with `obfs4`, `webtunnel` or `meek_lite` need
+nothing else: all three are built in. For a webtunnel or meek line that has a
+placeholder for its address, the library looks up the bridge's own web server,
+which is part of reaching Tor, and it does the same for the Tor Project's
+service when bridges are fetched. It looks up no other name outside Tor.
+`Config::bridge_lookup` says who answers:
 
 | `bridge::Lookup` | Use it |
 |---|---|

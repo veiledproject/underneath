@@ -26,8 +26,8 @@ use crate::bridge::Bridge;
 ///
 /// A way the session does not have is passed over. An automatic session that
 /// keeps its state ([`Keep`](crate::Keep)) begins with the way that worked
-/// last, if it is given the same bridges as then, and goes on in the order of
-/// the table.
+/// last, if it is given the same bridges in the same order as then, and goes
+/// on in the order of the table.
 ///
 /// # How a start goes
 ///
@@ -38,23 +38,25 @@ use crate::bridge::Bridge;
 /// | The machine's clock proves wrong | Tries the other ways, but asks for no bridges |
 /// | A bridge the Tor Project gave answers, and no connection to Tor comes of it | Goes on by the next of them that works, on the same way |
 /// | No way is left | Ends the start, and the connection it was made for, with [`ErrorKind::TorUnreachable`](crate::ErrorKind::TorUnreachable). The next call begins again with the first way |
-/// | The start is cut short, as by a timeout around it | Goes on with the same way at the next call. Give each at least ten seconds: shorter ones, made far apart, never get beyond the first way |
+/// | The start is cut short, as by a timeout around it | Goes on with the same way at the next call. Give each at least ten seconds: shorter ones, made far apart, never get beyond the first way. If bridges were being fetched and the next call comes five minutes later or more, it begins with the first way |
 /// | The way in use fails in a running session | Tries it on, and reports [`Event::Offline`](crate::Event::Offline). An automatic session with another way, or another of the bridges the Tor Project gave, leaves it after three minutes, unless the machine has no network, and goes on as after [`Session::set_reach`](crate::Session::set_reach) |
 ///
 /// # When the Tor Project is asked for bridges
 ///
-/// Only by an automatic session, once in a start, when every way before has
-/// been tried and failed, and once more for its defaults if it has nothing for
-/// the country. The bridges it gives are tried a few at a time until
-/// one works, those of the transports built in first. A program gets 10
+/// When the application calls `Session::fetch_bridges`, and by an automatic
+/// session: once in a start, when every way before has been tried and failed,
+/// and once more for its defaults if it has nothing for the country. The
+/// bridges it gives are tried a few at a time until one works, in the order
+/// `Session::fetch_bridges` returns them in. A program gets 10
 /// answers, and one more every five minutes, for all its sessions together:
 /// beyond that, a start goes on with the bridges it was given before.
 ///
-/// It is never asked with `without_fetching`, without the feature
-/// `fetch-bridges`, which is on by default, or by a session that refuses the
-/// lookup of the service's name
-/// ([`Lookup::refused`](crate::bridge::Lookup::refused))
-/// and has no address for it.
+/// A start never asks it with `without_fetching`, or without the feature
+/// `fetch-bridges`, which is on by default. Nor does a session that refuses
+/// the lookup of the service's name
+/// ([`Lookup::refused`](crate::bridge::Lookup::refused)), unless it has the
+/// address of the service, or a meek bridge to ask through that needs no
+/// lookup.
 ///
 /// # When the session is ready
 ///
@@ -135,7 +137,8 @@ impl Reach {
     /// Reaches the Tor network through `bridges` alone. If none of them
     /// works, neither does the session: nothing else is tried.
     ///
-    /// With no bridges, [`Session::new`](crate::Session::new) fails.
+    /// With no bridges, or more than 256, [`Session::new`](crate::Session::new)
+    /// fails.
     #[must_use]
     pub fn bridges(bridges: impl IntoIterator<Item = Bridge>) -> Self {
         let mut reach = Self::new(Mode::Bridges);
@@ -269,10 +272,13 @@ pub struct Automatic(Reach);
 impl Automatic {
     /// Tries `bridges`, along with those given before, ahead of the relays.
     ///
-    /// The one exception is a session that keeps its state, was given the
-    /// same bridges and last reached the Tor network by the relays: it
-    /// begins with those. [`never_direct`](Automatic::never_direct) rules
-    /// them out.
+    /// The exception is a session that keeps its state and was given the same
+    /// bridges in the same order: it begins with the way that worked last,
+    /// which can be the relays, or bridges the Tor Project gave.
+    /// [`never_direct`](Automatic::never_direct) rules out the relays.
+    ///
+    /// [`Session::new`](crate::Session::new) fails with more than 256 bridges
+    /// in all.
     #[must_use]
     pub fn prefer(mut self, bridges: impl IntoIterator<Item = Bridge>) -> Self {
         self.0.add(bridges);

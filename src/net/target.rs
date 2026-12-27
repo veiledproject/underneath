@@ -94,6 +94,9 @@ pub(crate) fn host_name(host: &str) -> std::io::Result<&str> {
 /// crate implements it, so no address can reach it from a resolver.
 /// [`lookup_host`](super::lookup_host) gives the addresses it names.
 ///
+/// A slice of more than 1024 addresses is refused with
+/// `io::ErrorKind::InvalidInput`.
+///
 /// Errors for malformed input match the standard trait's (a missing or
 /// invalid port is `io::ErrorKind::InvalidInput`), and addresses come in the
 /// same order.

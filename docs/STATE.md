@@ -93,7 +93,9 @@ when no folder is known for the state or its parent cannot be created,
 when the folder is not private to the user, and when it cannot be locked
 (on a file system without locks, for example). A machine that nothing
 identifies is no reason: the key is then derived without it
-([The key](#the-key)).
+([The key](#the-key)). A session that found a kept state it could not read
+reports the same event once its client has started, and seals nothing over
+that state.
 
 On Windows the permissions are not read, since safe code cannot read
 them: the folder and the file inherit those of the folder they are
@@ -135,8 +137,9 @@ folder can read them without the key:
 
 ### When it is read and written
 
-- **When the client starts**, the first time a session needs it, the file
-  is read, opened and unpacked into the session's working folder, where
+- **When the client starts**, the first time a session needs it, and for a
+  client that follows a change of way in a new working folder, the file is
+  read, opened and unpacked into the session's working folder, where
   the Tor client looks for each file. It is read with the folder held (see
   below), so no other run can replace it while it is half read.
   - A file that is read but cannot be unsealed, or holds anything other
@@ -150,8 +153,10 @@ folder can read them without the key:
     nothing about what it holds. It is never discarded or sealed over by this run, even once a
     start from nothing works: the run keeps nothing, and the session
     reports `Event::StateNotKept` once the client has started.
-  - If the Tor client cannot start with a state that opened, the working
-    folder is emptied and it starts once more from nothing.
+  - If the Tor client itself fails to start with a state that opened, the
+    working folder is emptied and it starts once more from nothing. A way
+    that is left because it leads nowhere is no such failure: the state is
+    kept, and the next way starts from it.
   - Either way, the state is discarded only once a start from nothing has
     succeeded, which shows the state was what failed, and
     `Event::StateDiscarded` reports it. If that start fails too, the state
@@ -160,25 +165,29 @@ folder can read them without the key:
     block one start could force new guards to be chosen. The same applies
     if that start is cut short. A network that is blocked for the first
     of the two starts and open for the second still costs the state.
-- **While the client runs**, without any call: about a minute after the
-  client can build circuits, once the Tor client has written its guards; a
-  minute and a half after each consensus the Tor client accepts, once the
-  microdescriptors it lists have arrived; and whenever the guards change,
-  checked every ten minutes. What would be sealed is compared with what
-  was sealed last, and nothing is written if it has not changed. A seal
-  that fails keeps the previous one and is retried at the next of these
-  moments. Nothing is sealed, while the client runs or when the session
-  ends, if the state found at startup failed and no start from nothing has
-  yet succeeded: until one has, nothing shows that the kept state was at
-  fault, so it is not overwritten. A process that runs for weeks and is
-  killed starts warm, losing at most the minutes since the last change,
-  and its state belongs to the week it was last sealed in, not the week it
-  started in.
+- **While the client runs**, without any call: about a minute after the client
+  can build circuits, once the Tor client has written its guards; a minute and a
+  half after each consensus the Tor client accepts, once the microdescriptors it
+  lists have arrived; and whenever the guards change, checked every ten minutes.
+  It is also sealed as soon as the Tor Project has given an automatic session
+  bridges, before one of them has worked; when a client is left for another way
+  and its folder cannot serve the next; and when the network turns out to
+  require what the build lacks. What would be sealed is compared with what was
+  sealed last, and nothing is written if it has not changed. A seal that fails
+  keeps the previous one and is retried at the next of these moments. Nothing is
+  sealed, while the client runs or when the session ends, if the state found at
+  startup failed and no start from nothing has yet succeeded: until one has,
+  nothing shows that the kept state was at fault, so it is not overwritten. A
+  process that runs for weeks and is killed starts warm, losing at most the
+  minutes since the last change, and its state belongs to the week it was last
+  sealed in, not the week it started in.
 - **When the session ends**, the state is sealed once more, as while the
   client ran, and then the working folder is removed. `Session::stop` and
   `Session::close` end the client's tasks immediately, wherever they are
   waiting, so the client has stopped before the last seal; the guards are
-  then those the Tor client last wrote, at most a minute old.
+  then those the Tor client last wrote, at most a minute old. If a task has
+  not stopped within half a second, nothing more is sealed, the last seal is
+  kept, and `Session::close` fails.
 - **How a state is written**: what is worth keeping (see below) is pruned,
   packed and sealed, then written to a new file in the same folder, named
   `.tor-state-` followed by sixteen random hexadecimal digits taken from
@@ -453,7 +462,8 @@ of sixteen hexadecimal digits beside a lock file of that name followed
 by `.lock`, which is an empty regular file that can be locked, or with
 no lock beside it at all, as after a cleaner of temporary files removed
 it); it must hold nothing but the folders the Tor client is given,
-`cache`, `state` and `admitted`; and no run may hold its lock or the
+`cache`, `state` and `admitted`, and the crate's own files `way` and
+`given`; and no run may hold its lock or the
 folder's own lock. Anything else is left as it is.
 
 For a state no one can read, use full-disk encryption, or keep nothing
@@ -523,7 +533,7 @@ cold start.
 |------|----------|------|
 | `dir.sqlite3` | Directory database, see below | Pruned, then stored as a compact copy |
 | `dir_blobs/` | Consensus documents, one file each | Only the kept consensus's file is stored |
-| `state/guards.json` | Guard set. The Tor client randomises its dates by about 12 days. | Stored unchanged |
+| `state/guards.json` | Guard set. The Tor client randomises its dates by about 12 days. Before a client starts with bridges, the crate removes those now given at another address or by another transport than before, and changes nothing else. | Stored as it is |
 | `state/vanguards.json` | Vanguard sets, for onion services. Written because the crate builds the Tor client's `vanguards` feature. | Stored unchanged |
 | `way` | Written by the crate in an automatic session: a byte for the way that worked, and the SHA-256 digest of the bridges given. | Stored unchanged |
 | `given` | Written by the crate in an automatic session that the Tor Project has given bridges: their lines, in the order to try them in. They are kept even if the session never reached Tor, and are tried before the Tor Project is asked again. | Stored unchanged |
@@ -536,9 +546,10 @@ crate makes when an onion address is kept from being published, from
 which the Tor client reads the clients it admits: none. It is not
 stored.
 
-The paths are as the Tor client names them, under its cache folder and its
-state folder. In the working folder those two are `cache/` and `state/`,
-so the guard set is at `state/state/guards.json`.
+The paths are as the Tor client names them, under its cache folder and its state
+folder; `way` and `given` are in the working folder itself. In the working
+folder those two are `cache/` and `state/`, so the guard set is at
+`state/state/guards.json`.
 
 Storing works from an allowlist: only the files listed above as stored are
 packed. Anything else, including files a future release of the client
@@ -627,7 +638,7 @@ two minutes of their own, however long any pause between them.
 
 After this, the stored directory reveals one time: the `valid_after` hour
 of the consensus in use at the last run. The guard and vanguard sets,
-stored unchanged beside it, carry the dates the Tor client keeps for each
+stored beside it, carry the dates the Tor client keeps for each
 guard, which it randomises.
 
 ## Tests

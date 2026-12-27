@@ -150,20 +150,20 @@ its own keys out. If the secret is lost, what was kept for it cannot be
 opened again. The identity and the application's name alone then make
 the key, so the same two open the kept onion keys anywhere, and the Tor
 state until it expires. Either identity goes into the key through HKDF
-with the application's name and the week, and is never kept or shown.
+with the application's name and, for the Tor state alone, the week, and is
+never kept or shown.
 
-A host that gives the application a folder for its working files, such
-as iOS's `tmp` or Android's `getCacheDir()`, names it with
-`Config::working_folder`; the session's working folder is then made
-there, and the working folders of runs that ended without removing
-theirs are looked for there alone. The folder must exist already, and on
-Windows its permissions are the application's to choose, since the
-working folder inherits them. A host that forbids starting programs, such as the App Sandbox on
-macOS, wants `Config::sandboxed()`: the machine is then identified only
-through the system's own interfaces and files, and a `Transport`, which
-is a program, is a mistake in the configuration. obfs4, webtunnel and
-meek, which are built in, work there. On iOS
-every session is sandboxed.
+A host that gives the application a folder for its working files, such as iOS's
+`tmp` or Android's `getCacheDir()`, names it with `Config::working_folder`; the
+session's working folder is then made there, and the working folders of runs
+that ended without removing theirs are looked for there alone. The folder must
+exist already, and on Windows its permissions are the application's to choose,
+since the working folder inherits them. A host that forbids starting programs,
+such as the App Sandbox on macOS, wants `Config::sandboxed()`: the machine is
+then identified only through the system's own interfaces and files, and a
+`Transport`, which is a program, is a mistake in the configuration. obfs4,
+webtunnel and meek, which are built in, work there. On iOS and Apple's systems
+like it, every session is sandboxed.
 
 ### With a coding agent
 
@@ -228,7 +228,9 @@ handle first, so nothing starts Tor or reaches the network without the
 application asking for it. Where Tor cannot do what a call asks, it fails
 with `io::ErrorKind::Unsupported`, documented where it occurs. A few
 methods that only Tor needs are added, each listed under "Additions" in
-its type's documentation.
+its type's documentation. Inputs have limits, documented where they apply:
+a slice of more than 1024 addresses, for example, fails with
+`io::ErrorKind::InvalidInput`.
 
 ### Compatibility
 
@@ -483,7 +485,8 @@ transports, and, behind a feature, `private_network`. Behind these types:
   shutting down both directions ends the stream at once, for every handle
   on it. It can be made non-blocking, as can a listener on an onion
   address: reads, writes, peeks, flushes and accepts then return
-  `io::ErrorKind::WouldBlock` at once.
+  `io::ErrorKind::WouldBlock` at once. `shutdown` still waits for what was
+  written to be sent, within the write timeout.
 
 - **A stream through Tor sends data as it is written**, without a flush,
   and data written before the stream is dropped is still sent, for up to
@@ -527,11 +530,12 @@ reads it, with no setup. It is read again only when it has changed.
 `Config::hosts_file(path)` reads a different file instead, and
 `Config::without_hosts_file()` reads none.
 
-- If the hosts file exists but cannot be read, connections and lookups by
-  name fail, so no name it might list is sent to an exit relay. A file
-  that does not exist lists nothing.
+- If the hosts file exists but cannot be read, connections to and lookups of a
+  name fail, unless `localhost` or the address book answers it, so no name it
+  might list is sent to an exit relay. A file that does not exist lists nothing.
 - Anything that is not a regular file, such as a FIFO or a device, cannot
-  be read, and neither can a file larger than 64 MiB.
+  be read, and neither can a file larger than 64 MiB, or one that lists more
+  than 1,048,576 names.
 - A name the file lists only with an address that cannot be parsed, such
   as one with a zone (`fe80::1%eth0`), fails with
   `io::ErrorKind::InvalidData`. It is not sent to Tor: it is listed, so it
@@ -570,7 +574,7 @@ build a path through the Tor network, and the destination was never
 asked; `ErrorKind::OnionNotFound` and `ErrorKind::OnionNoAnswer` mean an
 onion service was not published, or was published and did not answer.
 Reading or writing a stream through Tor can fail with `Reset`, `Closed`,
-`TimedOut` or `Failed`.
+`TimedOut` or `Failed`. The documentation of `ErrorKind` lists every kind.
 
 ```rust,no_run
 use underneath::net::TcpStream;
@@ -693,9 +697,11 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   methods and those of `local`, such as `local::set_keepalive_probes`.
 
   `local::bind_to_interface` binds the socket to an interface by its
-  index, which `local::interface_index` finds from the interface's name
-  without opening a socket, on Linux, Android and Apple's systems, and `local::set_mark`
-  marks its packets for the system's routing rules, on Linux and Android.
+  index, on Linux, Android and Apple's systems. `local::interface_index`
+  finds the index from the interface's name without opening a socket, on
+  Linux, Windows, Apple's systems and the BSDs, but not on Android.
+  `local::set_mark` marks the socket's packets for the system's routing
+  rules, on Linux and Android.
   An application that installs routes through networks of its own uses
   them to keep Tor's connections on the machine's uplink. The function is
   called as each connection is made, so it can read the current uplink
@@ -750,8 +756,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   it, even if another handle has started it: on a session given a
   transport's program, that program and the loopback address it is
   reached on; on a session with a bridge at a private address, that
-  address. Every call that needs Tor then fails with the refusal, because
-  Tor itself would go that way.
+  address; and on a private Tor network always, for a handle that refuses
+  loopback or the local network. Every call that needs Tor then fails with
+  the refusal, because Tor itself would go that way.
 
 - **Circuit control per handle**, all optional: `net.isolated(isolation)`
   keeps a task's streams and lookups on circuits for its own key instead
@@ -761,14 +768,16 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   its own, at the cost of building one each time.
   `net.with_ip_version(IpVersion::V6)` makes its lookups return only IPv6
   addresses, dropping any other answer, and its connections by name go
-  to an exit relay that reaches IPv6 and ask it for IPv6 alone; a name
-  left with none fails as a name with no addresses does. An address
+  to an exit relay that reaches IPv6 and ask it for IPv6 alone. For a name
+  left with none, a connection and `lookup_host` fail as for a name with no
+  addresses, and `names::lookup` returns an empty list. An address
   written as such is returned as it is. `net.exit_allowing(&ports)`, with
   `net.sharing_exit()` for the later connections, keeps a server's later
   connections on the same exit, for protocols that open connections on
   ports the server announces later. Only connections to an address use
   it: connections to a name take their own path, and without such an
-  exit a connection takes the path it otherwise would.
+  exit a connection takes the path it otherwise would. More than 64 ports
+  are refused.
   `stream.connect_beside(address)` opens a second connection on exactly
   the path an existing stream was opened on, through its exit, and fails
   with `ExitRefused` if that exit refuses the port rather than choosing
@@ -845,7 +854,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   - A connection or lookup through Tor in progress when the client ends,
     and every later call that needs the client, fails with
     `ErrorKind::Stopped` (`io::ErrorKind::NotConnected`), or with
-    `ErrorKind::Obsolete` if the network was the reason. So do an
+    `ErrorKind::Obsolete` if the network was the reason, or
+    `ErrorKind::TorUnreachable` if the client ended for another. So do an
     `accept` on an onion address and a wait in `reachable`; for a
     listener these errors are final.
   - `stop` also ends a start in progress, whose call fails with
@@ -878,7 +888,7 @@ Some applications need more than that:
 
 | Application | Also |
 |---|---|
-| A phone app, or a sandboxed one | Only the transports built in work. Set `Config::state_folder` and `Config::identity`, so that the way that worked and the bridges are kept |
+| A phone app, or a sandboxed one | On iOS and in a sandboxed session, only the transports built in work. Set `Config::state_folder` and `Config::identity`, so that the way that worked and the bridges are kept |
 | One whose users may be at risk | Ask them before the first start, and use `Reach::bridges` or `never_direct`: a failed try of the relays shows whoever watches the network that the user reached for Tor, and so does an open request for bridges |
 | One that takes the machine's traffic into a tunnel | `Config::on_relay_socket`, to keep Tor's connections out of the tunnel, and `Config::bridge_lookup` with `Lookup::by`, to keep the lookups that reaching Tor takes out of it |
 
@@ -914,12 +924,13 @@ fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
 | The relays | `Way::Relays` | The relays the network lists, without a bridge | |
 | The bridges | `Way::Bridges` | The bridges given. They count as one way: the Tor client goes from one to another by itself | |
 | Kept | `Way::Kept` | Bridges the Tor Project gave earlier, in this run or in the state of one before | If there are none the session can use, with `without_fetching`, or without the feature `fetch-bridges` |
-| Fetched | `Way::Fetched` | Bridges the Tor Project is asked for now | With `without_fetching`; without the feature `fetch-bridges`; with `never_direct`, unless `fetch_with` gives a meek bridge to ask through; if the session refuses the lookup of the service's name and has no address for it; or if the clock proved wrong |
+| Fetched | `Way::Fetched` | Bridges the Tor Project is asked for now | With `without_fetching`; without the feature `fetch-bridges`; with `never_direct`, unless `fetch_with` gives a meek bridge to ask through; if the session refuses the lookup of the service's name and has no address for it; or if the clock proved wrong. A meek bridge of `fetch_with` that needs no lookup serves in place of that address |
 
 An automatic session that keeps its state begins with the way that worked last,
-if it is given the same bridges as then, and tries the others in the order of
-the table. With `never_direct`, bridges without a transport are left out of
-those kept and fetched, since a connection to one can be recognized as Tor's.
+if it is given the same bridges in the same order as then, and tries the others
+in the order of the table. With `never_direct`, bridges without a transport are
+left out of those kept and fetched, since a connection to one can be recognized
+as Tor's.
 
 ### How a start goes
 
@@ -930,7 +941,7 @@ those kept and fetched, since a connection to one can be recognized as Tor's.
 | The machine has no network | Ends the start: every way needs one |
 | The machine's clock proves wrong | Tries the other ways, but asks for no bridges, since none helps |
 | No way is left | Ends the start with `ErrorKind::TorUnreachable`, and with it the connection it was made for |
-| The application cuts the start short, as with a timeout | Goes on with the same way at the next call. Give each call at least ten seconds: shorter ones, made far apart, never get beyond the first way |
+| The application cuts the start short, as with a timeout | Goes on with the same way at the next call. Give each call at least ten seconds: shorter ones, made far apart, never get beyond the first way. If bridges were being fetched and the next call comes five minutes later or more, it begins with the first way |
 
 The session does not start again by itself: the next call does, from the first
 way. A session that had started and lost its way does so by itself, if it listens
@@ -944,12 +955,18 @@ next one of them that works is used. The way is left once none does.
 |---|---|
 | A way that gets nowhere | 30 seconds |
 | A way in all | 5 minutes, and for kept and fetched bridges 5 more, to find those that work |
-| A fetched or kept bridge that is tried in a start | 20 seconds, or 40 through a program |
+| A fetched or kept bridge that is tried in a start | 20 seconds, or 40 if its transport is not built in |
 | A request for bridges | 30 seconds for each meek bridge to ask through, and 30 openly |
 | `Session::check_bridge` | 45 seconds |
 | The lookup of a bridge's server | 8 seconds |
-| A running session without traffic, before `Event::Offline` | 30 seconds |
-| The same, before an automatic session goes another way | 3 minutes |
+
+A running session looks every ten seconds whether its connections bring
+anything. One that is idle makes none, and is never taken for one that fails:
+
+| Connections are tried and bring nothing | What the session does |
+|---|---|
+| For 30 seconds | Reports `Event::Offline` |
+| For three minutes | Goes another way, if it is automatic and has one |
 
 These events report how it goes:
 
@@ -976,7 +993,7 @@ What to show the user:
 |---|---|---|
 | `NoNetwork` | The machine has no network | Connect it to one |
 | `Filtered` | Connections are made and fail as they start: the network seems to block Tor | Bridges. Check the clock too: a wrong one often shows as this at first |
-| `TorUnreachable` | No connection is made, or the way is too slow | Bridges, or another network |
+| `TorUnreachable` | No connection is made, the way is too slow, or none of the bridges the Tor Project gave works | Bridges, or another network |
 | `ClockSkewed` | The machine's clock is too far off | Set the clock |
 | `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
 | `ServerNotFound` | The name of a bridge's server could not be looked up | The resolver, if it is the application's; or the address, with `Bridge::with_addr` |
@@ -990,9 +1007,13 @@ a bridge.
 |---|---|
 | The session has not started | Nothing yet: its start will go by the new `Reach` |
 | A start is under way | It goes over to the new `Reach`, and the call returns at once: the call that starts the session says how it went |
-| The way in use is among those allowed, with the same bridges if it goes by those given | Nothing changes, and the call returns at once |
+| The way in use is among those allowed, with the same bridges in the same order if it goes by those given | Nothing changes, and the call returns at once |
+| The session cannot use the new `Reach`, such as one without a way | The call fails with `ErrorKind::InvalidConfig`, and nothing changes |
 | It is not | The Tor client ends, and another starts by a way that is allowed. The call returns once it has started, or fails as `Session::start` does. The change goes on if the call is cut short |
 | The way in use has carried nothing for three minutes while connections were tried | An automatic session goes by itself to another way, or to another of the bridges the Tor Project gave, unless the machine has no network. Any other goes on with the way it has |
+
+Code that is not asynchronous calls `Session::blocking_set_reach`, and in the
+same way `blocking_check_bridge` and `blocking_fetch_bridges`.
 
 What becomes of what the session has open:
 
@@ -1000,7 +1021,7 @@ What becomes of what the session has open:
 |---|---|
 | The session, its handles, keys and settings | They stay |
 | Connections through Tor | They end with an error, never as if the other end had finished. Only an end that had arrived before the change is still read as one |
-| Calls that were waiting | They fail with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`): make them again |
+| Calls that were waiting | They fail, most of them with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`): make them again |
 | Listeners on onion addresses | They go on accepting, without the clients they had. The address answers once it is published again: `Event::Unreachable`, then `Event::Reachable` |
 | Direct connections | They are not affected |
 
@@ -1079,7 +1100,9 @@ fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
 | The name the connection shows | None | The `servername`, or else that of the `url` | The `front`, or else that of the `url` |
 | Use it | Where the network lets unknown protocols through | Where only the web gets through | Where nothing else works: it is slow, and its operator pays for each byte |
 
-A line that lacks what it must have fails in `Session::new`.
+A line that lacks what it must have fails in `Session::new`, as does one whose
+parameters are longer than 510 bytes together, for a transport built in. A
+session takes up to 256 bridges and 16 transports.
 
 #### Looking up a bridge's server
 
@@ -1140,7 +1163,8 @@ false, and for a server on the local network, which no lookup leads to.
 `Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)` serves
 the bridges whose lines name `snowflake`. The Tor client starts the program, by
 that absolute path, when such a bridge is needed. A program given for a
-transport that is built in is used in its place.
+transport that is built in is used in its place. `Transport::arg` and
+`Transport::args` add to its command line.
 
 | The program must | Or else |
 |---|---|
@@ -1200,12 +1224,12 @@ answered is not counted, so an application can try again on a network that
 blocks the service. List and allowance are in memory alone. A service of the
 application's own, on a private network, has no allowance.
 
-The bridges come in the order to try them in: the transports built in first, and
-one of each of the service's lists in turn. An automatic session tries up to
-four at a time until one works. Those the session could not use are left out,
-as is a line without a fingerprint, which the service gives for a meek bridge in
-some countries. Most of the bridges were given to this network alone: don't
-write them to a log or send them anywhere.
+The bridges come in the order to try them in: one of each of the service's lists
+in turn, and in each round those whose transport is built in first. An automatic
+session tries up to four at a time until one works. Those the session could not
+use are left out, as is a line without a fingerprint, which the service gives
+for a meek bridge in some countries. Most of the bridges were given to this
+network alone: don't write them to a log or send them anywhere.
 
 A `bridge::Request` says what to ask, in `fetch_bridges` and in
 `Automatic::fetch_with`:
@@ -1650,7 +1674,7 @@ Underneath:
 
   | What | Kept by the session | For the application to store |
   |---|---|---|
-  | The guards, and a directory reduced to one consensus and the descriptors it lists, with those that a newer consensus the client was still fetching also lists | Yes | |
+  | The guards and the vanguards, and a directory reduced to one consensus and the descriptors it lists, with those that a newer consensus the client was still fetching also lists | Yes | |
   | The way that worked last | By an automatic session | |
   | The bridges the Tor Project gave an automatic session | Yes, until `purge`, even if none has worked. `without_fetching` leaves them unused | |
   | Bridges that `fetch_bridges` returned | No: in memory, for the program's list | Those the user takes, by `Bridge::line`, as a secret |
@@ -1662,11 +1686,13 @@ Underneath:
   client adds is not kept at all until it has been reviewed, nor is one
   with a trigger or a view, which the client's has none of. An
   application that keeps onion keys has them in a second file beside it,
-  sealed the same way.
+  sealed in the same way under a key that does not depend on the week, so
+  they never expire.
 
 - **That file reveals as little as possible.** Its contents are sealed,
   its size is padded to a multiple of 64 KiB, and the dates a program can
-  set (last access and modification, of the file and of its folder) are
+  set (last access and modification, and on Windows creation, of the file and
+  of its folder) are
   set to the start of 2001. Only one hour is left in the directory inside:
   that of the consensus last used. It is sealed under a key derived from
   the user, the machine and the week, so a copy of the file alone opens
@@ -1683,12 +1709,12 @@ Underneath:
 - **Nothing is kept at all if the application asks** (`Keep::Nothing`),
   and `purge` wipes what was kept.
 
-The sealing is ChaCha20-Poly1305 under a key derived from the
-application, the user, the machine and the week. It is obfuscation with
-expiry, not secrecy from someone who can read the user's files: every
-input to the key can be read or guessed by any account on the machine.
-An identity the application gives, kept as a secret in the platform's
-key store, makes it secrecy from anyone without that secret.
+The sealing is ChaCha20-Poly1305 under a key derived from the application, the
+user, the machine and, for the Tor state, the week. It is obfuscation, with
+expiry for that state, not secrecy from someone who can read the user's files:
+every input to the key can be read or guessed by any account on the machine. An
+identity the application gives, kept as a secret in the platform's key store,
+makes it secrecy from anyone without that secret.
 
 A state that cannot be used means a fresh start. It is discarded once
 that start has succeeded, which `Event::StateDiscarded` reports. Until
@@ -1704,7 +1730,8 @@ A session asked to keep its state that cannot do so on this run (with no
 folder for it, or a folder that is not private to the user or cannot be
 locked) reports `Event::StateNotKept` and reads, writes and wipes
 nothing. A machine that nothing identifies is no such reason: the key is
-then derived without it.
+then derived without it. A session that finds a kept state it cannot read
+reports the same once its client has started, and seals nothing over it.
 [STATE.md](STATE.md) describes what is kept, where, in what
 format, and why.
 
@@ -1715,8 +1742,8 @@ What remains:
 - The dates the system sets itself, which no program can change. The time
   of the last metadata change of the file and of its folder shows, to the
   second, when a session last started from the state or sealed it, to
-  anyone who can list the folder. So does the file's creation time, on
-  file systems that record one. The modification time of the user's cache
+  anyone who can list the folder. On Unix, so does the file's creation time,
+  on file systems that record one. The modification time of the user's cache
   folder shows when the state's folder was last created or removed.
 - To someone who can read the user's files and derive the key: the week
   the file was written, that one hour, the guards with the dates the
@@ -1785,33 +1812,33 @@ dependency, with all features enabled, and to every value a dependency
 records for the `metrics` crate, which an application's recorder would
 receive.
 
-A lab repeats this on a private Tor network, for what the live network
-cannot show the same way to everyone. In a container with no other
-network, the distribution's C Tor runs three directory authorities,
-five exit relays and a bridge with an obfs4 port and the Tor Project's
-webtunnel and meek servers behind a web server, alongside a destination for
-the exits, a stand-in for the service that gives bridges, a resolver that
-gives the exits the destination's name and one that gives the
-system the web server's, each on its own address on the loopback
-interface. Each scenario is traced as in the proof, with the lab's
-relays as the Tor network: a stream through an exit, a name looked up
-only by the exit, a bridge as the only relay connected to, an obfs4
-bridge reached by the transport built in and through obfs4proxy, a
-webtunnel bridge reached by the transport built in, by its address and
-by the name of its server, which is then the only name the system is
-asked for, a meek bridge reached in the same way, bridges fetched on demand,
-by a session whose other ways all fail, and through meek, a bridge
-behind dnstt, whose client runs beside the session, one through
-snowflake's own client and a volunteer, a session that goes from a bridge that is down to the
-relays, one that connects to nothing but the bridge it prefers and one
-that rules the relays out and connects to none, bridges that are tried
-and fail at each stage, onion services with their defences and with
-proof of work, an onion address whose clients are replaced while a
-client holds a stream open, and one kept from being published and
-published again while a client holds a stream open. It needs only
-Docker, and no network once its image is built and its dependencies
-are fetched. It cannot test a network that requires what the build
-lacks, since C Tor's authorities require only what C Tor is built to
+A lab repeats this on a private Tor network, for what the live network cannot
+show the same way to everyone. In a container with no other network, the
+distribution's C Tor runs three directory authorities, five exit relays and a
+bridge with an obfs4 port and the Tor Project's webtunnel and meek servers
+behind a web server, alongside a destination for the exits, a stand-in for the
+service that gives bridges, a resolver that gives the exits the destination's
+name and one that gives the system the web server's, each on its own address on
+the loopback interface. Each scenario is traced as in the proof, with the lab's
+relays as the Tor network: a stream through an exit, a name looked up only by
+the exit, a bridge as the only relay connected to, an obfs4 bridge reached by
+the transport built in and through obfs4proxy, a webtunnel bridge reached by the
+transport built in, by its address and by the name of its server, which is then
+the only name the system is asked for, a meek bridge reached in the same way,
+bridges fetched on demand, by a session whose other ways all fail, and through
+meek, a bridge behind dnstt, whose client runs beside the session, one through
+snowflake's own client and a volunteer, a session that goes from a bridge that
+is down to the relays, one that connects to nothing but the bridge it prefers
+and one that rules the relays out and connects to none, bridges that are tried
+and fail at each stage, onion services with their defences and with proof of
+work, an onion address whose clients are replaced while a client holds a stream
+open, and one kept from being published and published again while a client holds
+a stream open, exits chosen by the options of a handle, data sent early on a
+stream, clients told apart by their circuits, a kept state started from, a
+session that reconnects, and one that changes its way while it runs, when told
+to and by itself. It needs only Docker, and no network once its image is built
+and its dependencies are fetched. It cannot test a network that requires what
+the build lacks, since C Tor's authorities require only what C Tor is built to
 provide.
 
 ## Limitations
@@ -1923,14 +1950,12 @@ provide.
 ## Building
 
 Underneath runs on tokio. An application uses it from the runtime
-`underneath::runtime` builds, or from any tokio runtime of its own,
-whichever drivers that has; the crate's background work runs on its own
-runtime. An async socket that is opened, bound or connected outside any
-runtime returns an error rather than panicking, and so does a blocking
-call that goes through Tor made inside one. A `TcpSocket` that is only
-created, not yet bound or connected, needs no runtime, as tokio's does
-not. It builds with Rust 1.92 or later, the oldest Rust Arti builds
-with.
+`underneath::runtime` builds, or from any tokio runtime of its own, whichever
+drivers that has; the crate's background work runs on its own runtime. An async
+socket or listener that is opened outside any runtime returns an error rather
+than panicking, and so does a blocking call that goes through Tor made inside
+one. A `TcpSocket` needs no runtime until it connects or listens. It builds with
+Rust 1.92 or later, the oldest Rust Arti builds with.
 
 It is tested on every platform below, and supported on those alone:
 
@@ -1938,7 +1963,7 @@ It is tested on every platform below, and supported on those alone:
 |---|---|---|
 | Linux, glibc | x86_64, arm64 | the platform checks, on a machine of each; the shared checks, on x86_64 |
 | Linux, musl | x86_64, arm64 | the offline tests of the workspace, with every feature and SQLite built in, in Alpine, on a machine of each |
-| Linux, glibc | armv7, ppc64le, s390x | the crate's offline tests with SQLite built in, under emulation, except the few the emulator cannot run |
+| Linux, glibc | armv7, ppc64le, s390x | the offline tests of the crate and of `underneath-transports`, with SQLite built in, under emulation, except the few the emulator cannot run |
 | macOS | arm64, x86_64 | the platform checks, on a machine of each |
 | Windows | x86_64, arm64 | the platform checks, on a machine of each, with SQLite built in; on x86_64, also built and linted with MinGW-w64 and tested under Wine |
 
@@ -2028,5 +2053,6 @@ Cargo features:
   system's.
 - `proof-of-work` builds in Tor's proof of work for onion services, both
   requested from clients and computed for services that request it, and
-  generates machine code at run time.
+  generates machine code at run time. With it, the build links
+  LGPL-licensed dependencies.
 - `private-network` adds `Config::private_network`, for testing.

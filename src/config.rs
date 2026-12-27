@@ -547,7 +547,8 @@ impl Config {
     /// list the name as the application's own, and the name is not sent to
     /// an exit relay because the file could not be opened. Anything
     /// other than a regular file, such as a folder, a FIFO or a device,
-    /// cannot be read, and neither can a file larger than 64 MiB. A name the
+    /// cannot be read, and neither can a file larger than 64 MiB, or one that
+    /// lists more than 1,048,576 names. A name the
     /// file lists only with an address that cannot be read, such as one
     /// with a zone (`fe80::1%eth0`), also fails, with
     /// `io::ErrorKind::InvalidData`, because being listed makes it the
@@ -688,7 +689,9 @@ impl Config {
     /// [`Config::bridge`] does.
     ///
     /// An empty list changes nothing: a session given no bridge uses the
-    /// relays. [`Reach::bridges`] with an empty list is refused instead.
+    /// relays. [`Reach::bridges`] with an empty list is refused instead. With
+    /// more than 256 bridges in all, [`Session::new`](crate::Session::new)
+    /// fails.
     #[must_use]
     pub fn bridges(mut self, bridges: impl IntoIterator<Item = crate::bridge::Bridge>) -> Self {
         if bounded_extend(&mut self.bridges, bridges, MOST_BRIDGES) {
@@ -716,7 +719,10 @@ impl Config {
     ///
     /// Whoever runs a network's authorities chooses every relay its clients
     /// use, and so sees where they go: a private network protects only
-    /// against those outside it. With no authorities,
+    /// against those outside it. Its relays may be at any address, so a handle
+    /// that refuses loopback or the local network, such as one of
+    /// [`Net::strict`](crate::Net::strict), never uses the client. With no
+    /// authorities,
     /// [`Session::new`](crate::Session::new) fails.
     #[cfg(feature = "private-network")]
     #[cfg_attr(docsrs, doc(cfg(feature = "private-network")))]
@@ -760,7 +766,8 @@ impl Config {
     }
 
     /// Gives the session each of `transports`, as [`Config::transport`]
-    /// does.
+    /// does. With more than 16 in all, [`Session::new`](crate::Session::new)
+    /// fails.
     #[must_use]
     pub fn transports(
         mut self,

@@ -102,9 +102,9 @@ Tasks:
                   manifest kept from publishing, and a dated changelog entry
   release-notes <version>
                   Print the changelog's entry for the version
-  linux           Run every offline test of the workspace, with every feature, on
-                  Linux in the crate's container, so what is Linux's own runs on
-                  any machine (needs Docker; no network once its image is built)
+  linux           Run every offline test of the workspace, with every feature
+                  but static-sqlite, on Linux in the crate's container, so what
+                  is Linux's own runs on any machine (needs Docker; no network once its image is built)
   musl            Run every offline test of the workspace, with every feature and
                   SQLite built in, on Linux with musl in Alpine, on the machine's own
                   architecture (needs Docker; no network once its image is built)

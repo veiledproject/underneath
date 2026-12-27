@@ -51,7 +51,7 @@ defaults:
 jobs:
   # What can differ from one system to another: clippy, the documentation
   # and the tests, with and without the optional features, which hold code
-  # of their own for each system.
+  # of their own for each system, and the interface catalogue.
   platform:
     name: ${{ matrix.name }}
     strategy:
@@ -89,7 +89,7 @@ jobs:
   # What is the same on every system, run once: the formatting, clippy for
   # the release profile, the oldest Rust, the documentation without the
   # default features, the boundaries, the standalone programs, cargo-deny,
-  # the network audit, the interface catalogue and the mirror of tokio::net.
+  # the network audit and the mirror of tokio::net.
   shared:
     name: Shared checks
     runs-on: ubuntu-26.04

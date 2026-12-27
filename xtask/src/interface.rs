@@ -439,6 +439,8 @@ const GROUPS: &[Group] = &[
             "bridge::Request::*",
             "bridge::NotFetched",
             "bridge::NotFetched::*",
+            "Automatic::fetch_with",
+            "Automatic::without_fetching",
             "Session::fetch_bridges",
             "Session::blocking_fetch_bridges",
         ],
@@ -495,6 +497,7 @@ const GROUPS: &[Group] = &[
             "private_network",
             "private_network::*",
             "Config::private_network",
+            "bridge::Request::service",
         ],
     },
     Group {

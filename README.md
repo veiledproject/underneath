@@ -26,11 +26,14 @@ that the application controls, which reports it or refuses it.
 
 ## Why Underneath
 
-- **Anonymous by default.** Every connection to the Internet goes through
-  Tor. The only connections that go directly are to this machine or its
-  local network: to an address the application gives, or to a name that
-  its address book or the hosts file gives such an address. Each passes
-  the gate, and `Config::strict` refuses them all.
+- **Anonymous by default.** Every connection an application makes to the
+  Internet goes through Tor. The only ones that go directly are to this machine
+  or its local network: to an address the application gives, or to a name that
+  its address book or the hosts file gives such an address. Each passes the
+  gate, and `Config::strict` refuses them all. Reaching Tor itself takes
+  connections to its relays or bridges and, for some bridges and to fetch them,
+  a lookup or a request to the Tor Project. Nothing of the application's is in
+  these.
 - **Nothing to set up.** There is no Tor daemon, proxy, account or
   configuration file. Create a session and connect.
 - **A familiar interface.** Underneath has the networking interface that

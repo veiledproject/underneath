@@ -137,11 +137,12 @@
 //!   the application and is never looked up. A lookup through Tor never
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
-//!   connects to its relays or bridges directly, and the name of a webtunnel
-//!   or meek bridge's own server is looked up with the system's resolver, or
-//!   as [`Config::bridge_lookup`] says. A session that is
-//!   told to use whatever way works ([`Reach::automatic`]) asks the Tor
-//!   Project for bridges when no other does. Nothing of the
+//!   connects to its relays or bridges directly. The names of a webtunnel or
+//!   meek bridge's own server, and of the service that gives bridges, are
+//!   looked up with the system's resolver, or as [`Config::bridge_lookup`]
+//!   says. The Tor Project is asked for bridges by a session that is told to
+//!   use whatever way works ([`Reach::automatic`]), when no other does, and
+//!   by `Session::fetch_bridges`. Nothing of the
 //!   application's is sent until there is a way through Tor.
 //! - **Every exposure goes through one gate.** Each way a connection can
 //!   leave Tor's protection is an [`Exposure`](gate::Exposure): a direct connection,

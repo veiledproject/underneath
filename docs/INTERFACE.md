@@ -34,7 +34,8 @@ A **group** has:
   the attribute macros, which no other language needs.
 - `feature`: the crate feature every item of the group needs, such as
   `proof-of-work`, or `null`. A binding built without that feature
-  leaves the group out.
+  leaves the group out. An item that needs a further feature says so in its
+  documentation.
 - `summary`: what the group gives, in a sentence.
 
 An **item** has:

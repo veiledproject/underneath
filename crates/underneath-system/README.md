@@ -12,11 +12,11 @@ following a link or waiting, the identifier the system gives the
 machine, the index of a network interface, and on Windows which accounts
 may open a named pipe and which account has connected to one.
 
-Every call treats both sides as untrusted. Its inputs are checked before
-the call, it writes only into fixed buffers of the crate's own, and its
-outputs are checked against the buffer, a sane range and an expected
-form before anything is returned. Each unsafe operation stands alone,
-with the reason it is sound.
+Every call treats both sides as untrusted. Its inputs are checked before the
+call, its answer is written only into fixed buffers of the crate's own, and its
+outputs are checked against the buffer, a sane range and an expected form before
+anything is returned. Each unsafe operation stands alone, with the reason it is
+sound.
 
 It is released with Underneath, at the same version, and its interface
 may change in any release.

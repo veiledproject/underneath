@@ -24,11 +24,14 @@
 //!
 //! - **Inputs are checked before a call.** A path must be absolute, within
 //!   a length limit, and free of NUL bytes and parent components; anything
-//!   else is refused without a call. Every other argument is a constant of
-//!   this crate.
+//!   else is refused without a call. So is a malformed interface name or
+//!   account identifier. A pipe's handle is one the caller holds open. Every
+//!   other argument is a constant of this crate.
 //! - **Memory is the crate's own.** A call writes only into a buffer of a
 //!   fixed size that the crate holds on the stack, and is told that size.
-//!   No pointer comes from the caller, and none is kept.
+//!   No pointer comes from the caller, and none is kept. The one memory of
+//!   the system's is the description of a pipe's permissions, which Windows
+//!   allocates and the crate frees.
 //! - **Outputs are untrusted input.** What a call gives back, its status
 //!   included, is checked as text from a stranger would be before any
 //!   other code sees it: every length held to the buffer, every count and

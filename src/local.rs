@@ -37,6 +37,7 @@ pub fn set_keepalive_probes(socket: &TcpSocket, keepalive: Keepalive) -> std::io
 /// No socket is opened, and nothing reaches the network: on Linux the
 /// index is read from `/sys/class/net`, on Apple's systems and the BSDs
 /// from the list of interfaces, and on Windows from the interface's alias.
+/// Other systems, Android among them, are not asked.
 ///
 /// # Errors
 ///

@@ -23,7 +23,8 @@
 //!   of it makes the crate panic.
 //! - A handshake ends within 30 seconds, whatever the bridge does, but for
 //!   the time it takes to connect.
-//! - An error says what went wrong and names no parameter of the bridge.
+//! - An error says what went wrong, and never gives the value of a parameter
+//!   of the bridge.
 //! - The server of webtunnel or meek, and a web service, is known by a
 //!   certificate for its name from the web's authorities, or by the one
 //!   the bridge's line pins.

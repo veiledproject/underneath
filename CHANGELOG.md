@@ -44,8 +44,9 @@ follows Underneath's pin, as the guide's Building section says.
   which is on by default.
 - `Session::fetch_bridges`, and `Session::blocking_fetch_bridges`: bridges
   that the Tor Project gives, for an application to show or use itself. The
-  program has one list of them, which every session returns for an hour, so
-  that it is no tool for collecting bridges. A program gets 10 answers, and
+  program has one list of them, which every session returns for an hour,
+  unless it can use none of them, so that it is no tool for collecting
+  bridges. A program gets 10 answers, and
   one more every five minutes, for these calls and its automatic sessions
   together. `ErrorKind::NoBridges` says why there are none.
 - `bridge::Request::service`, behind the feature `private-network`: another
@@ -61,13 +62,15 @@ follows Underneath's pin, as the guide's Building section says.
   `ErrorKind::TorUnreachable`, whose message says what is wrong. Before, it
   went on until the application stopped waiting for it. The next call tries
   again.
-- A session given bridges refuses any connection of its Tor client to
-  another address, as it is about to be made.
+- While a session goes by bridges, it refuses any connection of its Tor
+  client to an address that is neither one of theirs nor that of a
+  transport's program, as it is about to be made.
 - A state kept by an automatic session does not open in an earlier release,
   which discards it and starts from nothing.
 
 ### Fixed
 
+- A hosts file that lists too many names fails with an error that says so.
 - A bridge given at another address, or by another transport, than in an
   earlier run that kept its state is reached. Before, the Tor client went on
   remembering it as it was, and did not connect to it.

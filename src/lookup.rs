@@ -110,7 +110,8 @@ impl Lookup {
     /// watches it, unless the line has a `servername`.
     ///
     /// `Session::fetch_bridges` fails in the same way for a request without
-    /// the address of the service, and an automatic session makes none.
+    /// the address of the service, unless it has a meek bridge to go through
+    /// that needs no lookup. An automatic session makes no such request.
     pub fn refused() -> Self {
         Self(How::Refused)
     }

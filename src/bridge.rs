@@ -80,15 +80,16 @@ impl Bridge {
     /// A webtunnel bridge line names its web server in `url=`, and is given
     /// out with a placeholder in `2001:db8::/32` for the address. A meek
     /// line names the website in front of its server in `front=`, and its
-    /// placeholder is in `192.0.2.0/24`. The
-    /// transport built in then looks the name up with the system's
-    /// resolver, outside Tor, as it is how Tor is reached. The system sends
-    /// that question by its own ways, which
+    /// placeholder is in `192.0.2.0/24` or `2001:db8::/32`. The transport
+    /// built in then has the name looked up outside Tor, since that is how
+    /// Tor is reached. The system's resolver sends that question by its own
+    /// ways, which
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) does not
-    /// set up. With the server's address in the line, nothing is looked up.
-    /// The port is that of the `url`, which is 443 if it has none.
-    /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) has the
+    /// set up. [`Config::bridge_lookup`](crate::Config::bridge_lookup) has the
     /// application make the lookup instead, or refuses a line that needs it.
+    ///
+    /// With the server's address in the line, nothing is looked up. The port
+    /// is that of the `url`, which is 443 if it has none.
     ///
     /// # Errors
     ///
@@ -459,9 +460,9 @@ impl Relay {
         Self { addr }
     }
 
-    /// Returns the relay's address: one from the Tor network's directory,
-    /// or a bridge's. Only that of a webtunnel bridge can come from a lookup,
-    /// of the server its line names.
+    /// Returns the address connected to: a relay's from the Tor network's
+    /// directory, a bridge's, or that of the service that gives bridges. A
+    /// webtunnel or meek bridge's and the service's can come from a lookup.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
