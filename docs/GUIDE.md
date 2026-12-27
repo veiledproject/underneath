@@ -932,10 +932,11 @@ optional, for a program that wants more of Tor than private connections.
     `Event::NotReached` with a `Blockage` for one that failed, and
     `Event::Ready` with the way in use, which `Session::way` returns.
   - **The way can change while the session runs.** `Session::set_reach`
-    says anew how Tor is reached, and returns before the change is made. If
-    the way in use is among those it allows, nothing else happens.
-    Otherwise the session leaves its Tor client and starts another, over a
-    way that is allowed. An automatic session with more than one way does the
+    says anew how Tor is reached. If the way in use is among those it
+    allows, it returns at once. Otherwise the session leaves its Tor client
+    and starts another, over a way that is allowed, and the call returns
+    when that one has started or no way works, as `Session::start` does.
+    The change goes on if the call is cut short. An automatic session with more than one way does the
     same by itself, once the way in use has carried nothing for three minutes
     while connections were tried. Any other goes on with the way it has,
     and `Event::Offline` reports the outage.
@@ -986,7 +987,7 @@ optional, for a program that wants more of Tor than private connections.
   | obfs4 | `obfs4` | The crate, feature `obfs4`, on by default | obfs4proxy, as the bridge's side |
   | webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | The Tor Project's server |
   | meek | `meek_lite` | The crate, feature `meek`, on by default | The Tor Project's server |
-  | snowflake | `snowflake` | A program: lyrebird | Not tested |
+  | snowflake | `snowflake` | A program: its own client, or lyrebird | Its own client, broker, volunteer and server |
   | conjure | `conjure` | A program: its own client | Not tested |
   | Any other pluggable transport | The name it has | A program: its own client | obfs4proxy, as the client's side |
   | dnstt | It has none | A program the application runs, which is no pluggable transport: a line without a transport gives the loopback address it listens at | Its own client and server |
@@ -1657,7 +1658,8 @@ webtunnel bridge reached by the transport built in, by its address and
 by the name of its server, which is then the only name the system is
 asked for, a meek bridge reached in the same way, bridges fetched on demand,
 by a session whose other ways all fail, and through meek, a bridge
-behind dnstt, whose client runs beside the session, a session that goes from a bridge that is down to the
+behind dnstt, whose client runs beside the session, one through
+snowflake's own client and a volunteer, a session that goes from a bridge that is down to the
 relays, one that connects to nothing but the bridge it prefers and one
 that rules the relays out and connects to none, bridges that are tried
 and fail at each stage, onion services with their defences and with

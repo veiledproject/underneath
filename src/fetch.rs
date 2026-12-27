@@ -16,6 +16,7 @@ use underneath_transports::Service;
 use crate::bridge::Bridge;
 use crate::direct::ConnectRelay;
 use crate::error::{Error, ErrorKind};
+use crate::session::{Tried, Tries};
 
 /// Where the service is.
 const SERVICE: &str = "https://bridges.torproject.org/moat/circumvention/";
@@ -214,11 +215,18 @@ impl Request {
         })
     }
 
-    /// Asks for bridges of `transports`, over connections made by `connect`.
+    /// Returns whether the request is for what the service gives by default.
+    pub(crate) fn is_for_defaults(&self) -> bool {
+        self.defaults
+    }
+
+    /// Asks for bridges of `transports`, over connections made by `connect`,
+    /// in each manner that is not over in `tries`.
     pub(crate) async fn ask(
         &self,
         transports: &[&str],
         connect: Arc<dyn ConnectRelay>,
+        tries: &Tries,
     ) -> Result<Answer, Error> {
         let service = self.reached(self.defaults)?;
         let mut body = serde_json::Map::new();
@@ -232,11 +240,21 @@ impl Request {
             if (!meek && self.never_direct) || (meek && self.meek.is_none()) {
                 continue;
             }
+            let manner = if meek {
+                Tried::AskingByMeek
+            } else {
+                Tried::AskingOpenly
+            };
+            if tries.is_over(&manner) {
+                continue;
+            }
+            let this = tries.begin(manner);
             let asking = self.post(&service, meek, body.as_bytes(), &connect);
             let asked = crate::runtime::on_own(tokio::time::timeout(ASKING, Box::pin(asking)))
                 .await
                 .map_err(|error| Error::io(ErrorKind::Failed, error))?
                 .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+            this.ended(asked.is_ok());
             match asked {
                 Ok((200, answer)) => return Answer::read(&answer),
                 // Something on the way may have answered in its place, though

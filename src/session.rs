@@ -3,7 +3,7 @@
 //! when the client starts, and taken back when the session ends.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -381,6 +381,10 @@ pub(crate) struct Shared {
     reach: Mutex<Arc<Reach>>,
     /// Whether a task starts the client again by and by.
     starting_later: AtomicBool,
+    /// Whether the client was left for another, and none is in its place yet.
+    left: AtomicBool,
+    /// How many tasks of the session's own hold it while they change its way.
+    changing: AtomicUsize,
     /// The bridges the Tor Project gave, once the kept state has been looked
     /// into or it has been asked.
     given: Mutex<Option<Given>>,
@@ -698,10 +702,11 @@ struct Starting {
     /// What that search is for. Once the session is to reach the Tor network
     /// in another manner, it begins anew.
     sought: Option<Arc<Reach>>,
-    /// The bridges of the Tor Project's whose trials that search has begun,
-    /// each time it began one: a start cut short during one goes on with the
-    /// others.
-    begun: Vec<crate::bridge::Bridge>,
+    /// What that search has tried of the Tor Project's bridges.
+    tries: Tries,
+    /// Whether the Tor Project had none for the country, and is still to be
+    /// asked for those it gives by default.
+    defaults: bool,
     /// Whether the working folder holds the restored kept state and no
     /// start from it has failed. When one fails, whichever call it fails
     /// in starts again from nothing.
@@ -713,7 +718,114 @@ struct Starting {
     over: bool,
 }
 
+/// One thing tried to get on by bridges the Tor Project gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// One of the bridges.
+    Bridge(crate::bridge::Bridge),
+    /// Asking the Tor Project for some, openly.
+    #[cfg(feature = "fetch-bridges")]
+    AskingOpenly,
+    /// Asking it through meek.
+    #[cfg(feature = "fetch-bridges")]
+    AskingByMeek,
+}
+
+/// How long each was tried, in all, by the starts of one search. A start cut
+/// short leaves it to the next, which would otherwise begin with the same
+/// ones for ever.
+#[derive(Debug, Default)]
+pub(crate) struct Tries(Mutex<Vec<(Tried, Duration)>>);
+
+/// How long something is tried in starts that are cut short before it counts
+/// as having failed.
+const TRIED_ENOUGH: Duration = Duration::from_secs(8);
+
+impl Tries {
+    /// Returns whether `what` has failed, or was tried for long enough.
+    pub(crate) fn is_over(&self, what: &Tried) -> bool {
+        crate::locked(&self.0)
+            .iter()
+            .any(|(tried, time)| tried == what && *time >= TRIED_ENOUGH)
+    }
+
+    /// Notes that `what` is tried from now on, until the return value is
+    /// dropped.
+    pub(crate) fn begin(&self, what: Tried) -> Try<'_> {
+        Try {
+            tries: self,
+            what,
+            since: std::time::Instant::now(),
+            noted: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        crate::locked(&self.0).clear();
+    }
+
+    /// Sets how long `what` was tried by what `time` returns for the time
+    /// until now.
+    fn note(&self, what: &Tried, time: impl FnOnce(Duration) -> Duration) {
+        let mut tries = crate::locked(&self.0);
+        match tries.iter_mut().find(|(tried, _)| tried == what) {
+            Some((_, before)) => *before = time(*before),
+            None => tries.push((what.clone(), time(Duration::ZERO))),
+        }
+    }
+}
+
+/// Something being tried.
+pub(crate) struct Try<'a> {
+    tries: &'a Tries,
+    what: Tried,
+    since: std::time::Instant,
+    /// Whether how it ended is noted already.
+    noted: bool,
+}
+
+impl Try<'_> {
+    /// Notes how it ended. What worked may be tried again.
+    pub(crate) fn ended(mut self, works: bool) {
+        let time = if works { Duration::ZERO } else { TRIED_ENOUGH };
+        self.tries.note(&self.what, |_| time);
+        self.noted = true;
+    }
+}
+
+impl Drop for Try<'_> {
+    fn drop(&mut self) {
+        if !self.noted {
+            let passed = self.since.elapsed();
+            self.tries.note(&self.what, |before| before + passed);
+        }
+    }
+}
+
+/// One more in a count, for as long as it exists.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn one_more(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Starting {
+    /// Searches for a way with `finder` from here on, or ends the search.
+    fn search(&mut self, finder: Option<Pathfinder>) {
+        self.finder = finder;
+        self.tries.clear();
+        self.defaults = false;
+    }
+
     /// Seals what is worth keeping, once, and removes the working folder.
     fn end(&mut self, quiet: bool) -> std::io::Result<()> {
         self.forget_a_start_over_cut_short();
@@ -848,6 +960,15 @@ impl Went {
         self.begun
             .load(Ordering::Relaxed)
             .saturating_sub(no_network)
+    }
+
+    /// Returns why none of the connections led to Tor.
+    fn why(&self) -> Blockage {
+        if self.no_network.load(Ordering::Relaxed) > 0 && self.others() == 0 {
+            Blockage::NoNetwork
+        } else {
+            Blockage::TorUnreachable
+        }
     }
 
     /// Returns the counts, with what `fares` says of the client.
@@ -1107,6 +1228,8 @@ impl Session {
                 listening: Mutex::default(),
                 reach: Mutex::new(Arc::new(config.how_to_reach())),
                 starting_later: AtomicBool::new(false),
+                left: AtomicBool::new(false),
+                changing: AtomicUsize::new(0),
                 given: Mutex::default(),
                 trials: Trials::default(),
                 dropped: Mutex::new(crate::net::udp::Admitted::new()),
@@ -2010,6 +2133,16 @@ impl Shared {
 
     /// Tries `bridge`, as [`Session::check_bridge`] describes.
     async fn check_bridge(&self, bridge: &crate::bridge::Bridge) -> Result<Duration, Error> {
+        self.check_bridge_by(bridge, Arc::new(OwnRelays::new(&self.config)))
+            .await
+    }
+
+    /// Tries `bridge`, over connections made by `connect`.
+    async fn check_bridge_by(
+        &self,
+        bridge: &crate::bridge::Bridge,
+        connect: Arc<dyn ConnectRelay>,
+    ) -> Result<Duration, Error> {
         self.may_start()?;
         self.config.check_bridge(bridge)?;
         // The Tor client would report it as a failed handshake.
@@ -2021,7 +2154,6 @@ impl Shared {
         // It fails once the session has stopped.
         let _turn = self.trials.turns.acquire().await;
         self.may_start()?;
-        let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
         // Of two given for one transport, the Tor client runs the last.
         let program = self.config.transports.iter().rfind(|transport| {
             bridge
@@ -2129,14 +2261,18 @@ impl Shared {
     async fn follow_reach(&self) -> Result<(), Error> {
         let mut starting = self.starting.lock().await;
         self.may_start()?;
-        let stays = self.started().is_none_or(|client| {
-            self.reach()
-                .allows(client.way, &client.bridges, &self.config)
-        });
+        let stays = match self.started() {
+            Some(client) => self
+                .reach()
+                .allows(client.way, &client.bridges, &self.config),
+            // One that was left, with no other started since, is to be
+            // followed by one. Before the first there is nothing to change.
+            None => !self.left.load(Ordering::SeqCst),
+        };
         if stays {
             return Ok(());
         }
-        self.leave_client(&mut starting);
+        self.leave_client(&mut starting).await;
         self.start_another(&mut starting).await
     }
 
@@ -2171,8 +2307,8 @@ impl Shared {
             finder.leave(Blockage::TorUnreachable);
         }
         drop(client);
-        self.leave_client(&mut starting);
-        starting.finder = Some(finder);
+        self.leave_client(&mut starting).await;
+        starting.search(Some(finder));
         starting.sought = Some(reach);
         let _ = self.start_another(&mut starting).await;
     }
@@ -2185,15 +2321,17 @@ impl Shared {
     }
 
     /// Runs `work`, for a session that its task alone would otherwise keep:
-    /// it is dropped, and `None` returned, once nothing but `self` holds
+    /// it is dropped, and `None` returned, once nothing but such tasks holds
     /// the session. `work` borrows the session and holds no `Arc` of it.
     async fn while_held<T>(self: &Arc<Self>, work: impl Future<Output = T>) -> Option<T> {
+        let _one = Counted::one_more(&self.changing);
         let mut work = std::pin::pin!(work);
         loop {
             if let Ok(done) = tokio::time::timeout(LOOK_AT_HOLDERS, &mut work).await {
                 return Some(done);
             }
-            if Arc::strong_count(self) == 1 {
+            // Several such tasks may hold it, one each.
+            if Arc::strong_count(self) <= self.changing.load(Ordering::SeqCst) {
                 return None;
             }
         }
@@ -2202,7 +2340,7 @@ impl Shared {
     /// Ends the running client for another to take its place, and hands what
     /// it worked with to the next start. The onion addresses it served wait
     /// for that one.
-    fn leave_client(&self, starting: &mut Starting) {
+    async fn leave_client(&self, starting: &mut Starting) {
         let Some(client) = crate::locked(&self.client).take() else {
             return;
         };
@@ -2212,24 +2350,26 @@ impl Shared {
             let live = listened.live();
             live.iter().filter_map(|address| address.leave()).collect()
         };
+        self.left.store(true, Ordering::SeqCst);
         client.tor.end_left();
         let ender = client.tor.ender();
+        crate::locked(&self.ended).push(ender.clone());
         drop(client);
         for reached in told {
             reached(false);
         }
-        let quiet = ender.wait();
-        if !quiet {
-            crate::locked(&self.ended).push(ender);
-        }
         if let Some(Running { working, store }) = crate::locked(&self.running).take() {
-            // What the client fetched serves the next one, unless a task of
-            // its own may still be writing there.
-            starting.working = quiet.then_some(working);
+            starting.working = Some(working);
             starting.store = store;
         }
         starting.warm = false;
-        starting.finder = None;
+        starting.search(None);
+        // What the client fetched serves the next one, unless a task of its
+        // own may still be writing there.
+        if !ender.ended().await {
+            starting.working = None;
+        }
+        crate::locked(&self.ended).retain(|ended| !ended.has_ended());
     }
 
     /// Starts a client in place of one that was left. If none can be, and the
@@ -2766,7 +2906,13 @@ impl Shared {
         starting: &mut Starting,
         events: &mut E,
     ) -> Result<Arc<Client>, Error> {
-        self.may_start()?;
+        if let Err(error) = self.may_start() {
+            // A stop as the client before this one was left found neither
+            // that one nor a start to end, and its folder is held here.
+            let quiet = self.wait_for_ended();
+            let _ = starting.end(quiet);
+            return Err(error);
+        }
         let mut both = |event: Event| {
             self.report(&event);
             // The caller's own observer: if it panics, the panic is
@@ -2781,6 +2927,9 @@ impl Shared {
                 // The network, not the state, is the cause: the state stays,
                 // and no start is tried again.
                 self.obsolete.store(true, Ordering::SeqCst);
+                // The onion addresses a client before this one served wait
+                // for a client that will not come.
+                self.end_client(true);
                 let quiet = self.wait_for_ended();
                 let _ = starting.end(quiet);
                 return Err(error);
@@ -2838,6 +2987,7 @@ impl Shared {
             let mut place = crate::locked(&self.client);
             if self.may_start().is_ok() {
                 *place = Some(Arc::clone(&client));
+                self.left.store(false, Ordering::SeqCst);
                 // What ends the start is what ends the client, which is
                 // found in its place from here on.
                 *crate::locked(&self.begun) = None;
@@ -2886,8 +3036,10 @@ impl Shared {
         starting.forget_a_start_over_cut_short();
         if let Some(finder) = &mut starting.finder
             && let Some(looked) = finder.looked
+            && finder.resume(looked.elapsed())
         {
-            finder.resume(looked.elapsed());
+            starting.tries.clear();
+            starting.defaults = false;
         }
         loop {
             let now = self.reach();
@@ -2902,7 +3054,7 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|sought| Arc::ptr_eq(sought, &reach))
             {
-                starting.finder = None;
+                starting.search(None);
                 starting.sought = Some(Arc::clone(&reach));
             }
             let dir = self.prepare(starting, events).await?;
@@ -2922,8 +3074,9 @@ impl Shared {
                         ),
                     )
                 })?;
-                starting.begun.clear();
-                starting.finder.insert(finder).way()
+                let way = finder.way();
+                starting.search(Some(finder));
+                way
             };
             events(Event::Trying { way });
             let started = match self.bridges_for(&reach, way, &dir, starting).await {
@@ -2940,7 +3093,7 @@ impl Shared {
                     if matches!(reach.mode, Mode::Automatic { .. }) {
                         crate::state::note_way(&dir, way, &reach.bridges);
                     }
-                    starting.finder = None;
+                    starting.search(None);
                     // Still set only if the kept state was restored and the
                     // client started with it, not from nothing after it.
                     let warm = std::mem::take(&mut starting.warm);
@@ -2965,7 +3118,7 @@ impl Shared {
                 }
                 Err(NotStarted::Changed) => {
                     self.may_start()?;
-                    if !self.begun_is_quiet() {
+                    if !self.begun_is_quiet().await {
                         starting.working = None;
                         starting.warm = false;
                     }
@@ -2984,7 +3137,7 @@ impl Shared {
             events(Event::NotReached { way, why });
             // What the client has fetched serves the next one, unless a task
             // of its own may still be writing there.
-            if !self.begun_is_quiet() {
+            if !self.begun_is_quiet().await {
                 starting.working = None;
                 starting.warm = false;
             }
@@ -2993,6 +3146,9 @@ impl Shared {
                 .as_mut()
                 .is_some_and(|finder| finder.leave(why))
             {
+                // The next start finds out anew which ways there are: by
+                // then, bridges may have been given, or may be asked for.
+                starting.search(None);
                 // Otherwise the kind says it all.
                 return Err(if why == Blockage::TorUnreachable {
                     Error::new(ErrorKind::TorUnreachable)
@@ -3009,10 +3165,13 @@ impl Shared {
     /// Waits, briefly, for the tasks of the client a start last began, which
     /// has been ended, and returns whether they have stopped. One that runs
     /// on could write in the working folder.
-    fn begun_is_quiet(&self) -> bool {
+    async fn begun_is_quiet(&self) -> bool {
         // Not waited for with the lock held, which a stop needs.
         let begun = crate::locked(&self.begun).clone();
-        begun.is_none_or(|ender| ender.wait())
+        match begun {
+            Some(ender) => ender.ended().await,
+            None => true,
+        }
     }
 
     /// Returns the working folder for the client, with the kept state in it
@@ -3121,7 +3280,7 @@ impl Shared {
             // folder is emptied for the next: one still running could write
             // into it. If one is, the next start takes a fresh folder, and
             // the old one goes with it.
-            let dir = if self.begun_is_quiet() {
+            let dir = if self.begun_is_quiet().await {
                 dir.to_owned()
             } else {
                 let fresh = WorkingDir::create(
@@ -3185,7 +3344,9 @@ impl Shared {
     }
 
     /// Returns the bridges to go by on `way`. Those the Tor Project gives are
-    /// tried first, and only one that works is returned.
+    /// tried first, and only one that works is returned. One that was tried
+    /// before in the same search is not tried again, even by a start that was
+    /// cut short, so that every search ends.
     async fn bridges_for(
         &self,
         reach: &Arc<Reach>,
@@ -3193,17 +3354,21 @@ impl Shared {
         dir: &std::path::Path,
         starting: &mut Starting,
     ) -> Result<Vec<crate::bridge::Bridge>, NotStarted> {
+        // Should this start be cut short here.
+        if let Some(finder) = &mut starting.finder {
+            finder.looked = Some(std::time::Instant::now());
+        }
         match way {
             Way::Relays => return Ok(Vec::new()),
             Way::Bridges => return Ok(reach.bridges.clone()),
             Way::Kept => {}
             Way::Fetched => {
-                // Asked already by a start that was cut short, it is not
-                // asked again.
+                // Answered already in a start that was cut short, it is asked
+                // no more than for the rest.
                 #[cfg(feature = "fetch-bridges")]
-                if self.ways(reach).contains(&Way::Fetched) {
-                    self.while_sought(reach, self.ask_for_bridges(reach))
-                        .await?;
+                while starting.defaults || self.ways(reach).contains(&Way::Fetched) {
+                    let asking = self.ask_for_bridges(reach, starting.defaults, &starting.tries);
+                    starting.defaults = self.while_sought(reach, asking).await??;
                     self.note_given_in(dir);
                     // At once, since nothing may work.
                     if let Some(store) = &mut starting.store {
@@ -3216,15 +3381,14 @@ impl Shared {
             .as_ref()
             .map(|given| given.bridges.clone())
             .unwrap_or_default();
-        given.retain(|bridge| self.takes(reach, bridge));
-        // Those a start cut short had not come to are tried first.
-        let begun = &mut starting.begun;
-        given.sort_by_key(|bridge| begun.iter().filter(|each| *each == bridge).count());
+        let tries = &starting.tries;
+        given.retain(|bridge| {
+            self.takes(reach, bridge) && !tries.is_over(&Tried::Bridge(bridge.clone()))
+        });
         given.truncate(MOST_TRIED);
         let works = self
-            .while_sought(reach, self.working_among(&given, begun))
-            .await?
-            .ok_or(NotStarted::Left(Blockage::TorUnreachable))?;
+            .while_sought(reach, self.working_among(&given, tries))
+            .await??;
         if let Some(given) = &mut *crate::locked(&self.given) {
             // Next time it is tried first.
             given.bridges.sort_by_key(|bridge| *bridge != works);
@@ -3233,36 +3397,47 @@ impl Shared {
         Ok(vec![works])
     }
 
-    /// Asks the Tor Project for bridges, once, and holds on to what it gives.
+    /// Asks the Tor Project for bridges, once, for those it gives by default
+    /// if `defaults`, and holds on to what it gives. Returns whether it is
+    /// still to be asked for the defaults, having none for the country that
+    /// the session can use.
     #[cfg(feature = "fetch-bridges")]
-    async fn ask_for_bridges(&self, reach: &Reach) {
+    async fn ask_for_bridges(
+        &self,
+        reach: &Reach,
+        defaults: bool,
+        tries: &Tries,
+    ) -> Result<bool, NotStarted> {
         use crate::bridge::NotFetched;
-        let Some(request) = reach.request(&self.config) else {
-            return;
+        let Some(mut request) = reach.request(&self.config) else {
+            return Err(NotStarted::Left(Blockage::TorUnreachable));
         };
-        let names = self.config.transport_names();
-        let connect = || Arc::new(OwnRelays::new(&self.config)) as Arc<dyn ConnectRelay>;
-        let mut answer = request.ask(&names, connect()).await;
-        if let Err(error) = &answer
-            && matches!(
-                error.kind(),
-                ErrorKind::NoBridges(NotFetched::NoneForCountry | NotFetched::CountryUnknown)
-            )
-        {
-            answer = request.defaults().ask(&names, connect()).await;
+        if defaults {
+            request = request.defaults();
         }
-        let bridges = match answer {
-            Ok(answer) => answer.into_bridges(),
-            // Not reached, it was not asked. A network that wants a login
-            // first looks like that too.
-            Err(error) if error.kind() == ErrorKind::NoBridges(NotFetched::Unreachable) => return,
-            Err(_) => Vec::new(),
+        let names = self.config.transport_names();
+        let connect = Arc::new(OwnRelays::new(&self.config));
+        let went = Arc::clone(&connect.went);
+        let (bridges, more) = match request.ask(&names, connect, tries).await {
+            Ok(answer) => (answer.into_bridges(), true),
+            Err(error) => match error.kind() {
+                // Not reached, it was not asked. A network that wants a login
+                // first looks like that too.
+                ErrorKind::NoBridges(NotFetched::Unreachable) => {
+                    return Err(NotStarted::Left(went.why()));
+                }
+                ErrorKind::NoBridges(NotFetched::NoneForCountry | NotFetched::CountryUnknown) => {
+                    (Vec::new(), true)
+                }
+                _ => (Vec::new(), false),
+            },
         };
         let mut usable: Vec<_> = bridges
             .into_iter()
             .filter(|bridge| self.takes(reach, bridge))
             .collect();
         usable.truncate(crate::state::MOST_GIVEN);
+        let more = more && usable.is_empty() && !request.is_for_defaults();
         let mut given = crate::locked(&self.given);
         if usable.is_empty()
             && let Some(before) = given.take()
@@ -3273,29 +3448,35 @@ impl Shared {
             asked: std::time::SystemTime::now(),
             bridges: usable,
         });
+        Ok(more)
     }
 
     /// Tries `bridges` in their order, two at a time, and returns the first
-    /// that works. Each begun is noted in `begun`.
+    /// that works. How long each is tried is noted in `tries`.
     async fn working_among(
         &self,
         bridges: &[crate::bridge::Bridge],
-        begun: &mut Vec<crate::bridge::Bridge>,
-    ) -> Option<crate::bridge::Bridge> {
+        tries: &Tries,
+    ) -> Result<crate::bridge::Bridge, NotStarted> {
+        let went = Arc::new(Went::default());
         let mut left = bridges.iter();
         let mut under_way = Vec::new();
         loop {
             while under_way.len() < TRIED_AT_ONCE
                 && let Some(bridge) = left.next()
             {
-                begun.push(bridge.clone());
+                let mut relays = OwnRelays::new(&self.config);
+                relays.went = Arc::clone(&went);
+                let this = tries.begin(Tried::Bridge(bridge.clone()));
                 under_way.push(Box::pin(async move {
-                    let tried = tokio::time::timeout(TRIED_FOR, self.check_bridge(bridge)).await;
-                    matches!(tried, Ok(Ok(_))).then_some(bridge)
+                    let trial = self.check_bridge_by(bridge, Arc::new(relays));
+                    let works = matches!(tokio::time::timeout(TRIED_FOR, trial).await, Ok(Ok(_)));
+                    this.ended(works);
+                    works.then_some(bridge)
                 }));
             }
             if under_way.is_empty() {
-                return None;
+                return Err(NotStarted::Left(went.why()));
             }
             let (at, tried) = std::future::poll_fn(|cx| {
                 for (at, trial) in under_way.iter_mut().enumerate() {
@@ -3307,7 +3488,7 @@ impl Shared {
             })
             .await;
             if let Some(works) = tried {
-                return Some(works.clone());
+                return Ok(works.clone());
             }
             drop(under_way.remove(at));
         }
@@ -3347,7 +3528,8 @@ impl Shared {
         self.config.check_request(request)?;
         let names = self.config.transport_names();
         let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
-        let mut asking = std::pin::pin!(request.ask(&names, connect));
+        let tries = Tries::default();
+        let mut asking = std::pin::pin!(request.ask(&names, connect, &tries));
         loop {
             let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut asking));
             if let Ok(answer) = looked
@@ -3752,13 +3934,13 @@ mod tests {
     /// connection to `answer`, and how many it has taken.
     async fn serving<F: Future<Output = ()> + Send + 'static>(
         answer: impl Fn(crate::net::TcpStream) -> F + Send + 'static,
-    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
         let net = session().net();
         let listener = crate::net::TcpListener::bind(&net, "127.0.0.1:0")
             .await
             .unwrap();
         let at = listener.local_addr().unwrap();
-        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let taken = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&taken);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -4152,6 +4334,136 @@ mod tests {
         ] {
             assert!(!takes(private), "{private}");
         }
+    }
+
+    /// Were they tried from the beginning each time, calls that never last
+    /// long enough would try the same ones for ever.
+    #[test]
+    fn what_starts_cut_short_have_tried_enough_is_over() {
+        let mut tries = Tries::default();
+        let [slow, failed, works] = ["198.51.100.7:1", "198.51.100.7:2", "198.51.100.7:3"]
+            .map(|at| Tried::Bridge(bridge_at(at.parse().unwrap())));
+        let second = Duration::from_secs(1);
+        for _ in 0..7 {
+            drop(tries.begin(slow.clone()));
+            tries.note(&slow, |before| before + second);
+        }
+        assert!(!tries.is_over(&slow));
+        tries.note(&slow, |before| before + second);
+        assert!(tries.is_over(&slow) && !tries.is_over(&failed));
+        tries.begin(failed.clone()).ended(false);
+        assert!(tries.is_over(&failed));
+        tries.note(&works, |_| 7 * second);
+        tries.begin(works.clone()).ended(true);
+        tries.note(&works, |before| before + 7 * second);
+        assert!(!tries.is_over(&works));
+        tries.clear();
+        assert!(!tries.is_over(&slow) && !tries.is_over(&failed));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_bridge_tried_by_starts_cut_short_is_left_with_its_way() {
+        let config = offline("underneath-test-kept-over").reach(Reach::automatic());
+        let session = Session::new(config).unwrap();
+        let bridge = bridge_at("8.8.8.8:443".parse().unwrap());
+        *crate::locked(&session.shared.given) = Some(Given {
+            asked: std::time::SystemTime::now(),
+            bridges: vec![bridge.clone()],
+        });
+        let reach = session.shared.reach();
+        let mut starting = Starting::default();
+        starting
+            .tries
+            .note(&Tried::Bridge(bridge), |_| TRIED_ENOUGH);
+        let dir = folder("session-kept-over");
+        let trying = session
+            .shared
+            .bridges_for(&reach, Way::Kept, &dir, &mut starting);
+        let left = tokio::time::timeout(Duration::from_secs(1), trying)
+            .await
+            .expect("it is tried again");
+        assert!(matches!(
+            left,
+            Err(NotStarted::Left(Blockage::TorUnreachable))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a network nobody is asked for bridges, and no way is at fault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_bridge_that_fails_without_a_network_ends_the_start() {
+        let config = Config::new("underneath-test-kept-nowhere")
+            .keep(crate::Keep::Nothing)
+            .without_bridge_lookup()
+            .on_relay_socket(|_, _| Err(std::io::ErrorKind::NetworkUnreachable.into()));
+        let session = Session::new(config).unwrap();
+        let bridge = bridge_at("8.8.8.8:443".parse().unwrap());
+        let tries = Tries::default();
+        let why = session.shared.working_among(&[bridge], &tries).await;
+        assert!(matches!(why, Err(NotStarted::Left(Blockage::NoNetwork))));
+        session.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_failed_is_made_good_by_the_next() {
+        let dir = folder("session-set-again");
+        let bridge = |last| bridge_at(format!("192.0.2.{last}:443").parse().unwrap());
+        let config = offline("underneath-test-set-again").bridge(bridge(7));
+        let session = Arc::new(Session::new(config).unwrap());
+        placed(&session, &dir, Way::Bridges);
+        // As a change leaves it whose start has failed.
+        {
+            let mut starting = session.shared.starting.lock().await;
+            session.shared.leave_client(&mut starting).await;
+        }
+        assert!(!session.is_started());
+        let changes = Arc::clone(&session);
+        let changing =
+            tokio::spawn(async move { changes.set_reach(Reach::bridges([bridge(8)])).await });
+        begun(&session).await;
+        session.stop();
+        let error = changing.await.unwrap().unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_a_client_is_left_removes_its_folder() {
+        let session = Session::new(offline("underneath-test-left-stop")).unwrap();
+        let working = WorkingDir::create("underneath-test-left-stop", None).unwrap();
+        let path = working.path().to_owned();
+        let mut starting = session.shared.starting.lock().await;
+        starting.working = Some(working);
+        // It finds the start's lock taken, and leaves the folder to it.
+        assert_eq!(
+            session.close().unwrap_err().kind(),
+            std::io::ErrorKind::ResourceBusy
+        );
+        let started = session.shared.start_with(&mut starting, &mut |_| {}).await;
+        assert_eq!(started.err().unwrap().kind(), ErrorKind::Stopped);
+        assert!(starting.working.is_none() && !path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tasks_that_change_a_dropped_session_both_end() {
+        let session = Session::new(offline("underneath-test-two-changes")).unwrap();
+        let ended = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let shared = Arc::clone(&session.shared);
+            let ended = Arc::clone(&ended);
+            tokio::spawn(async move {
+                let held = shared.while_held(std::future::pending::<()>()).await;
+                assert!(held.is_none());
+                ended.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert!(eventually(|| session.shared.changing.load(Ordering::SeqCst) == 2).await);
+        tokio::time::sleep(LOOK_AT_HOLDERS * 2).await;
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        let shared = Arc::downgrade(&session.shared);
+        drop(session);
+        assert!(eventually(|| ended.load(Ordering::SeqCst) == 2).await);
+        assert!(eventually(|| shared.upgrade().is_none()).await);
     }
 
     /// Puts a client that reaches nothing in place in `session`, by `way`.
@@ -4664,7 +4976,8 @@ mod tests {
             store: None,
             finder: None,
             sought: None,
-            begun: Vec::new(),
+            tries: Tries::default(),
+            defaults: false,
             warm: false,
             over: true,
         };
@@ -5184,7 +5497,7 @@ mod tests {
     /// poll wakes are woken once the queue's lock is released.
     #[tokio::test]
     async fn a_waker_that_calls_back_finds_the_queue_free() {
-        struct CallsBack(Arc<Mutex<Streams>>, Arc<std::sync::atomic::AtomicUsize>);
+        struct CallsBack(Arc<Mutex<Streams>>, Arc<AtomicUsize>);
         impl std::task::Wake for CallsBack {
             fn wake(self: Arc<Self>) {
                 self.wake_by_ref();
@@ -5199,7 +5512,7 @@ mod tests {
         }
         let (_sender, receiver) = tokio::sync::mpsc::channel(4);
         let streams = Arc::new(Mutex::new(Streams::new(receiver)));
-        let free = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let free = Arc::new(AtomicUsize::new(0));
         for _ in 0..MOST_WAITING {
             let waker = std::task::Waker::from(Arc::new(CallsBack(
                 Arc::clone(&streams),

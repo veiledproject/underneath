@@ -191,6 +191,12 @@ where
     }
 
     /// Makes one request with `body`, and returns the body of the answer.
+    ///
+    /// One the server answers with an error of its own is made again, as
+    /// meek's own client does. The protocol numbers nothing: if the server in
+    /// front had passed the request on before it failed, the bridge takes
+    /// `body` twice. Tor's TLS inside then finds it changed and ends the
+    /// connection, so nothing wrong is ever taken for right.
     async fn ask(&mut self, body: &[u8]) -> Result<Vec<u8>> {
         for tried in 1..=TRIES {
             if tried > 1 {
@@ -267,7 +273,10 @@ async fn is_quiet<S: AsyncRead + AsyncWrite + Unpin>(open: &mut BufReader<S>) ->
 }
 
 /// A stream carried by requests. No task of its own makes them: they are made
-/// while the stream is read, written or flushed, and end with it.
+/// while the stream is read, written or flushed, and end with it. A flush or
+/// shutdown does not wait for a request to be answered, so what is written in
+/// the last moment before the stream is dropped may be lost. Tor's protocol
+/// ends its connections inside, and needs nothing of it.
 pub(super) struct Carried {
     near: DuplexStream,
     /// What makes the requests, until it has ended. The lock is never

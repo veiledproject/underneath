@@ -70,6 +70,11 @@ const DNSTT_DOMAIN: &str = "t.example.net";
 pub(crate) const DNSTT: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 7100);
 
+/// The ports of snowflake's broker, which finds the client a volunteer, and
+/// of its server, which the volunteer passes the connection on to.
+const BROKER_PORT: u16 = 6004;
+const SNOWFLAKE_PORT: u16 = 6005;
+
 /// The server of meek, the project's own.
 const MEEK_SERVER: &str = "/usr/local/bin/meek-server";
 
@@ -278,8 +283,11 @@ impl Network {
             &dir.join("cut.log"),
         ));
 
+        let bridge_identity = wait_for(&dir, || fingerprint(&node_folder(&dir, BRIDGE)));
+        lifelines.extend(snowflake(&dir, &bridge_identity));
+
         let network = Self {
-            bridge_identity: wait_for(&dir, || fingerprint(&node_folder(&dir, BRIDGE))),
+            bridge_identity,
             dir,
             _processes: lifelines,
         };
@@ -338,6 +346,15 @@ impl Network {
         )
         .expect("written");
         std::fs::write(
+            self.dir.join("bridge-snowflake"),
+            format!(
+                "snowflake 192.0.2.3:80 {identity} fingerprint={identity} url=http://{}:{BROKER_PORT}/",
+                address(BRIDGE),
+                identity = self.bridge_identity,
+            ),
+        )
+        .expect("written");
+        std::fs::write(
             self.dir.join("bridge-webtunnel"),
             format!(
                 "webtunnel {} {} url=https://{WEB_NAME}{WEBTUNNEL_PATH} cert={}",
@@ -392,7 +409,7 @@ impl Network {
             ("unneeded", "settings", unneeded),
             ("none", "settings", none),
             ("none", "defaults", &given),
-            ("blocked", "settings", none),
+            ("blocked", "settings", unneeded),
             ("blocked", "defaults", &given),
         ] {
             let folder = self.dir.join("web/service").join(folder);
@@ -516,6 +533,59 @@ fn dnstt(dir: &Path) -> [Lifelong; 2] {
         &dir.join("dnstt-client.log"),
     );
     [server, client]
+}
+
+/// Starts what snowflake needs besides its client: the broker, one volunteer,
+/// and the server, which passes what comes from volunteers on to the bridge.
+/// The volunteer has no STUN server and no service to learn from what kind of
+/// network it is on, and the client is given to it all the same.
+fn snowflake(dir: &Path, bridge_identity: &str) -> [Lifelong; 3] {
+    let host = address(BRIDGE);
+    let broker = format!("http://{host}:{BROKER_PORT}/");
+    let relay = format!("ws://{host}:{SNOWFLAKE_PORT}/");
+    let bridges = dir.join("snowflake-bridges.json");
+    std::fs::write(
+        &bridges,
+        format!(
+            r#"{{"displayName":"lab","webSocketAddress":"{relay}","fingerprint":"{bridge_identity}"}}"#
+        ),
+    )
+    .expect("the broker's list of bridges");
+    [
+        lifelong(
+            Command::new("snowflake-broker")
+                .args(["-disable-tls", "-disable-geoip", "-addr"])
+                .arg(format!("{host}:{BROKER_PORT}"))
+                .arg("-bridge-list-path")
+                .arg(&bridges),
+            &dir.join("snowflake-broker.log"),
+        ),
+        lifelong(
+            Command::new("env")
+                .arg("TOR_PT_MANAGED_TRANSPORT_VER=1")
+                .arg("TOR_PT_SERVER_TRANSPORTS=snowflake")
+                .arg(format!(
+                    "TOR_PT_SERVER_BINDADDR=snowflake-{host}:{SNOWFLAKE_PORT}"
+                ))
+                .arg(format!("TOR_PT_ORPORT={}", bridge()))
+                .arg(format!(
+                    "TOR_PT_STATE_LOCATION={}",
+                    dir.join("snowflake-state").display()
+                ))
+                .args(["snowflake-server", "-disable-tls"]),
+            &dir.join("snowflake-server.log"),
+        ),
+        lifelong(
+            Command::new("snowflake-proxy")
+                .args(["-keep-local-addresses", "-allow-non-tls-relay"])
+                .args(["-allow-proxying-to-private-addresses"])
+                .args(["-allowed-relay-hostname-pattern", "$"])
+                .args(["-broker", &broker, "-relay", &relay])
+                .args(["-stun", &format!("stun:{host}:9")])
+                .args(["-nat-probe-server", &format!("http://{host}:9/")]),
+            &dir.join("snowflake-proxy.log"),
+        ),
+    ]
 }
 
 /// Starts the bridge's web server, nginx, with a certificate that an

@@ -47,7 +47,7 @@ use underneath::private_network::DirectoryAuthority;
 use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Reach, Session, Way};
 
 use lab::network::{self, ANSWER, CUT_PORT, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
-use support::trace::{Allowed, Printed, checked, traced};
+use support::trace::{Allowed, Call, Printed, checked, traced};
 
 /// The environment variables that name the scenario a copy of this binary
 /// runs and the folder that describes the network.
@@ -61,6 +61,9 @@ const PATIENCE: Duration = Duration::from_secs(240);
 
 /// The path of the obfs4 transport's program in the container.
 const OBFS4: &str = "/usr/bin/obfs4proxy";
+
+/// The path of snowflake's own client in the container.
+const SNOWFLAKE: &str = "/usr/local/bin/snowflake-client";
 
 // The scenarios, as run by the traced copy.
 
@@ -769,6 +772,16 @@ async fn run(name: &str, description: &Path) {
         }
         "dnstt" => {
             let config = on_network(description).bridge(bridge(description, "bridge-dnstt"));
+            let session = Session::new(config).expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "snowflake" => {
+            let transport = Transport::new(SNOWFLAKE, ["snowflake"])
+                .expect("a transport")
+                .arg("-keep-local-addresses");
+            let config = on_network(description)
+                .transport(transport)
+                .bridge(bridge(description, "bridge-snowflake"));
             let session = Session::new(config).expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
@@ -1752,6 +1765,25 @@ fn a_bridge_behind_dnstt_is_reached_at_its_clients_address() {
         ..keeping_its_state()
     };
     proved("dnstt", &HashSet::from([network::DNSTT]), &allowed);
+}
+
+/// The program makes its own connections, to a broker and a volunteer, and so
+/// the calls of the run are not judged, as they are in the scenario of
+/// obfs4's program: this one shows that snowflake's client is run as it
+/// expects, and carries a session.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridge_is_reached_through_snowflakes_client() {
+    let network = network::network();
+    let run = traced(
+        SCENARIO,
+        "snowflake",
+        &[(NETWORK, network.description().as_os_str())],
+    );
+    let said = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "the scenario failed:\n{said}");
+    let started = |call: &Call| matches!(call, Call::Run(program) if program == SNOWFLAKE);
+    assert!(run.calls.iter().any(started), "never ran the program");
 }
 
 /// Returns the bridges the service gives: where the first would be, and the

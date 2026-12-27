@@ -90,6 +90,18 @@ impl Ender {
         self.0.wait_ended()
     }
 
+    /// Waits as [`Ender::wait`] does, and blocks nothing.
+    pub(crate) async fn ended(&self) -> bool {
+        crate::runtime::on_own(self.0.ended())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Returns whether the client's tasks that were ended have stopped.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.0.has_ended()
+    }
+
     /// Returns how many of the client's tasks have not ended.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {

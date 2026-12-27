@@ -1,5 +1,6 @@
-# The servers of webtunnel and meek bridges, and both ends of dnstt, which no
-# distribution's release packages: their projects' own, built from the source
+# The servers of webtunnel and meek bridges, both ends of dnstt, and every part
+# of snowflake: its client, broker, volunteer and server. No
+# distribution's release packages them: they are their projects' own, built from the source
 # of their releases. Go checks the source against the public database of
 # checksums.
 FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS servers
@@ -9,7 +10,11 @@ RUN CGO_ENABLED=0 go install -trimpath \
     git.torproject.org/pluggable-transports/meek.git/meek-server@v0.38.0 \
  && CGO_ENABLED=0 go install -trimpath \
     www.bamsoftware.com/git/dnstt.git/dnstt-client@v1.20260501.0 \
-    www.bamsoftware.com/git/dnstt.git/dnstt-server@v1.20260501.0
+    www.bamsoftware.com/git/dnstt.git/dnstt-server@v1.20260501.0 \
+ && mkdir /snowflake && for part in client broker proxy server; do \
+      CGO_ENABLED=0 GOBIN=/snowflake go install -trimpath \
+        "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2/$part@v2.15.5" \
+      && mv "/snowflake/$part" "/snowflake/snowflake-$part" || exit 1; done
 
 # The official Rust image for the release that rust-toolchain.toml names,
 # pinned by digest because a tag can be moved. An image of another release
@@ -43,3 +48,4 @@ RUN apt-get update \
 RUN rustup component add clippy rustfmt
 COPY --from=servers /go/bin/server /usr/local/bin/webtunnel-server
 COPY --from=servers /go/bin/meek-server /go/bin/dnstt-client /go/bin/dnstt-server /usr/local/bin/
+COPY --from=servers /snowflake/ /usr/local/bin/

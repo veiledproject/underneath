@@ -197,20 +197,34 @@ impl Held {
     /// Returns whether they all stopped in time.
     pub(crate) fn wait_ended(&self) -> bool {
         let until = Instant::now() + ENDING;
-        loop {
-            let stopping = {
-                let mut tasks = locked(&self.hold.tasks);
-                tasks.ending.retain(|task| !task.is_finished());
-                !tasks.ending.is_empty()
-            };
-            if !stopping {
-                return true;
-            }
+        while !self.has_ended() {
             if Instant::now() >= until {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        true
+    }
+
+    /// Waits as [`Held::wait_ended`] does, without blocking: for a task on
+    /// the crate's own runtime, which may have no other thread for the tasks
+    /// waited for to finish on.
+    pub(crate) async fn ended(&self) -> bool {
+        let until = Instant::now() + ENDING;
+        while !self.has_ended() {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
+    /// Returns whether every task that was ended has stopped.
+    pub(crate) fn has_ended(&self) -> bool {
+        let mut tasks = locked(&self.hold.tasks);
+        tasks.ending.retain(|task| !task.is_finished());
+        tasks.ending.is_empty()
     }
 
     /// Ends the client because the network requires what the build lacks.
@@ -422,6 +436,18 @@ impl SleepProvider for Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Were the one thread blocked, no task could stop on it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn tasks_stop_on_the_only_thread_of_who_waits_for_them() {
+        let held = Held::on(tokio::runtime::Handle::current()).unwrap();
+        held.spawn_obj(FutureObj::new(Box::new(std::future::pending::<()>())))
+            .unwrap();
+        tokio::task::yield_now().await;
+        held.end();
+        assert!(!held.has_ended());
+        assert!(held.ended().await && held.has_ended());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_in_the_middle_of_a_step_is_waited_for_before_its_folder_goes() {

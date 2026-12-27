@@ -60,6 +60,11 @@ const TOGETHER: Duration = Duration::from_secs(10);
 /// How much of [`PATIENCE`] such a later start has at least.
 const AGAIN: Duration = Duration::from_secs(8);
 
+/// How long after such a start the machine may be on another network, where
+/// what failed before may work. The Tor Project is then asked for bridges
+/// only after the other ways have been tried again.
+const ELSEWHERE: Duration = Duration::from_mins(5);
+
 /// Goes through the ways of a session, in their order. It outlasts a start
 /// that is cut short, so that the next goes on where that one was.
 #[derive(Debug)]
@@ -116,12 +121,20 @@ impl Pathfinder {
     }
 
     /// Goes on `away` after a start was cut short. If that was a while ago,
-    /// the way gets some of its time back.
-    pub(crate) fn resume(&mut self, away: Duration) {
+    /// the way gets some of its time back. Returns whether it begins with the
+    /// first way again.
+    pub(crate) fn resume(&mut self, away: Duration) -> bool {
+        if away >= ELSEWHERE && self.way() == Way::Fetched {
+            self.at = 0;
+            self.start_over();
+            self.used = Duration::ZERO;
+            return true;
+        }
         if away >= TOGETHER {
             self.idle = self.idle.min(self.patience.saturating_sub(AGAIN));
             self.used = Duration::ZERO;
         }
+        false
     }
 
     /// Gives the way its time to get somewhere again, for a client that
@@ -159,7 +172,7 @@ impl Pathfinder {
     }
 
     /// Leaves the way in use because of `why`. Returns whether there is
-    /// another to try; if not, the next start begins with the first.
+    /// another to try; if not, the search has ended.
     pub(crate) fn leave(&mut self, why: Blockage) -> bool {
         self.last = Reading::default();
         self.idle = Duration::ZERO;
@@ -390,6 +403,27 @@ mod tests {
         finder.resume(SECOND);
         finder.begin();
         assert_eq!(cut(&mut finder, 30), Some(2));
+    }
+
+    /// On another network the relays may work, and the Tor Project is not
+    /// asked before they have been tried there.
+    #[test]
+    fn a_start_much_later_begins_anew_rather_than_ask_for_bridges() {
+        for (before, away, way) in [
+            (1, ELSEWHERE, Way::Relays),
+            (1, SECOND * 299, Way::Fetched),
+            (0, ELSEWHERE, Way::Bridges),
+        ] {
+            let ways = vec![Way::Relays, Way::Fetched];
+            let mut finder = Pathfinder::new(ways, None).unwrap();
+            if before == 0 {
+                finder = both();
+            } else {
+                assert!(finder.leave(Blockage::TorUnreachable));
+            }
+            let anew = finder.resume(away);
+            assert_eq!((anew, finder.way()), (way == Way::Relays, way));
+        }
     }
 
     #[test]
