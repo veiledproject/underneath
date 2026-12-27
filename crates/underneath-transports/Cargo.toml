@@ -9,7 +9,7 @@ keywords = ["networking"]
 categories = ["network-programming"]
 readme = "README.md"
 repository = "https://github.com/veiledproject/underneath"
-homepage = "https://underneath.dev"
+homepage = "https://underneath.dev/rust/"
 documentation = "https://docs.rs/underneath-transports"
 include = ["/src/**/*.rs", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 

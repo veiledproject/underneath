@@ -9,7 +9,7 @@ keywords = ["networking", "socket", "anonymity", "privacy", "tor"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
 repository = "https://github.com/veiledproject/underneath"
-homepage = "https://underneath.dev"
+homepage = "https://underneath.dev/rust/"
 documentation = "https://docs.rs/underneath"
 # What crates.io gets: the library, its examples and its documents, with
 # the data its unit tests read and the documents the README links to. The
