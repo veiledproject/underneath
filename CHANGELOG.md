@@ -34,6 +34,9 @@ follows Underneath's pin, as the guide's Building section says.
   as part of reaching Tor; no other name is, and strict mode allows it.
 - `Bridge::with_addr`: the same bridge at another address. With the address
   of its web server, a webtunnel bridge is reached without a lookup.
+- `Config::without_bridge_lookup`: refuses that lookup. A bridge that needs
+  it then fails when the session is created or the bridge is checked, with an
+  error that says so.
 - `Session::check_bridge`, and the blocking form: tries one bridge apart
   from the session's Tor client, and returns how long it took to reach.
   A bridge that does not work fails with `ErrorKind::Bridge`, which holds

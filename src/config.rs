@@ -106,6 +106,8 @@ pub struct Config {
     pub(crate) identity: Option<Given>,
     pub(crate) sandboxed: bool,
     pub(crate) relay_setup: Option<RelaySetup>,
+    /// Whether the names of bridges' own servers may be looked up.
+    pub(crate) bridge_lookup: bool,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
     pub(crate) transports: Vec<crate::bridge::Transport>,
     pub(crate) client_keys: Vec<ClientKey>,
@@ -128,6 +130,7 @@ impl std::fmt::Debug for Config {
             .field("identity", &self.identity.as_ref().map(|_| "given"))
             .field("sandboxed", &self.sandboxed)
             .field("relay_setup", &self.relay_setup.is_some())
+            .field("bridge_lookup", &self.bridge_lookup)
             .field("bridges", &self.bridges.len())
             .field("transports", &self.transports.len())
             .field("client_keys", &self.client_keys.len())
@@ -165,6 +168,7 @@ impl Config {
             identity: None,
             sandboxed: false,
             relay_setup: None,
+            bridge_lookup: true,
             bridges: Vec::new(),
             transports: Vec::new(),
             client_keys: Vec::new(),
@@ -305,7 +309,13 @@ impl Config {
             // The bridge is named by its transport alone: its address
             // is a secret, and an error's message ends up in logs.
             match crate::arti::check_built_in(bridge) {
-                Some(Ok(())) => {}
+                Some(Ok(true)) if !self.bridge_lookup => {
+                    return Err(Error::invalid_config(
+                        "a bridge needs the lookup of its server's name, which the session \
+                         refuses: give the server's address with Bridge::with_addr",
+                    ));
+                }
+                Some(Ok(_)) => {}
                 Some(Err(mistake)) => return Err(Error::invalid_config(mistake)),
                 None if underneath_transports::Transport::FEATURES.contains(&name) => {
                     return Err(Error::invalid_config(format!(
@@ -486,13 +496,38 @@ impl Config {
     /// system's resolver makes by its own ways. An application that takes the
     /// machine's traffic into a tunnel of its own, or keeps Tor's connections
     /// to one interface, gives such a bridge its server's address with
-    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr).
+    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr), and rules the
+    /// lookup out with [`Config::without_bridge_lookup`].
     #[must_use]
     pub fn on_relay_socket(
         mut self,
         setup: impl Fn(&TcpSocket, &Relay) -> std::io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         self.relay_setup = Some(RelaySetup(Arc::new(setup)));
+        self
+    }
+
+    /// Refuses to look up the name of a bridge's own server.
+    ///
+    /// A webtunnel bridge whose line has a placeholder for its address is
+    /// found by a lookup of its web server's name, with the system's
+    /// resolver, outside Tor. It shows that name to whoever runs or watches
+    /// the resolver. By default it is allowed, in strict mode too, since it
+    /// is part of reaching Tor and carries nothing of the application's.
+    ///
+    /// With this, [`Session::new`](crate::Session::new) and
+    /// [`Session::check_bridge`](crate::Session::check_bridge) fail with
+    /// [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig) for
+    /// such a bridge, and say why. Give it its server's address with
+    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) instead. The
+    /// connection to the bridge still shows the server's name to whoever
+    /// watches it, unless the line has a `servername`.
+    ///
+    /// It does not bind the program of a
+    /// [`Transport`](crate::bridge::Transport), which makes its own lookups.
+    #[must_use]
+    pub fn without_bridge_lookup(mut self) -> Self {
+        self.bridge_lookup = false;
         self
     }
 
@@ -611,7 +646,8 @@ impl Config {
     /// What it takes to reach Tor is no exposure: the Tor client's
     /// connections to its relays and bridges, and the lookup of a webtunnel
     /// bridge's own server
-    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)).
+    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), which
+    /// [`Config::without_bridge_lookup`] refuses.
     ///
     /// A system socket's own pair
     /// ([`io::system_socket`](crate::io::system_socket)), which joins two

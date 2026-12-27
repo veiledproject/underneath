@@ -270,7 +270,8 @@ Ask the user for a bridge line, and give it to
 webtunnel line, the library looks up the bridge's own web server with the
 system's resolver, which is part of reaching Tor. It looks up no other
 name. If the resolver's answers are blocked, give the server's address with
-`Bridge::with_addr`. If the program logs through the `log` crate at
+`Bridge::with_addr`. If the user wants no such lookup, refuse it with
+`Config::without_bridge_lookup`. If the program logs through the `log` crate at
 `debug`, leave out the target `rustls`, which logs the server's name. A line of another
 transport also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.

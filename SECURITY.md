@@ -12,7 +12,7 @@ Above all, anything that breaks the crate's guarantee:
   than the Tor client's own connections to its relays and bridges;
 - a name looked up on this machine, or by any query that does not go
   through Tor, other than the name of a webtunnel bridge's own server,
-  which is looked up to reach Tor;
+  which is looked up to reach Tor unless the session refuses it;
 - a direct connection to a private address that came from a name's
   answer, not from the application;
 - a socket bound to, or listening on, an address the application did not

@@ -138,8 +138,9 @@
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
 //!   connects to its relays or bridges directly, and the name of a webtunnel
-//!   bridge's own server is looked up with the system's resolver. Nothing of
-//!   the application's is sent until there is a way through Tor.
+//!   bridge's own server is looked up with the system's resolver, unless
+//!   [`Config::without_bridge_lookup`] refuses it. Nothing of the
+//!   application's is sent until there is a way through Tor.
 //! - **Every exposure goes through one gate.** Each way a connection can
 //!   leave Tor's protection is an [`Exposure`](gate::Exposure): a direct connection,
 //!   listener or datagram socket on loopback or on the local network, a

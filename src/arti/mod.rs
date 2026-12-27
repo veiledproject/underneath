@@ -1454,8 +1454,9 @@ pub(crate) fn read_bridge(
 /// carries it.
 ///
 /// Returns `None` if no transport built in does, and otherwise what is wrong
-/// with the parameters or the address, if anything is.
-pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<(), String>> {
+/// with the parameters or the address, if anything is, or whether the name of
+/// the bridge's server has to be looked up.
+pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<bool, String>> {
     use arti_client::config::{ChannelMethod, HasChanMethod as _};
     let transport = underneath_transports::Transport::named(bridge.transport()?)?;
     let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
@@ -1486,17 +1487,20 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<()
     // The server is then looked for by the host the line names. A name that
     // is no public one would be asked of the local network for nothing, and
     // an address there is the application's to give, through the gate.
-    if built_in::is_placeholder(bridge.addr())
-        && let Some((host, _)) = client.server()
-        && !is_public_host(host)
-    {
+    if !built_in::is_placeholder(bridge.addr()) {
+        return Some(Ok(false));
+    }
+    let Some((host, _)) = client.server() else {
+        return Some(Ok(false));
+    };
+    if !is_public_host(host) {
         return Some(Err(
             "the server that a bridge line names is not on the Internet: give its address with \
              Bridge::with_addr"
                 .to_owned(),
         ));
     }
-    Some(Ok(()))
+    Some(Ok(host.parse::<IpAddr>().is_err()))
 }
 
 /// Returns whether `host` is a public address, or a name that the public

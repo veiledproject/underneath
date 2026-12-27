@@ -281,7 +281,19 @@ transports, and, behind a feature, `private_network`. Behind these types:
   bridge's line has no address for it. These connections and that lookup
   carry nothing of the application's: what it connects to, looks up or
   sends waits until there is a way through Tor, and fails if there is none.
-  They are no exposures, so strict mode does not refuse them.
+  They are no exposures, so strict mode does not refuse them. What they show,
+  and to whom:
+
+  | Step | Who sees it | What they learn | To avoid it |
+  |---|---|---|---|
+  | A connection to a relay | Whoever watches the machine's network | That it uses Tor: the relays are listed publicly | Use a bridge |
+  | A connection to a bridge | The same | The bridge's address. Without a transport it can be recognized as Tor's, and with obfs4 or webtunnel it is made to look like something else | |
+  | The TLS handshake with a webtunnel bridge | The same | The web server's name, or the `servername` of the line in its place | A line with a `servername` |
+  | The lookup of a webtunnel bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Config::without_bridge_lookup` to rule the lookup out |
+
+  The relay or bridge connected to learns the machine's address, and nothing
+  of what is done through it. A transport's program makes connections and
+  lookups of its own.
 
 - **No name the application uses is looked up on this machine.** The
   crate's own `ToSocketAddrs` accepts the standard forms and calls no
@@ -869,7 +881,33 @@ optional, for a program that wants more of Tor than private connections.
   from a Tor bridge line, and the session then reaches the Tor network
   only through the given bridges, for networks that block the listed
   relays. A bridge that names a pluggable transport is reached in a form
-  a censor does not recognize:
+  a censor does not recognize.
+
+  | Transport | In a bridge line | Provided by | Tested against, in the lab |
+  |---|---|---|---|
+  | None | The address first | The crate | C Tor |
+  | obfs4 | `obfs4` | The crate, feature `obfs4`, on by default | obfs4proxy, as the bridge's side |
+  | webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | The Tor Project's server |
+  | snowflake | `snowflake` | A program: lyrebird | Not tested |
+  | meek | `meek_lite` | A program: lyrebird | Not tested |
+  | conjure | `conjure` | A program: its own client | Not tested |
+  | Any other pluggable transport | The name it has | A program: its own client | obfs4proxy, as the client's side |
+  | dnstt | It has none | A program the application runs, which is no pluggable transport: a line without a transport gives the loopback address it listens at | Not tested |
+
+  What the difference means to an application:
+
+  | | Built in | A program |
+  |---|---|---|
+  | To ship | Nothing | The program, given with `Config::transport` |
+  | Strict mode | Works | Refused, as `Exposure::Transport` |
+  | Sandboxed session | Works | Refused by `Session::new` |
+  | `Config::on_relay_socket` | Sets up its connections | Does not reach them |
+  | `Config::without_bridge_lookup` | Binds it | Does not |
+  | `Session::check_bridge` | Tries it | Tries it, through the program |
+  | At the end of the session | Ends with it | May run on, as `Transport` says |
+
+  The crate ships no program and no list of bridges.
+
   - **obfs4 is built in**, behind the feature `obfs4`, which is on by
     default. A bridge line that names it needs nothing else. The crate
     connects to the bridge itself, so `Config::on_relay_socket` sets up
@@ -893,8 +931,10 @@ optional, for a program that wants more of Tor than private connections.
     it has none. Use it where the answers of the resolver are blocked or
     false, for a server on the local network, and in an application that
     takes the machine's traffic into a tunnel of its own or keeps Tor's
-    connections to one interface. `Session::new`
-    fails for a placeholder whose server is not on the Internet. The
+    connections to one interface. `Config::without_bridge_lookup` refuses the
+    lookup: `Session::new` and `check_bridge` then fail for a bridge that
+    needs it, and say so. `Session::new` also fails for a placeholder whose
+    server is not on the Internet. The
     transport takes the `url`, which must be `https`, and `servername` and
     `cert` where a line has them.
   - **Any other transport is a program**:

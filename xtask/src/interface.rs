@@ -409,6 +409,7 @@ const GROUPS: &[Group] = &[
             "bridge::TransportError::*",
             "Config::bridge",
             "Config::bridges",
+            "Config::without_bridge_lookup",
             "Config::transport",
             "Config::transports",
             "Session::check_bridge",

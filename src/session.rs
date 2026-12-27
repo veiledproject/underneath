@@ -750,6 +750,8 @@ struct OwnRelays {
     observer: Option<Observer>,
     /// The private addresses already reported to the observer.
     told: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
+    /// Whether the names of bridges' servers may be looked up.
+    lookup: bool,
 }
 
 /// How many private relay addresses are remembered as reported before they
@@ -766,6 +768,7 @@ impl OwnRelays {
             gate: config.gate.clone(),
             observer: config.observer.clone(),
             told: Mutex::default(),
+            lookup: config.bridge_lookup,
         }
     }
 
@@ -811,6 +814,15 @@ impl ConnectRelay for OwnRelays {
     // Not an exposure: like the connection to a relay, it is what reaching
     // Tor takes.
     fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+        // No bridge that needs one gets here: a second line of defence.
+        if !self.lookup {
+            return Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the session refuses the lookup of a bridge's own server",
+                ))
+            });
+        }
         Box::pin(crate::direct::bridge_server(server, port))
     }
 }
@@ -847,7 +859,9 @@ impl Session {
     /// line lacks what a transport built in needs or gives it more than 510
     /// bytes of parameters, a webtunnel bridge with a placeholder for its
     /// address and a server that is not on the Internet
-    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), or
+    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), one whose
+    /// server would be looked up by a session that refuses it
+    /// ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)), or
     /// a bridge at a private address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
@@ -2724,6 +2738,53 @@ mod tests {
         let error = session.check_bridge(&bridge_at(at)).await.unwrap_err();
         assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
         assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
+
+    /// The refusal comes before anything is asked or connected, names what is
+    /// refused, and leaves every other bridge alone.
+    #[cfg(feature = "webtunnel")]
+    #[tokio::test]
+    async fn a_session_that_refuses_the_lookup_takes_no_bridge_that_needs_it() {
+        let line = |at: &str, url: &str| -> crate::bridge::Bridge {
+            let who = "0123456789ABCDEF0123456789ABCDEF01234567";
+            format!("webtunnel {at} {who} url=https://{url}/path")
+                .parse()
+                .unwrap()
+        };
+        let config = || {
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .on_relay_socket(|_, _| Err(std::io::Error::other("the tests reach no relay")))
+                .without_bridge_lookup()
+        };
+        let named = line("[2001:db8::1]:443", "bridge.example.com");
+        let refused = |error: &std::io::Error| {
+            assert_eq!(kind_of(error), Some(ErrorKind::InvalidConfig));
+            let says = error.to_string();
+            assert!(
+                says.contains("lookup") && says.contains("Bridge::with_addr"),
+                "{says}"
+            );
+            assert!(!says.contains("bridge.example.com"), "{says}");
+        };
+        refused(&Session::new(config().bridge(named.clone())).unwrap_err());
+        let session = Session::new(config()).unwrap();
+        refused(&session.check_bridge(&named).await.unwrap_err());
+        // Whatever asks for it.
+        let relays = OwnRelays::new(&config());
+        let error = relays.find("bridge.example.com", 443).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        // Nothing is looked up for these.
+        for bridge in [
+            named.with_addr("192.0.2.7:443".parse().unwrap()).unwrap(),
+            line("192.0.2.7:443", "bridge.example.com"),
+            line("[2001:db8::1]:443", "198.51.100.7"),
+        ] {
+            assert!(Session::new(config().bridge(bridge.clone())).is_ok());
+            let error = session.check_bridge(&bridge).await.unwrap_err();
+            let stage = crate::bridge::Stage::Connection;
+            assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
+        }
     }
 
     /// A strict session tries a bridge of a transport built in, which is no
