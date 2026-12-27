@@ -1,3 +1,10 @@
+# The server of webtunnel bridges, which no distribution's release packages:
+# the Tor Project's own, built from the source of its release. Go checks the
+# source against the public database of checksums.
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS webtunnel
+RUN CGO_ENABLED=0 go install -trimpath \
+    gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/main/server@v0.0.7
+
 # The official Rust image for the release that rust-toolchain.toml names,
 # pinned by digest because a tag can be moved. An image of another release
 # would make rustup try to download the toolchain inside a container that
@@ -11,6 +18,7 @@ FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a
 # - obfs4proxy, the obfs4 transport on both ends of the lab's bridge;
 # - iproute2, which gives the lab's nodes their addresses on the loopback
 #   interface, since the container has no other network;
+# - nginx, the web server in front of the lab's webtunnel bridge;
 # - socat, the server the lab's exits connect to;
 # - dnsmasq, the resolver of the lab's exits, which knows one name.
 #
@@ -21,9 +29,10 @@ FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a
 # built. The versions of the three whose output or behaviour the checks
 # depend on are printed, so a change in one shows up in the build log.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends strace tor obfs4proxy iproute2 socat dnsmasq-base \
+ && apt-get install -y --no-install-recommends strace tor obfs4proxy iproute2 socat dnsmasq-base nginx-light \
  && rm -rf /var/lib/apt/lists/* \
  && { dpkg-query --show strace tor obfs4proxy || true; }
 # rust-toolchain.toml asks for these components. Without them, rustup tries
 # to download them on the first cargo call, which fails with no network.
 RUN rustup component add clippy rustfmt
+COPY --from=webtunnel /go/bin/server /usr/local/bin/webtunnel-server

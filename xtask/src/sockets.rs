@@ -386,6 +386,18 @@ const CALLING: &[Calling] = &[
               connector as any other to a relay, which makes it",
     },
     Calling {
+        file: "crates/underneath-transports/src/webtunnel.rs",
+        calls: &[(".connect", 1)],
+        why: "tokio-rustls's `TlsConnector::connect`, which starts TLS over the stream the crate \
+              is given and reaches nothing itself",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/webtunnel/tests.rs",
+        calls: &[(".accept", 1)],
+        why: "tokio-rustls's `TlsAcceptor::accept`, the tests' own web server over a stream in \
+              memory",
+    },
+    Calling {
         file: "src/arti/trial.rs",
         calls: &[(".connect", 1)],
         why: "the connection to a bridge that is tried, handed to the same connector as any \

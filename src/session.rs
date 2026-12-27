@@ -839,8 +839,9 @@ impl Session {
     /// made to, a bridge that names a transport that is neither built in nor
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
     /// line lacks what a transport built in needs or gives it more than 510
-    /// bytes of parameters, or a bridge at a private address the session
-    /// refuses. These are checked without touching the
+    /// bytes of parameters, a webtunnel bridge with a placeholder for its
+    /// address ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), or
+    /// a bridge at a private address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
     /// client starts.
@@ -2738,6 +2739,47 @@ mod tests {
         assert!(error.to_string().contains("reach no relay"), "{error}");
     }
 
+    /// A webtunnel bridge is reached at the address its line has, and one
+    /// with a placeholder is refused, since its name is never looked up.
+    #[cfg(feature = "webtunnel")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_webtunnel_bridge_needs_the_address_of_its_server() {
+        let config = || {
+            Config::new("underneath-test")
+                .keep(crate::Keep::Nothing)
+                .strict()
+                .on_relay_socket(|_, relay| {
+                    assert_eq!(relay.addr(), "192.0.2.7:443".parse().unwrap());
+                    Err(std::io::Error::other("the tests reach no relay"))
+                })
+        };
+        let session = Session::new(config()).unwrap();
+        let given: crate::bridge::Bridge = "webtunnel [2001:db8:1:2::3]:443 \
+                                            0123456789ABCDEF0123456789ABCDEF01234567 \
+                                            url=https://bridge.example/path"
+            .parse()
+            .unwrap();
+        for error in [
+            session.check_bridge(&given).await.unwrap_err(),
+            Session::new(config().bridge(given.clone())).unwrap_err(),
+        ] {
+            assert_eq!(kind_of(&error), Some(ErrorKind::InvalidConfig));
+            let says = error.to_string();
+            assert!(says.contains("Bridge::with_addr"), "{says}");
+            assert!(!says.contains("bridge.example"), "{says}");
+        }
+        let bridge = given.with_addr("192.0.2.7:443".parse().unwrap()).unwrap();
+        assert!(Session::new(config().bridge(bridge.clone())).is_ok());
+        let error = session.check_bridge(&bridge).await.unwrap_err();
+        let stage = crate::bridge::Stage::Connection;
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
+        // A program looks the name up itself, so it takes the line as it is.
+        let program =
+            crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["webtunnel"]).unwrap();
+        let config = Config::new("underneath-test").keep(crate::Keep::Nothing);
+        assert!(Session::new(config.bridge(given).transport(program)).is_ok());
+    }
+
     /// Of two programs given for one transport, the one that would run is
     /// the one that is checked first.
     #[cfg(unix)]
@@ -3700,13 +3742,13 @@ mod tests {
                  obfs4, and the feature `obfs4` of underneath, which builds it in, is off"
             }
         );
-        let unknown = format!("webtunnel 192.0.2.7:443 {fingerprint} url=https://example.com/")
+        let unknown = format!("snowflake 192.0.2.7:443 {fingerprint} url=https://example.com/")
             .parse()
             .unwrap();
         let error = Session::new(config().bridge(unknown)).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the configuration cannot be used: no transport is given for the bridges of webtunnel"
+            "the configuration cannot be used: no transport is given for the bridges of snowflake"
         );
     }
 

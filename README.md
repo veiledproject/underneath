@@ -138,7 +138,7 @@ server could without Tor; use TLS for anything that should stay private.
   replaced while the address runs, and defences against floods of
   clients, including proof of work behind a feature.
 - **Bridges and pluggable transports**, for networks that block Tor:
-  obfs4 is built in, and others run as programs. A bridge can be tried
+  obfs4 and webtunnel are built in, and others run as programs. A bridge can be tried
   before it is used.
 - **Warm starts**: a sealed state lets the next run connect sooner, and is
   kept current while a service runs for months.

@@ -1,5 +1,6 @@
 //! The lab's private Tor network: directory authorities, exit relays, a
-//! bridge with an obfs4 port, a destination for the exits, and a resolver
+//! bridge with an obfs4 port and a webtunnel server behind a web server, a
+//! destination for the exits, and a resolver
 //! that gives the exits the destination's name. Each is a C Tor, socat or
 //! dnsmasq process with its own address on the loopback interface of a
 //! container that has no other network.
@@ -38,10 +39,18 @@ const RELAYS: u8 = 5;
 const BRIDGE: u8 = 20;
 
 /// The onion router port of every node, the authorities' directory port,
-/// and the bridge's obfs4 port.
+/// and the bridge's ports: that of obfs4, that of its web server, and that
+/// of webtunnel, which the web server passes connections on to.
 const OR_PORT: u16 = 5000;
 const DIR_PORT: u16 = 7000;
 const OBFS4_PORT: u16 = 6000;
+const WEB_PORT: u16 = 6443;
+const WEBTUNNEL_PORT: u16 = 6001;
+
+/// The name of the bridge's web server, which nothing in the lab knows the
+/// address of, and the path webtunnel is behind.
+const WEB_NAME: &str = "website.example.net";
+const WEBTUNNEL_PATH: &str = "/a/path/that/is/secret";
 
 /// The destination the exits connect to, the name the lab's resolver gives
 /// it, and what it sends on each connection.
@@ -125,6 +134,7 @@ impl Network {
                 &folder.join("tor.log"),
             ));
         }
+        lifelines.push(web_server(&dir));
         lifelines.push(lifelong(
             Command::new("dnsmasq")
                 .args([
@@ -182,7 +192,7 @@ impl Network {
     }
 
     /// Writes the network's description for the scenarios into its folder:
-    /// a line for each authority, and the bridge's two lines.
+    /// a line for each authority, and the bridge's lines.
     fn describe(&self, authorities: &[Authority]) {
         let relays = usize::from(AUTHORITIES + RELAYS);
         // The bridge serves the consensus it holds itself, which can be an
@@ -220,6 +230,16 @@ impl Network {
             format!("obfs4 {} {} {obfs4}", obfs4_bridge(), self.bridge_identity),
         )
         .expect("written");
+        std::fs::write(
+            self.dir.join("bridge-webtunnel"),
+            format!(
+                "webtunnel {} {} url=https://{WEB_NAME}{WEBTUNNEL_PATH} cert={}",
+                webtunnel_bridge(),
+                self.bridge_identity,
+                certificate_hash(&self.dir)
+            ),
+        )
+        .expect("written");
     }
 
     /// Returns the folder a scenario reads the network's description from.
@@ -244,6 +264,78 @@ pub(crate) fn bridge() -> SocketAddr {
 /// Returns the bridge's obfs4 port.
 pub(crate) fn obfs4_bridge() -> SocketAddr {
     SocketAddr::new(address(BRIDGE).into(), OBFS4_PORT)
+}
+
+/// Returns the port of the bridge's web server.
+pub(crate) fn webtunnel_bridge() -> SocketAddr {
+    SocketAddr::new(address(BRIDGE).into(), WEB_PORT)
+}
+
+/// Starts the bridge's web server, nginx, with a certificate of its own. It
+/// is a website with nothing on it, and passes a request for the secret
+/// path on to webtunnel, as an operator of such a bridge sets it up.
+fn web_server(dir: &Path) -> Lifelong {
+    let folder = dir.join("web");
+    std::fs::create_dir_all(&folder).expect("the web server's folder");
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt"])
+        .args(["ec_paramgen_curve:prime256v1", "-noenc", "-days", "3650"])
+        .args(["-subj", &format!("/CN={WEB_NAME}"), "-addext"])
+        .arg(format!("subjectAltName=DNS:{WEB_NAME}"))
+        .arg("-keyout")
+        .arg(folder.join("key.pem"))
+        .arg("-out")
+        .arg(folder.join("certificate.pem"))
+        .output()
+        .expect("openssl, to make the web server's certificate");
+    assert!(made.status.success(), "{made:?}");
+    let at = address(BRIDGE);
+    let configuration = format!(
+        "user root;\n\
+         worker_processes 1;\n\
+         pid {folder}/pid;\n\
+         events {{}}\n\
+         http {{\n\
+         access_log off;\n\
+         server {{\n\
+         listen {at}:{WEB_PORT} ssl;\n\
+         ssl_certificate {folder}/certificate.pem;\n\
+         ssl_certificate_key {folder}/key.pem;\n\
+         location / {{ return 404; }}\n\
+         location = {WEBTUNNEL_PATH} {{\n\
+         proxy_pass http://{at}:{WEBTUNNEL_PORT};\n\
+         proxy_http_version 1.1;\n\
+         proxy_set_header Upgrade $http_upgrade;\n\
+         proxy_set_header Connection \"upgrade\";\n\
+         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+         }}\n}}\n}}\n",
+        folder = folder.display()
+    );
+    let written = folder.join("nginx.conf");
+    std::fs::write(&written, configuration).expect("the web server's configuration");
+    lifelong(
+        Command::new("nginx")
+            .args(["-g", "daemon off;", "-c"])
+            .arg(written),
+        &folder.join("nginx.log"),
+    )
+}
+
+/// Returns what a webtunnel bridge line pins the web server's certificate
+/// by: the SHA-256 hash of the one it has, in Base64.
+fn certificate_hash(dir: &Path) -> String {
+    let hashed = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(
+            "openssl x509 -in \"$0\" -outform DER | openssl dgst -sha256 -binary | \
+             openssl base64",
+        )
+        .arg(dir.join("web/certificate.pem"))
+        .output()
+        .expect("openssl, to hash a certificate");
+    let hash = String::from_utf8(hashed.stdout).expect("Base64");
+    assert_eq!(hash.trim().len(), 44, "{hash}");
+    hash.trim().to_owned()
 }
 
 /// A directory authority and the identities of its keys.
@@ -405,6 +497,9 @@ fn torrc_of(node: u8, dir: &Path, folder: &Path, authorities: &[Authority]) -> S
              ExitPolicy reject *:*\n\
              ServerTransportPlugin obfs4 exec /usr/bin/obfs4proxy\n\
              ServerTransportListenAddr obfs4 {at}:{OBFS4_PORT}\n\
+             ServerTransportPlugin webtunnel exec /usr/local/bin/webtunnel-server\n\
+             ServerTransportListenAddr webtunnel {at}:{WEBTUNNEL_PORT}\n\
+             ServerTransportOptions webtunnel url=https://{WEB_NAME}{WEBTUNNEL_PATH}\n\
              ExtORPort auto\n"
         )
     } else {

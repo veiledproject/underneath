@@ -494,8 +494,10 @@ fn license_problems<'a>(packages: impl Iterator<Item = (&'a str, &'a str)>) -> V
 }
 
 /// Returns how an image's `Dockerfile` disagrees with the toolchain file.
-/// Its `FROM` line must name exactly that release of the Rust image, or of
-/// one of its [`IMAGE_VARIANTS`], by digest. A tag for another release, or
+/// Its last `FROM` line, which the image is built on, must name exactly that
+/// release of the Rust image, or of one of its [`IMAGE_VARIANTS`]. That line
+/// and any before it, for a tool that is built apart, name their images by
+/// digest. A tag for another release, or
 /// a moving tag such as `1.100`, makes rustup look for the pinned toolchain
 /// inside a container with no network.
 fn image_problems(dockerfile: &str, toolchain: &str) -> Vec<String> {
@@ -504,12 +506,13 @@ fn image_problems(dockerfile: &str, toolchain: &str) -> Vec<String> {
         .find_map(|line| line.trim().strip_prefix("channel"))
         .and_then(|rest| rest.split('"').nth(1))
         .unwrap_or("");
-    let from = dockerfile
+    // Without the name a stage is given, as in `FROM image AS name`.
+    let images: Vec<&str> = dockerfile
         .lines()
-        .find_map(|line| line.strip_prefix("FROM "))
-        .unwrap_or("")
-        .trim();
-    let (tag, digest) = from.split_once('@').unwrap_or((from, ""));
+        .filter_map(|line| line.strip_prefix("FROM ")?.split_whitespace().next())
+        .collect();
+    let from = images.last().copied().unwrap_or("");
+    let tag = from.split_once('@').map_or(from, |(tag, _)| tag);
     let mut problems = Vec::new();
     let release = format!("rust:{channel}");
     let named = tag == release
@@ -523,12 +526,14 @@ fn image_problems(dockerfile: &str, toolchain: &str) -> Vec<String> {
              `rust:{channel}`"
         ));
     }
-    let hex = digest.strip_prefix("sha256:").unwrap_or("");
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        problems.push(format!(
-            "builds on `{from}`, by a tag that can be moved: name the image by its digest too, \
-             `rust:{channel}@sha256:…`"
-        ));
+    for image in images {
+        let hex = image.split_once("@sha256:").map_or("", |(_, hex)| hex);
+        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            problems.push(format!(
+                "builds on `{image}`, by a tag that can be moved: name the image by its digest \
+                 too, `image:tag@sha256:…`"
+            ));
+        }
     }
     problems
 }
@@ -689,7 +694,11 @@ mod tests {
         assert_eq!(image_problems(&pinned, toolchain), Vec::<String>::new());
         let alpine = format!("FROM rust:1.100.0-alpine@sha256:{digest}\n");
         assert_eq!(image_problems(&alpine, toolchain), Vec::<String>::new());
+        let staged = format!("FROM golang:1@sha256:{digest} AS tool\nRUN true\n{pinned}");
+        assert_eq!(image_problems(&staged, toolchain), Vec::<String>::new());
         for moving in [
+            format!("FROM golang:1 AS tool\n{pinned}"),
+            format!("{pinned}FROM golang:1@sha256:{digest}\n"),
             "FROM rust:1.100\n".to_owned(),
             "FROM rust:1.100.0\n".to_owned(),
             "FROM rust:latest\n".to_owned(),

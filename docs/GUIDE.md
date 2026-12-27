@@ -161,8 +161,8 @@ Windows its permissions are the application's to choose, since the
 working folder inherits them. A host that forbids starting programs, such as the App Sandbox on
 macOS, wants `Config::sandboxed()`: the machine is then identified only
 through the system's own interfaces and files, and a `Transport`, which
-is a program, is a mistake in the configuration. obfs4, which is built
-in, works there. On iOS
+is a program, is a mistake in the configuration. obfs4 and webtunnel,
+which are built in, work there. On iOS
 every session is sandboxed.
 
 ### With a coding agent
@@ -604,8 +604,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   to a `tracing` subscriber the application installs; Underneath installs
   none, so its log reaches only an application that asks for it. The one
   exception is the message the client writes to the standard error
-  stream when the network requires what the build lacks, described under
-  [Limitations](#limitations). Nothing is recorded for the `metrics`
+  stream when the network requires what the build lacks. The TLS of the
+  webtunnel transport logs to the `log` crate's logger instead. Both are
+  described under [Limitations](#limitations). Nothing is recorded for the `metrics`
   crate in this build, so a `metrics` recorder the application installs
   receives nothing of Tor's. When the Tor client starts, the crate
   installs rustls's aws-lc-rs provider as the process's cryptography
@@ -616,7 +617,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
   Rust crates of its own beside it, and so does what obfs4 needs and
   aws-lc-rs lacks: XSalsa20, Poly1305, SipHash and arithmetic on
-  Curve25519.
+  Curve25519. webtunnel's TLS uses aws-lc-rs whatever provider the
+  application installs, and the web's certificate authorities as Mozilla
+  lists them, compiled in from the crate `webpki-roots`.
 
 ## Advanced use
 
@@ -864,12 +867,27 @@ optional, for a program that wants more of Tor than private connections.
     started: it works in a strict session, in a sandboxed one and on a
     phone. `Session::new` fails for a line without the `cert` and
     `iat-mode` that obfs4 needs.
+  - **webtunnel is built in** in the same way, behind the feature
+    `webtunnel`, also on by default. Its connection looks like one to a
+    website, and it needs one thing that a line given out by Tor does not
+    have: the address of the web server. The line names the server in
+    `url=` and has a placeholder in `2001:db8::/32` for the address.
+    Underneath looks up no name outside Tor, so the application gives the
+    address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if
+    it has none. `Session::new` fails for a line that still has the
+    placeholder. Whoever hands out the bridge can give its address with
+    the line. An application that looks the name up itself, with the
+    system's resolver, shows the name to whoever runs or watches that
+    resolver, as the Tor Project's client does. The transport takes the
+    `url`, which must be `https`, and `servername` and `cert` where a line
+    has them.
   - **Any other transport is a program**:
-    `Config::transport(Transport::new("/usr/bin/lyrebird", ["webtunnel"])?)`
-    serves the bridges whose lines name `webtunnel`, and the Tor client
+    `Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)`
+    serves the bridges whose lines name `snowflake`, and the Tor client
     starts the program, by that absolute path, when such a bridge is
-    needed. A program given for `obfs4` is used in place of the one built
-    in.
+    needed. A program given for a transport that is built in is used in
+    its place. lyrebird given for `webtunnel` takes a line with the
+    placeholder, since it looks the name up itself, outside Tor.
   - When the session starts, or tries a bridge through it, such a
     program must exist and be a file that only the user or the system
     administrator can change, and the same must hold for every folder
@@ -914,12 +932,20 @@ optional, for a program that wants more of Tor than private connections.
       Ok(Session::new(Config::new("myapp").bridge(bridge))?)
   }
 
+  fn like_a_website() -> Result<Session, Box<dyn std::error::Error>> {
+      let line: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+                          url=https://example.com/path"
+          .parse()?;
+      let bridge = line.with_addr("192.0.2.7:443".parse()?)?;
+      Ok(Session::new(Config::new("myapp").bridge(bridge))?)
+  }
+
   fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
-      let bridge: Bridge = "webtunnel 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+      let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
                             url=https://example.com/path"
           .parse()?;
-      let webtunnel = Transport::new("/usr/bin/lyrebird", ["webtunnel"])?;
-      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(webtunnel))?)
+      let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
+      Ok(Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?)
   }
   ```
 
@@ -1378,13 +1404,14 @@ receive.
 A lab repeats this on a private Tor network, for what the live network
 cannot show the same way to everyone. In a container with no other
 network, the distribution's C Tor runs three directory authorities, five
-exit relays and a bridge with an obfs4 port, alongside a destination for
+exit relays and a bridge with an obfs4 port and the Tor Project's
+webtunnel server behind a web server, alongside a destination for
 the exits and a resolver that gives the exits its name, each on its own
 address on the loopback interface. Each scenario is traced as in the
 proof, with the lab's relays as the Tor network: a stream through an
 exit, a name looked up only by the exit, a bridge as the only relay
 connected to, an obfs4 bridge reached by the transport built in and
-through obfs4proxy, bridges that are tried and fail at each stage, onion
+through obfs4proxy, a webtunnel bridge reached by the transport built in, bridges that are tried and fail at each stage, onion
 services with their defences and with proof of work, an onion address
 whose clients are replaced while a client holds a stream open, and one
 kept from being published and published again while a client holds a
@@ -1449,6 +1476,18 @@ only what C Tor is built to provide.
   clock is within about an hour of its own. Who blocks the answers of a
   bridge, and watches, can tell the client from the Tor Project's own by
   how soon it gives up: after about ten seconds, against a minute.
+
+- webtunnel hides from whoever watches the network that a connection is
+  Tor's, behind one to a website. It does not hide the website: its
+  address, and its name, which TLS sends in the clear, are seen, as are
+  how much the connection carries and when. The TLS handshake is not that
+  of a browser, so whoever compares the two can tell them apart.
+
+- webtunnel's TLS library, rustls, writes the name of the bridge's web
+  server to the logger an application installs for the `log` crate, at the
+  level `debug`. The name is part of the secret line. An application that
+  logs at that level and uses such a bridge leaves out what the target
+  `rustls` logs. The path is never logged.
 
 - A pluggable transport's program is not bound by the crate's rules: it
   makes its own connections, outside the gate. The lab traces obfs4proxy
@@ -1583,9 +1622,10 @@ Cargo features:
 - `macros`, on by default, adds `#[underneath::main]` and
   `#[underneath::test]`, from the companion crate `underneath-macros`,
   which is released with this one at the same version.
-- `obfs4`, on by default, builds in the pluggable transport of that name,
-  from the companion crate `underneath-transports`, which is released with
-  this one at the same version.
+- `obfs4` and `webtunnel`, on by default, each build in the pluggable
+  transport of that name, from the companion crate
+  `underneath-transports`, which is released with this one at the same
+  version.
 - `static-sqlite` compiles SQLite into the build instead of linking the
   system's.
 - `proof-of-work` builds in Tor's proof of work for onion services, both

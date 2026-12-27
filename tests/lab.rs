@@ -125,7 +125,8 @@ async fn check_bridge(description: &Path) {
         .expect("a bridge");
     // The bridge may still be starting.
     patiently(&session, "the bridge", || session.check_bridge(&plain)).await;
-    for bridge in [&plain, &obfs4, &paced] {
+    let webtunnel = bridge(description, "bridge-webtunnel");
+    for bridge in [&plain, &obfs4, &paced, &webtunnel] {
         let took = session.check_bridge(bridge).await.expect("a bridge");
         eprintln!("figure: a bridge of {:?} in {took:?}", bridge.transport());
     }
@@ -153,6 +154,23 @@ async fn check_bridge(description: &Path) {
     assert_eq!(failing(&session, &closed).await, Stage::Connection);
     let other = wrapped.replace(&wrapped_at, &addr);
     assert_eq!(failing(&session, &other).await, Stage::Transport);
+    // A web server that has webtunnel at another path, one whose
+    // certificate is not the one the line asks for, and a relay, which is
+    // no web server.
+    let tunnel = webtunnel.line();
+    let (web_at, no_pin) = (webtunnel.addr().to_string(), tunnel.rfind(" cert="));
+    for wrong in [
+        tunnel.replace("/is/secret", "/is/other"),
+        tunnel[..no_pin.expect("a pinned certificate")].to_owned(),
+        tunnel.replace(&web_at, &addr),
+    ] {
+        assert_ne!(wrong, tunnel);
+        assert_eq!(failing(&session, &wrong).await, Stage::Transport);
+    }
+    assert_eq!(
+        failing(&session, &altered(tunnel, 2, 5)).await,
+        Stage::Identity
+    );
     // Where obfs4 is spoken, and no relay seen.
     let bare = line.replace(&addr, &wrapped_at);
     assert_eq!(failing(&session, &bare).await, Stage::Handshake);
@@ -326,6 +344,15 @@ async fn run(name: &str, description: &Path) {
                 on_network(description)
                     .sandboxed()
                     .bridge(line.parse().expect("a bridge")),
+            )
+            .expect("a session");
+            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
+        }
+        "webtunnel" => {
+            let session = Session::new(
+                on_network(description)
+                    .sandboxed()
+                    .bridge(bridge(description, "bridge-webtunnel")),
             )
             .expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
@@ -1238,11 +1265,24 @@ fn an_obfs4_bridge_is_reached_by_the_transport_built_in() {
     }
 }
 
+/// The bridge's web server is the only thing connected to, and its name is
+/// never looked up.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_webtunnel_bridge_is_reached_by_the_transport_built_in() {
+    let bridge = network::webtunnel_bridge();
+    proved("webtunnel", &HashSet::from([bridge]), &keeping_its_state());
+}
+
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn a_bridge_is_checked_and_fails_at_the_stage_that_is_wrong() {
     let mut reached = network::relays();
-    reached.extend([network::bridge(), network::obfs4_bridge()]);
+    reached.extend([
+        network::bridge(),
+        network::obfs4_bridge(),
+        network::webtunnel_bridge(),
+    ]);
     reached.insert(SocketAddr::new(network::bridge().ip(), 9));
     proved("check-bridge", &reached, &keeping_its_state());
 }

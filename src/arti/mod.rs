@@ -1454,7 +1454,7 @@ pub(crate) fn read_bridge(
 /// carries it.
 ///
 /// Returns `None` if no transport built in does, and otherwise what is wrong
-/// with the parameters, if anything is.
+/// with the parameters or the address, if anything is.
 pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<(), String>> {
     use arti_client::config::{ChannelMethod, HasChanMethod as _};
     let transport = underneath_transports::Transport::named(bridge.transport()?)?;
@@ -1479,8 +1479,21 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<()
             "the parameters of the bridge's line are too long".to_owned()
         ));
     }
-    let client = transport.client(target.settings());
-    Some(client.map(drop).map_err(|mistake| mistake.to_string()))
+    if let Err(mistake) = transport.client(target.settings()) {
+        return Some(Err(mistake.to_string()));
+    }
+    // A webtunnel bridge makes up the address of its line, in the block for
+    // documentation, and its server is looked up by name. That lookup would
+    // go around Tor.
+    if transport.name() == "webtunnel"
+        && let IpAddr::V6(address) = bridge.addr().ip()
+        && address.segments().starts_with(&[0x2001, 0xdb8])
+    {
+        return Some(Err("a webtunnel bridge line has a placeholder for its \
+                         address: give its web server's with Bridge::with_addr"
+            .to_owned()));
+    }
+    Some(Ok(()))
 }
 
 /// Where a stream on a given circuit leads: an address, or a name with its
@@ -2181,7 +2194,7 @@ mod tests {
         assert!(written.contains("obfs4"), "{written}");
         // Arti rejects a bridge whose transport is neither given nor built
         // in.
-        let unknown = format!("webtunnel 192.0.2.7:443 {fingerprint} url=https://example.com/");
+        let unknown = format!("snowflake 192.0.2.7:443 {fingerprint} url=https://example.com/");
         for (line, built_in) in [
             (bridges[0].line(), cfg!(feature = "obfs4")),
             (&unknown, false),

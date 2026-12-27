@@ -22,6 +22,8 @@
 //!   of it makes the crate panic.
 //! - A handshake ends within 30 seconds, whatever the bridge does.
 //! - An error says what went wrong and names no parameter of the bridge.
+//! - webtunnel's server is known by a certificate for its name from the web's
+//!   authorities, or by the one its line pins.
 //! - It contains no unsafe code of its own.
 
 #![forbid(unsafe_code)]
@@ -32,8 +34,12 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[cfg(any(feature = "obfs4", feature = "webtunnel"))]
+mod base64;
 #[cfg(feature = "obfs4")]
 mod obfs4;
+#[cfg(feature = "webtunnel")]
+mod webtunnel;
 
 /// A transport built in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +48,9 @@ pub enum Transport {
     /// obfs4, which makes a connection look like random bytes.
     #[cfg(feature = "obfs4")]
     Obfs4,
+    /// webtunnel, which makes a connection look like one to a website.
+    #[cfg(feature = "webtunnel")]
+    Webtunnel,
 }
 
 impl Transport {
@@ -49,17 +58,21 @@ impl Transport {
     pub const ALL: &[Self] = &[
         #[cfg(feature = "obfs4")]
         Self::Obfs4,
+        #[cfg(feature = "webtunnel")]
+        Self::Webtunnel,
     ];
 
     /// The names of the transports this crate can contain, each that of the
     /// feature which builds it in.
-    pub const FEATURES: &[&str] = &["obfs4"];
+    pub const FEATURES: &[&str] = &["obfs4", "webtunnel"];
 
     /// Returns the name of the transport in a bridge line.
     pub fn name(self) -> &'static str {
         match self {
             #[cfg(feature = "obfs4")]
             Self::Obfs4 => "obfs4",
+            #[cfg(feature = "webtunnel")]
+            Self::Webtunnel => "webtunnel",
         }
     }
 
@@ -80,7 +93,7 @@ impl Transport {
     /// Returns [`ParametersError`] if a parameter the transport needs is
     /// missing or cannot be read.
     #[cfg_attr(
-        not(feature = "obfs4"),
+        not(any(feature = "obfs4", feature = "webtunnel")),
         expect(
             unused_variables,
             clippy::needless_pass_by_value,
@@ -96,6 +109,10 @@ impl Transport {
             Self::Obfs4 => obfs4::Bridge::read(parameters)
                 .map(|bridge| Client(Kind::Obfs4(bridge)))
                 .map_err(ParametersError),
+            #[cfg(feature = "webtunnel")]
+            Self::Webtunnel => webtunnel::Bridge::read(parameters)
+                .map(|bridge| Client(Kind::Webtunnel(bridge)))
+                .map_err(ParametersError),
         }
     }
 }
@@ -108,6 +125,8 @@ pub struct Client(Kind);
 enum Kind {
     #[cfg(feature = "obfs4")]
     Obfs4(obfs4::Bridge),
+    #[cfg(feature = "webtunnel")]
+    Webtunnel(webtunnel::Bridge),
 }
 
 impl Client {
@@ -134,7 +153,7 @@ impl Client {
     /// transport; and `io::ErrorKind::TimedOut` if the handshake takes
     /// longer than 30 seconds.
     #[cfg_attr(
-        not(feature = "obfs4"),
+        not(any(feature = "obfs4", feature = "webtunnel")),
         expect(unused_variables, reason = "there is no transport to carry it"),
         expect(clippy::unused_async, reason = "there is no transport to wait for")
     )]
@@ -147,14 +166,11 @@ impl Client {
             #[cfg(feature = "obfs4")]
             Kind::Obfs4(bridge) => {
                 let keys = obfs4::Keys::generate()?;
-                let connected = obfs4::shake_hands(bridge, keys, connecting.await?);
-                match tokio::time::timeout(HANDSHAKE, connected).await {
-                    Ok(connected) => Ok(Stream(Box::new(connected?))),
-                    Err(_) => Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "the bridge did not answer in time",
-                    )),
-                }
+                in_time(obfs4::shake_hands(bridge, keys, connecting.await?)).await
+            }
+            #[cfg(feature = "webtunnel")]
+            Kind::Webtunnel(bridge) => {
+                in_time(webtunnel::shake_hands(bridge, connecting.await?)).await
             }
         }
     }
@@ -166,8 +182,22 @@ impl std::fmt::Debug for Client {
     }
 }
 
+/// Waits for a handshake as long as one may take.
+#[cfg(any(feature = "obfs4", feature = "webtunnel"))]
+async fn in_time<T: Carry + 'static>(
+    connected: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<Stream> {
+    match tokio::time::timeout(HANDSHAKE, connected).await {
+        Ok(connected) => Ok(Stream(Box::new(connected?))),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the bridge did not answer in time",
+        )),
+    }
+}
+
 /// How long a handshake may take.
-#[cfg(feature = "obfs4")]
+#[cfg(any(feature = "obfs4", feature = "webtunnel"))]
 const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The error returned when a bridge line's parameters cannot be used. It

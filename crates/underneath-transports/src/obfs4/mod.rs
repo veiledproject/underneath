@@ -72,7 +72,8 @@ impl Bridge {
             }
         }
         let cert = cert.ok_or("an obfs4 bridge line has no cert")?;
-        let cert = certificate(cert).ok_or("the cert of an obfs4 bridge line cannot be read")?;
+        let cert: [u8; 52] =
+            crate::base64::decode(cert).ok_or("the cert of an obfs4 bridge line cannot be read")?;
         let pace = match pace.ok_or("an obfs4 bridge line has no iat-mode")? {
             "0" => Pace::AtOnce,
             "1" => Pace::Paused,
@@ -88,36 +89,6 @@ impl Bridge {
         identity.key.copy_from_slice(key);
         Ok(Self { identity, pace })
     }
-}
-
-/// Reads the 52 bytes of a `cert`: Base64 without its two padding
-/// characters.
-fn certificate(text: &str) -> Option<[u8; 52]> {
-    let mut bytes = [0; 52];
-    if text.len() != 70 {
-        return None;
-    }
-    let mut left = bytes.iter_mut();
-    for group in text.as_bytes().chunks(4) {
-        let mut number = 0_u32;
-        for index in 0..4 {
-            let digit = match group.get(index) {
-                Some(byte @ b'A'..=b'Z') => byte.checked_sub(b'A')?,
-                Some(byte @ b'a'..=b'z') => byte.checked_sub(b'a')?.checked_add(26)?,
-                Some(byte @ b'0'..=b'9') => byte.checked_sub(b'0')?.checked_add(52)?,
-                Some(b'+') => 62,
-                Some(b'/') => 63,
-                Some(_) => return None,
-                None => 0,
-            };
-            number = number << 6 | u32::from(digit);
-        }
-        let [_, decoded @ ..] = number.to_be_bytes();
-        for (byte, place) in decoded.into_iter().zip(left.by_ref()) {
-            *place = byte;
-        }
-    }
-    Some(bytes)
 }
 
 /// Makes the handshake with `bridge` over `stream`, with new `keys`.

@@ -11,6 +11,8 @@ Each is a feature of the same name:
 
 - `obfs4` makes the connection look like random bytes, and answers only a
   client that knows the bridge's key.
+- `webtunnel` makes the connection look like one to a website, which
+  carries Tor for a client that knows the bridge's path.
 
 A transport is given a stream that is already connected to the bridge,
 and returns the stream that carries Tor. The crate opens no socket, looks

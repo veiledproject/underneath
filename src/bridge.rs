@@ -4,9 +4,9 @@
 //! A bridge is a relay that is not listed in the Tor network's directory,
 //! through which a client reaches the network where the listed relays are
 //! blocked. A pluggable transport carries connections to bridges in a form a
-//! censor does not recognize. obfs4 is built in, with the feature `obfs4`,
-//! which is on by default; any other is a program, given as a
-//! [`Transport`]. A session given bridges
+//! censor does not recognize. obfs4 and webtunnel are built in, each with the
+//! feature of its name, which is on by default; any other is a program,
+//! given as a [`Transport`]. A session given bridges
 //! makes Tor's own connections to them alone.
 //! [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
 //! before it is used. A [`Relay`] is what
@@ -31,7 +31,9 @@ use std::str::FromStr;
 /// learns it can have the bridge blocked. The `Debug` form shows only that
 /// this is a bridge and which transport it names, and there is no
 /// `Display` form. [`Bridge::line`] reveals the line, for an application
-/// that writes it back to where it keeps it.
+/// that writes it back to where it keeps it. The TLS library that webtunnel
+/// uses logs the name of the bridge's web server, as the guide's
+/// Limitations say.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Bridge {
     addr: SocketAddr,
@@ -41,8 +43,9 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// Returns the address of the bridge: where Tor's connection goes or,
-    /// with a transport that is a program, where the program connects.
+    /// Returns the address in the bridge's line: where Tor's connection goes
+    /// or, with a transport that is a program, where most programs connect.
+    /// A program for webtunnel looks up the name in the line instead.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -61,6 +64,49 @@ impl Bridge {
     /// anyone who should not know the bridge.
     pub fn line(&self) -> &str {
         &self.line
+    }
+
+    /// Returns this bridge at the address `addr`, with everything else as
+    /// its line has it.
+    ///
+    /// A webtunnel bridge line names its web server in `url=`, and has a
+    /// placeholder in `2001:db8::/32` for the address. The transport built
+    /// in connects to the address in the line, since Underneath looks up no
+    /// name outside Tor: give it that of the web server, with the port of
+    /// the `url`, which is 443 if it has none.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`BridgeError::Malformed`] if the line would be longer
+    /// than 4096 bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::bridge::Bridge;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let given: Bridge = "webtunnel [2001:db8::1]:443 \
+    ///                      4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+    ///                      url=https://example.com/path"
+    ///     .parse()?;
+    /// let bridge = given.with_addr("192.0.2.7:443".parse()?)?;
+    /// assert_eq!(bridge.addr(), "192.0.2.7:443".parse()?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_addr(&self, addr: SocketAddr) -> Result<Self, BridgeError> {
+        // The line is Arti's own form of it: the transport, if any, and
+        // the address, each followed by one space.
+        let place = usize::from(self.transport.is_some());
+        let addr = addr.to_string();
+        let words: Vec<&str> = self
+            .line
+            .split(' ')
+            .enumerate()
+            .map(|(index, word)| if index == place { &addr } else { word })
+            .collect();
+        words.join(" ").parse()
     }
 }
 
@@ -167,8 +213,8 @@ impl From<BridgeError> for std::io::Error {
 /// A pluggable transport: a program the Tor client starts to carry the
 /// connections to bridges that name one of its transports.
 ///
-/// A bridge of a transport built in, which is obfs4, needs no program. One
-/// given for it all the same is used in place of the one built in.
+/// A bridge of a transport built in, which are obfs4 and webtunnel, needs no
+/// program. One given for it all the same is used in place of the one built in.
 ///
 /// The program makes its own connections to the network, outside the
 /// crate's connections to relays and outside the exposure gate's view. It
@@ -413,6 +459,29 @@ mod tests {
     use super::*;
 
     const FINGERPRINT: &str = "4352E58420E68F5E40BF7C74FADDCCD9D1349413";
+
+    #[test]
+    fn a_bridge_is_moved_to_another_address_with_the_rest_of_its_line() {
+        let v6: SocketAddr = "[2001:db8::7]:8443".parse().unwrap();
+        for line in [
+            format!("192.0.2.7:443 {FINGERPRINT}"),
+            format!(
+                "Bridge webtunnel [2001:db8::1]:443 {FINGERPRINT} url=https://a.example/b ver=1"
+            ),
+        ] {
+            let bridge: Bridge = line.parse().unwrap();
+            let moved = bridge.with_addr(v6).unwrap();
+            assert_eq!(moved.addr(), v6);
+            assert_eq!(moved.transport(), bridge.transport());
+            assert_ne!(moved, bridge);
+            assert_eq!(moved.with_addr(bridge.addr()).unwrap(), bridge);
+        }
+        // The longest line there is has no room for a longer address.
+        let line = format!("webtunnel 192.0.2.7:443 {FINGERPRINT} url=");
+        let long = "x".repeat(LONGEST_LINE - line.len());
+        let bridge: Bridge = format!("{line}{long}").parse().unwrap();
+        assert_eq!(bridge.with_addr(v6), Err(BridgeError::Malformed));
+    }
 
     #[test]
     fn a_bridge_line_is_read_as_tor_writes_it() {

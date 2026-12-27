@@ -238,9 +238,9 @@
 //!
 //! On a network that blocks Tor, the session reaches it through bridges.
 //! A bridge that names a transport is reached in a form a censor does not
-//! recognize. obfs4 is built in, with the feature `obfs4`, which is on by
-//! default. For any other, the application gives a program, as a
-//! [`Transport`](bridge::Transport):
+//! recognize. obfs4 and webtunnel are built in, each with the feature of its
+//! name, which is on by default. For any other, the application gives a
+//! program, as a [`Transport`](bridge::Transport):
 //!
 //! ```no_run
 //! use underneath::bridge::{Bridge, Transport};
@@ -253,11 +253,18 @@
 //!     .parse()?;
 //! let session = Session::new(Config::new("myapp").bridge(bridge))?;
 //!
-//! let bridge: Bridge = "webtunnel 192.0.2.7:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+//! // A webtunnel line has a placeholder where its web server's address goes.
+//! let line: Bridge = "webtunnel [2001:db8::1]:443 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+//!                     url=https://example.com/path"
+//!     .parse()?;
+//! let bridge = line.with_addr("192.0.2.7:443".parse()?)?;
+//! let session = Session::new(Config::new("myapp").bridge(bridge))?;
+//!
+//! let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
 //!                       url=https://example.com/path"
 //!     .parse()?;
-//! let webtunnel = Transport::new("/usr/bin/lyrebird", ["webtunnel"])?;
-//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(webtunnel))?;
+//! let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
+//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -339,8 +346,8 @@
 //!   #[underneath::main]
 //!   fn main() {}
 //!   ```
-//! - `obfs4`, on by default: the obfs4 transport built in, for bridges
-//!   whose line names it. Without it, they need a program.
+//! - `obfs4` and `webtunnel`, on by default: the transport of that name built
+//!   in, for bridges whose line names it. Without it, they need a program.
 //! - `static-sqlite`: compiles SQLite, which holds the Tor client's
 //!   directory cache, into the build instead of linking the system's.
 //! - `proof-of-work`: Tor's proof of work for onion services, both requested

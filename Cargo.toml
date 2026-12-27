@@ -35,13 +35,15 @@ include = [
 ]
 
 [features]
-default = ["macros", "obfs4"]
+default = ["macros", "obfs4", "webtunnel"]
 # `#[underneath::main]` and `#[underneath::test]`, which run an `async fn`
 # on the crate's runtime.
 macros = ["dep:underneath-macros"]
 # The obfs4 transport built in, for bridges whose line begins with `obfs4`.
 # Without it, such a bridge needs a program (`Config::transport`).
 obfs4 = ["underneath-transports/obfs4"]
+# The webtunnel transport built in, in the same way.
+webtunnel = ["underneath-transports/webtunnel"]
 # Compiles SQLite, which holds Arti's directory cache, into the build
 # instead of linking the system's.
 static-sqlite = ["arti-client/static-sqlite"]

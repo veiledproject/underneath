@@ -23,10 +23,17 @@ follows Underneath's pin, as the guide's Building section says.
   program, in strict and sandboxed sessions too, and its connection is set
   up by `Config::on_relay_socket`. `Session::new` fails if the line lacks
   a parameter obfs4 needs, has one that cannot be read, or has more than
-  510 bytes of them. A program given
-  for obfs4 with `Config::transport` is used in place of the one built in.
-  An application that turns the default features off names `obfs4` to have
-  it. The code is in a new companion crate, `underneath-transports`.
+  510 bytes of them. A program given for obfs4 with `Config::transport` is
+  used in place of the one built in. An application that turns the default
+  features off names `obfs4` to have it. The code is in a new companion
+  crate, `underneath-transports`.
+- The webtunnel pluggable transport is built in, in the same way, behind
+  the feature `webtunnel`, which is on by default. The lines Tor gives out
+  name the bridge's web server and have a placeholder for its address.
+  Underneath looks up no name outside Tor, so the application gives the
+  address with `Bridge::with_addr`, and `Session::new` fails for a line
+  that still has the placeholder.
+- `Bridge::with_addr`: the same bridge at another address.
 - `Session::check_bridge`, and the blocking form: tries one bridge apart
   from the session's Tor client, and returns how long it took to reach.
   A bridge that does not work fails with `ErrorKind::Bridge`, which holds

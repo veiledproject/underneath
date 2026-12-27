@@ -28,6 +28,8 @@ obfs4 = [
     "dep:subtle",
     "dep:zeroize",
 ]
+# The webtunnel transport.
+webtunnel = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 
 [dependencies]
 tokio = { version = "1.55", default-features = false, features = ["io-util", "time"] }
@@ -40,12 +42,20 @@ bytes = { version = "1", optional = true }
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
 fiat-crypto = { version = "0.3", default-features = false, optional = true }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
+# TLS for webtunnel, with the provider and the versions Underneath builds
+# anyway, and the authorities of the web, compiled in because the crate
+# reads no file.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 salsa20 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 siphasher = { version = "1", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
+# The certificates of the tests' web server.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.55", features = ["io-util", "macros", "rt", "test-util", "time"] }
 
 [lints.rust]

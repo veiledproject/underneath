@@ -7,6 +7,21 @@ implementation is its own, written from the specification in the
 [Tor Project](https://www.torproject.org)'s lyrebird and checked against
 values recorded from lyrebird.
 
+## webtunnel
+
+The webtunnel protocol was designed by the
+[Tor Project](https://www.torproject.org). Underneath's implementation is
+its own, written after the Tor Project's client and server, which define
+the protocol, and tested against that server. They are licensed under the
+MIT licence. Their copyright notice is:
+
+    Copyright 2022 The Tor Project
+
+The certificate authorities it trusts are those of Mozilla's root program,
+from the crate `webpki-roots`, under the licence CDLA-Permissive-2.0. An
+application given out with that data includes the licence's text, which is
+in that crate.
+
 ## Arti
 
 Underneath's Tor client is Arti, the
