@@ -953,8 +953,10 @@ struct OwnRelays {
     observer: Option<Observer>,
     /// The private addresses already reported to the observer.
     told: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
-    /// Whether the names of bridges' servers may be looked up.
-    lookup: bool,
+    /// Who looks up the names of bridges' servers.
+    lookup: crate::bridge::Lookup,
+    /// Whether the session is on a private network.
+    private_network: bool,
     /// The bridges that alone may be connected to, if the relays may not.
     only: Option<OnlyBridges>,
     /// What a client goes by, once it is one's connections.
@@ -1111,7 +1113,8 @@ impl OwnRelays {
             gate: config.gate.clone(),
             observer: config.observer.clone(),
             told: Mutex::default(),
-            lookup: config.bridge_lookup,
+            lookup: config.bridge_lookup.clone(),
+            private_network: config.on_private_network(),
             only: None,
             going: None,
             went: Arc::default(),
@@ -1203,18 +1206,11 @@ impl ConnectRelay for OwnRelays {
 
     // Not an exposure: like the connection to a relay, it is what reaching
     // Tor takes.
-    fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
-        // No bridge that needs one gets here: a second line of defence.
-        if !self.lookup {
-            return Box::pin(async {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "the session refuses the lookup of a bridge's own server",
-                ))
-            });
-        }
+    fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
         Box::pin(async move {
-            let found = crate::direct::bridge_server(server, port).await?;
+            let found =
+                crate::direct::bridge_server(&self.lookup, self.private_network, server, port)
+                    .await?;
             if let Some(only) = &self.only {
                 only.found(&found);
             }
@@ -1257,7 +1253,7 @@ impl Session {
     /// its address and a server that is not on the Internet
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), one whose
     /// server would be looked up by a session that refuses it
-    /// ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)), or
+    /// ([`Lookup::refused`](crate::bridge::Lookup::refused)), or
     /// a bridge at a private address the session refuses. These are checked without touching the
     /// file system or the network. What only the system can tell, such as
     /// whether a transport's program is safe to run, is checked when the
@@ -1722,9 +1718,9 @@ impl Session {
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) sets up.
     /// The service learns the user's address, that they ask for a bridge, and
     /// which transports the session has. Whoever watches the network sees a
-    /// connection to the service, and the system's resolver is asked for its
-    /// name, unless [`Request`](crate::bridge::Request) says otherwise. It
-    /// says nothing of the application.
+    /// connection to the service, and its name is looked up as
+    /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) says, unless
+    /// [`Request`](crate::bridge::Request) gives its address. It says nothing of the application.
     ///
     /// # Errors
     ///
@@ -3530,7 +3526,9 @@ impl Shared {
     /// Returns whether the session could use `bridge`, which the Tor Project
     /// gave, however it is to reach the Tor network.
     fn may_use_given(&self, bridge: &crate::bridge::Bridge) -> bool {
-        crate::net::zone::is_public(bridge.addr().ip())
+        let at = bridge.addr().ip();
+        crate::net::zone::is_public(at)
+            && (self.config.on_private_network() || !crate::net::zone::is_for_testing(at))
             && self.config.check_bridge(bridge).is_ok()
             // A program would take a server in the line that the transport
             // built in refuses, such as one on the machine's own network.
@@ -4125,7 +4123,7 @@ mod tests {
     fn offline(application: &str) -> Config {
         Config::new(application)
             .keep(crate::Keep::Nothing)
-            .without_bridge_lookup()
+            .bridge_lookup(crate::bridge::Lookup::refused())
             .on_relay_socket(|_, _| Err(std::io::Error::other("the tests reach no relay")))
     }
 
@@ -4278,7 +4276,7 @@ mod tests {
             Config::new("underneath-test")
                 .keep(crate::Keep::Nothing)
                 .on_relay_socket(|_, _| Err(std::io::Error::other("the tests reach no relay")))
-                .without_bridge_lookup()
+                .bridge_lookup(crate::bridge::Lookup::refused())
         };
         let named = line("[2001:db8::1]:443", "bridge.example.com");
         let refused = |error: &std::io::Error| {
@@ -4295,7 +4293,10 @@ mod tests {
         refused(&session.check_bridge(&named).await.unwrap_err());
         // Whatever asks for it.
         let relays = OwnRelays::new(&config());
-        let error = relays.find("bridge.example.com", 443).await.unwrap_err();
+        let error = relays
+            .find_server("bridge.example.com", 443)
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         // Nothing is looked up for these.
         for bridge in [
@@ -4308,6 +4309,136 @@ mod tests {
             let stage = crate::bridge::Stage::Connection;
             assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
         }
+    }
+
+    /// The application's resolver is asked for a bridge's server, in strict
+    /// mode too. What it returns is held to what the system's is, and what
+    /// goes wrong in it fails that lookup alone.
+    #[cfg(feature = "webtunnel")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resolver_of_the_applications_is_asked_for_a_bridges_server() {
+        use std::net::IpAddr;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let tried = Arc::new(Mutex::new(Vec::new()));
+        let (noted, seen) = (Arc::clone(&asked), Arc::clone(&tried));
+        let lookup = crate::bridge::Lookup::by(move |name| {
+            crate::locked(&noted).push(name.clone());
+            assert_ne!(name, "at-once.example.com", "as it is meant to");
+            async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_ne!(name, "later.example.com", "as it is meant to");
+                let found: &[&str] = match name.as_str() {
+                    "good.example.com" => &["10.0.0.1", "8.8.8.8", "198.18.0.1", "2001:4860::8"],
+                    "private.example.com" => &["198.18.0.1", "127.0.0.1", "fe80::1"],
+                    "none.example.com" => &[],
+                    _ => return Err(std::io::ErrorKind::HostUnreachable.into()),
+                };
+                Ok(found
+                    .iter()
+                    .map(|ip| ip.parse::<IpAddr>().unwrap())
+                    .collect())
+            }
+        });
+        let config = Config::new("underneath-test")
+            .keep(crate::Keep::Nothing)
+            .strict()
+            .bridge_lookup(lookup)
+            .on_relay_socket(move |_, relay| {
+                crate::locked(&seen).push(relay.addr().to_string());
+                Err(std::io::Error::other("the tests reach no relay"))
+            });
+        let relays = OwnRelays::new(&config);
+        let session = Session::new(config).unwrap();
+        let bridge: crate::bridge::Bridge = "webtunnel [2001:db8::1]:443 \
+             0123456789ABCDEF0123456789ABCDEF01234567 url=https://good.example.com/path"
+            .parse()
+            .unwrap();
+        let error = session.check_bridge(&bridge).await.unwrap_err();
+        let stage = crate::bridge::Stage::Connection;
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
+        assert_eq!(*crate::locked(&asked), ["good.example.com"]);
+        assert_eq!(
+            *crate::locked(&tried),
+            ["8.8.8.8:443", "[2001:4860::8]:443"]
+        );
+        for (name, kind) in [
+            ("private", std::io::ErrorKind::NotFound),
+            ("none", std::io::ErrorKind::NotFound),
+            ("fails", std::io::ErrorKind::HostUnreachable),
+            ("at-once", std::io::ErrorKind::Other),
+            ("later", std::io::ErrorKind::Other),
+        ] {
+            let name = format!("{name}.example.com");
+            let error = relays.find_server(&name, 443).await.unwrap_err();
+            assert_eq!(error.kind(), kind, "{name}");
+        }
+        assert_eq!(crate::locked(&tried).len(), 2);
+        assert!(relays.find_server("good.example.com.", 443).await.is_ok());
+        assert_eq!(crate::locked(&asked).last().unwrap(), "good.example.com");
+        session.close().unwrap();
+    }
+
+    /// A resolver that never answers holds nothing up for longer than the
+    /// system's may, and is then dropped.
+    #[tokio::test]
+    async fn a_resolver_that_does_not_answer_is_given_up() {
+        struct Held(Arc<AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&dropped);
+        let config =
+            offline("underneath-test").bridge_lookup(crate::bridge::Lookup::by(move |_| {
+                let held = Held(Arc::clone(&held));
+                async move {
+                    std::future::pending::<()>().await;
+                    drop(held);
+                    Ok(Vec::new())
+                }
+            }));
+        let relays = OwnRelays::new(&config);
+        let looking = relays.find_server("bridge.example.com", 443);
+        assert_eq!(
+            looking.await.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// A name the application uses goes to Tor or nowhere: the resolver for
+    /// what reaching Tor takes never hears of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_resolver_for_reaching_tor_never_sees_a_name_the_application_uses() {
+        use crate::net::{TcpStream, UdpSocket, lookup_host};
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let noted = Arc::clone(&asked);
+        let config = offline("underneath-test-own-names").bridge_lookup(crate::bridge::Lookup::by(
+            move |name| {
+                crate::locked(&noted).push(name);
+                async { Ok(vec![IpAddr::from([8, 8, 8, 8])]) }
+            },
+        ));
+        let session = Session::new(config).unwrap();
+        let net = session.net();
+        let name = "application.example.com";
+        let at = (name, 443);
+        let brief = Duration::from_millis(500);
+        let _ = tokio::time::timeout(brief, TcpStream::connect(&net, at)).await;
+        let _ =
+            tokio::time::timeout(brief, async { lookup_host(&net, at).await.map(|_| ()) }).await;
+        let _ = tokio::time::timeout(brief, crate::names::lookup(&net, name)).await;
+        let _ = tokio::time::timeout(brief, async {
+            UdpSocket::bind(&net, "127.0.0.1:0")
+                .await?
+                .connect(at)
+                .await
+        })
+        .await;
+        assert_eq!(*crate::locked(&asked), Vec::<String>::new());
+        session.close().unwrap();
     }
 
     /// A strict session tries a bridge of a transport built in, which is no
@@ -4713,7 +4844,7 @@ mod tests {
     async fn a_kept_bridge_that_fails_without_a_network_ends_the_start() {
         let config = Config::new("underneath-test-kept-nowhere")
             .keep(crate::Keep::Nothing)
-            .without_bridge_lookup()
+            .bridge_lookup(crate::bridge::Lookup::refused())
             .on_relay_socket(|_, _| Err(std::io::ErrorKind::NetworkUnreachable.into()));
         let session = Session::new(config).unwrap();
         let bridge = bridge_at("8.8.8.8:443".parse().unwrap());
@@ -4965,7 +5096,7 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            !session.shared.config.bridge_lookup,
+            !session.shared.config.bridge_lookup.is_allowed(),
             "it could leave the machine"
         );
         impatient(&session, Duration::from_millis(1500)).await;
@@ -5022,7 +5153,7 @@ mod tests {
         let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
         let config = Config::new("underneath-test-nowhere")
             .keep(crate::Keep::Nothing)
-            .without_bridge_lookup()
+            .bridge_lookup(crate::bridge::Lookup::refused())
             .on_relay_socket(|_, _| Err(std::io::ErrorKind::NetworkUnreachable.into()))
             .reach(Reach::automatic().prefer([bridge]));
         let (error, seen) = given_up(config).await;

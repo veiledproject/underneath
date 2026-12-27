@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::bridge::Relay;
 use crate::gate::{Exposure, Gate};
+use crate::lookup::Lookup;
 use crate::names::Names;
 use crate::net::TcpSocket;
 use crate::onion::ClientKey;
@@ -111,8 +112,8 @@ pub struct Config {
     pub(crate) identity: Option<Given>,
     pub(crate) sandboxed: bool,
     pub(crate) relay_setup: Option<RelaySetup>,
-    /// Whether the names of bridges' own servers may be looked up.
-    pub(crate) bridge_lookup: bool,
+    /// Who looks up the names of bridges' own servers.
+    pub(crate) bridge_lookup: Lookup,
     pub(crate) mode: Mode,
     pub(crate) bridges: Vec<crate::bridge::Bridge>,
     /// What an automatic session asks the Tor Project for, if it may.
@@ -178,7 +179,7 @@ impl Config {
             identity: None,
             sandboxed: false,
             relay_setup: None,
-            bridge_lookup: true,
+            bridge_lookup: Lookup::default(),
             mode: Mode::default(),
             bridges: Vec::new(),
             #[cfg(feature = "fetch-bridges")]
@@ -332,7 +333,7 @@ impl Config {
         request.check()?;
         #[cfg(feature = "private-network")]
         self.check_service(request)?;
-        request.check_lookup(self.bridge_lookup)
+        request.check_lookup(self.bridge_lookup.is_allowed())
     }
 
     /// Fails if `request` is made to a service of a private network's by a
@@ -403,7 +404,7 @@ impl Config {
             // The bridge is named by its transport alone: its address
             // is a secret, and an error's message ends up in logs.
             match crate::arti::check_built_in(bridge) {
-                Some(Ok(true)) if !self.bridge_lookup => {
+                Some(Ok(true)) if !self.bridge_lookup.is_allowed() => {
                     return Err(Error::invalid_config(
                         "a bridge needs the lookup of its server's name, which the session \
                          refuses: give the server's address with Bridge::with_addr",
@@ -593,11 +594,10 @@ impl Config {
     /// is given its address as a relay's.
     ///
     /// It does not cover the lookup of a webtunnel or meek bridge's server, or
-    /// of that service, which the system's resolver makes by its own ways. An application that takes the
-    /// machine's traffic into a tunnel of its own, or keeps Tor's connections
-    /// to one interface, gives such a bridge its server's address with
-    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr), and rules the
-    /// lookup out with [`Config::without_bridge_lookup`].
+    /// of that service, which the system's resolver makes by its own ways. An
+    /// application that takes the machine's traffic into a tunnel of its own,
+    /// or keeps Tor's connections to one interface, makes that lookup itself,
+    /// with [`Config::bridge_lookup`].
     #[must_use]
     pub fn on_relay_socket(
         mut self,
@@ -607,31 +607,32 @@ impl Config {
         self
     }
 
-    /// Refuses to look up the name of a bridge's own server, and that of the
-    /// service that gives bridges.
+    /// Sets who looks up the names that reaching Tor takes: the system's
+    /// resolver, which is the default, a resolver of the application's, or
+    /// nobody.
     ///
-    /// A webtunnel or meek bridge whose line has a placeholder for its address
-    /// is found by a lookup of its web server's name, with the system's
-    /// resolver, outside Tor. It shows that name to whoever runs or watches
-    /// the resolver. By default it is allowed, in strict mode too, since it
-    /// is part of reaching Tor and carries nothing of the application's.
-    ///
-    /// With this, [`Session::new`](crate::Session::new) and
-    /// [`Session::check_bridge`](crate::Session::check_bridge) fail with
-    /// [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig) for
-    /// such a bridge, and say why. Give it its server's address with
-    /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) instead. The
-    /// connection to the bridge still shows the server's name to whoever
-    /// watches it, unless the line has a `servername`.
-    ///
-    /// `Session::fetch_bridges` fails in the same way for a request without
-    /// the address of the service, and an automatic session makes none.
+    /// [`Lookup`] says which names these are. A lookup is no exposure, since
+    /// it is part of reaching Tor and carries nothing of the application's, so
+    /// strict mode changes nothing here. It shows the name to whoever answers
+    /// it, or watches.
     ///
     /// It does not bind the program of a
     /// [`Transport`](crate::bridge::Transport), which makes its own lookups.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use underneath::bridge::Lookup;
+    /// use underneath::{Config, Session};
+    ///
+    /// // A bridge that needs a lookup is refused.
+    /// let session = Session::new(Config::new("myapp").bridge_lookup(Lookup::refused()))?;
+    /// # drop(session);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
-    pub fn without_bridge_lookup(mut self) -> Self {
-        self.bridge_lookup = false;
+    pub fn bridge_lookup(mut self, lookup: Lookup) -> Self {
+        self.bridge_lookup = lookup;
         self
     }
 
@@ -787,8 +788,8 @@ impl Config {
     /// What it takes to reach Tor is no exposure: the Tor client's
     /// connections to its relays and bridges, the lookup of a webtunnel or
     /// meek bridge's own server
-    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), which
-    /// [`Config::without_bridge_lookup`] refuses, and a request for bridges,
+    /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), which goes as
+    /// [`Config::bridge_lookup`] says, and a request for bridges,
     /// which only an automatic session makes by itself.
     ///
     /// A system socket's own pair

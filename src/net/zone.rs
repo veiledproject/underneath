@@ -122,8 +122,8 @@ pub fn is_destination(address: IpAddr) -> bool {
 /// a block kept for a use of its own, such as the addresses shared behind a
 /// carrier's translator, which overlay networks use as well.
 ///
-/// The block for testing networks, 198.18.0.0/15, counts as public: private
-/// Tor networks are built in it.
+/// The block for testing networks counts as public, since private Tor networks
+/// are built in it: [`is_for_testing`] tells it apart.
 pub(crate) fn is_public(address: IpAddr) -> bool {
     if !is_destination(address) || zone(address) != Zone::Tor {
         return false;
@@ -142,6 +142,12 @@ pub(crate) fn is_public(address: IpAddr) -> bool {
                     .all(|v4| is_public(v4.into()))
         }
     }
+}
+
+/// Returns whether `address` is in the block for testing networks,
+/// 198.18.0.0/15 (RFC 2544), in which no server on the Internet is.
+pub(crate) fn is_for_testing(address: IpAddr) -> bool {
+    matches!(canonical(address), IpAddr::V4(v4) if matches!(v4.octets(), [198, 18..=19, ..]))
 }
 
 fn is_destination_v4(v4: Ipv4Addr) -> bool {
@@ -324,6 +330,20 @@ mod tests {
             "::ffff:8.8.8.8",
         ] {
             assert!(!is_private(ip(public)), "{public}");
+        }
+    }
+
+    #[test]
+    fn the_block_for_testing_networks_is_told_apart() {
+        for (address, testing) in [
+            ("198.18.0.0", true),
+            ("198.19.255.255", true),
+            ("::ffff:198.18.0.1", true),
+            ("198.17.255.255", false),
+            ("198.20.0.0", false),
+            ("2001:4860::8", false),
+        ] {
+            assert_eq!(is_for_testing(ip(address)), testing, "{address}");
         }
     }
 

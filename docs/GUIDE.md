@@ -277,14 +277,14 @@ transports, and, behind a feature, `private_network`. Behind these types:
 - **Reaching Tor is the one thing done without it.** The Tor client
   connects to its relays, or to the bridges the session is given, directly:
   there is no way through Tor yet. The name of a webtunnel or meek bridge's
-  own server is looked up in the same way, with the system's resolver, when
-  the bridge's line has no address for it. A session that may fetch bridges
-  asks the Tor Project's service for them in the same way, once nothing else
-  works or the application says so. These connections and lookups
-  carry nothing of the application's: what it connects to, looks up or
-  sends waits until there is a way through Tor, and fails if there is none.
-  They are no exposures, so strict mode does not refuse them. What they show,
-  and to whom:
+  own server is looked up in the same way, as `Config::bridge_lookup` says,
+  when the bridge's line has no address for it. A session that may fetch
+  bridges asks the Tor Project's service for them in the same way, once
+  nothing else works or the application says so. These connections and lookups
+  carry nothing of the application's: what it connects to, looks up or sends
+  waits until there is a way through Tor, and fails if there is none. They are
+  no exposures, so strict mode does not refuse them. What they show, and to
+  whom:
 
   | Step | Who sees it | What they learn | To avoid it |
   |---|---|---|---|
@@ -292,7 +292,7 @@ transports, and, behind a feature, `private_network`. Behind these types:
   | A connection to a bridge | The same | The bridge's address. Without a transport it can be recognized as Tor's, and with obfs4, webtunnel or meek it is made to look like something else | |
   | The TLS handshake with a webtunnel bridge | The same | The web server's name, or the `servername` of the line in its place | A line with a `servername` |
   | The TLS handshake with a meek bridge | The same | The name of the website in front of it, the line's `front` | |
-  | The lookup of a webtunnel or meek bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Config::without_bridge_lookup` to rule the lookup out |
+  | The lookup of a webtunnel or meek bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Lookup::refused` to rule the lookup out |
   | A request for bridges | Whoever watches the machine's network, and whoever runs the resolver | That it asks the Tor Project for bridges: the name of the service | `Request::by_meek` with `never_direct`; `Request::at` for the resolver; `without_fetching`, and no call of `fetch_bridges`, to make none |
   | The same | The Tor Project's service, or the website in front of meek | The machine's address. The service also learns the country, if the application gives it, and which transports the session has | `without_fetching`, and no call of `fetch_bridges` |
 
@@ -880,7 +880,7 @@ Some applications need more than that:
 |---|---|
 | A phone app, or a sandboxed one | Only the transports built in work. Set `Config::state_folder` and `Config::identity`, so that the way that worked and the bridges are kept |
 | One whose users may be at risk | Ask them before the first start, and use `Reach::bridges` or `never_direct`: a failed try of the relays shows whoever watches the network that the user reached for Tor, and so does an open request for bridges |
-| One that takes the machine's traffic into a tunnel | `Config::without_bridge_lookup`, with `Bridge::with_addr` and `Request::at`, so that no lookup goes into the tunnel |
+| One that takes the machine's traffic into a tunnel | `Config::on_relay_socket`, to keep Tor's connections out of the tunnel, and `Config::bridge_lookup` with `Lookup::by`, to keep the lookups that reaching Tor takes out of it |
 
 ```rust,no_run
 use underneath::bridge::Bridge;
@@ -1028,7 +1028,7 @@ What the difference means to an application:
 | Strict mode | Works | Refused, as `Exposure::Transport` |
 | Sandboxed session | Works | Refused by `Session::new` |
 | `Config::on_relay_socket` | Sets up its connections | Does not reach them |
-| `Config::without_bridge_lookup` | Binds it | Does not |
+| `Config::bridge_lookup` | Binds it | Does not |
 | `Session::check_bridge` | Tries it | Tries it, through the program |
 | At the end of the session | Ends with it | May run on, as `Transport` says |
 
@@ -1080,19 +1080,59 @@ fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
 
 A line that lacks what it must have fails in `Session::new`.
 
-The lookup of a placeholder's server is made with the system's resolver,
-outside Tor, for up to eight seconds, and leads to a public address or to none.
+#### Looking up a bridge's server
 
-| To | Do this |
+A placeholder leads to a server by its name, so the name is looked up. That is
+done outside Tor, since there is no way through it yet, and
+`Config::bridge_lookup` says who does it:
+
+| `bridge::Lookup` | Who is asked | Use it |
+|---|---|---|
+| `Lookup::system()`, the default | The system's resolver, by the system's own ways, which `Config::on_relay_socket` does not set up. A question under way can outlast the session by some seconds | In an ordinary application |
+| `Lookup::by(resolver)` | The application's own resolver. The system's is never asked, even if it fails | In an application with a name server of its own choosing, or where the system's resolver is of no use to it, as in a VPN that answers the system's lookups itself |
+| `Lookup::refused()` | Nobody. `Session::new` and `check_bridge` fail for a bridge that needs a lookup, and say so | Where no such lookup may be seen |
+
+Only these names are looked up in this way, whichever is chosen:
+
+| Name | Looked up | Unless |
+|---|---|---|
+| The server of a webtunnel or meek bridge whose line has a placeholder | When the bridge is connected to or tried | The bridge has its server's address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if it has none |
+| `bridges.torproject.org`, the service that gives bridges | When it is asked openly | The request has its address: `Request::at` |
+| A name the application connects to or looks up | **Never.** It goes to an exit relay, through Tor | |
+
+What a resolver of the application's returns is held to the same as the
+system's answer:
+
+| | |
 |---|---|
-| Look nothing up for one bridge | Give the server's address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if it has none |
-| Refuse every such lookup | `Config::without_bridge_lookup`: `Session::new` and `check_bridge` then fail for a bridge that needs one, and say so |
+| Is given | The name alone, without a final dot |
+| Returns | IPv4 and IPv6 addresses, in the order to try them, or an error |
+| Counted | Public addresses, the first four. One on the machine, on its network or in a block reserved for another use, such as 198.18.0.0/15 for testing networks, leads nowhere |
+| Has | Eight seconds, and then its future is dropped |
+| Runs | With a Tokio runtime entered. It must not block |
+| If it fails or panics | The lookup fails, and nothing else does |
+| Strict mode | Changes nothing: it is part of reaching Tor, and no exposure |
 
-Give the address where the resolver's answers are blocked or false, for a server
-on the local network, and in an application that takes the machine's traffic
-into a tunnel of its own or keeps Tor's connections to one interface: the system
-asks by its own ways, which `Config::on_relay_socket` does not set up, and a
-question under way can outlast the session by some seconds.
+```rust,no_run
+use std::net::IpAddr;
+
+use underneath::bridge::Lookup;
+use underneath::{Config, Reach, Session};
+
+/// Asks the application's own name server.
+async fn ask_our_server(name: &str) -> std::io::Result<Vec<IpAddr>> {
+    # let _ = name;
+    # unimplemented!()
+}
+
+fn with_our_resolver() -> std::io::Result<Session> {
+    let lookup = Lookup::by(|name| async move { ask_our_server(&name).await });
+    Session::new(Config::new("myapp").reach(Reach::automatic()).bridge_lookup(lookup))
+}
+```
+
+Give the server's address instead where the resolver's answers are blocked or
+false, and for a server on the local network, which no lookup leads to.
 
 #### Transports that are programs
 
@@ -1113,7 +1153,7 @@ transport that is built in is used in its place.
 | The bridge line | As Tor gives it out, with a placeholder | Without a transport: the loopback address the program listens at, and the fingerprint of the bridge behind dnstt's server |
 | It connects to | A broker, STUN servers and the volunteers, and looks up their names with the system's resolver | The DNS resolver it is given |
 | Not in strict mode, because of | `Exposure::Transport` | `Exposure::Loopback` |
-| Beware | `Config::on_relay_socket` and `Config::without_bridge_lookup` do not reach it | Any program on the machine can use what listens there. It is slow, and with `-udp` in place of `-doh` it can be recognized as a tunnel |
+| Beware | `Config::on_relay_socket` and `Config::bridge_lookup` do not reach it | Any program on the machine can use what listens there. It is slow, and with `-udp` in place of `-doh` it can be recognized as a tunnel |
 
 For dnstt, the program and the line that goes with it are:
 
@@ -1174,7 +1214,7 @@ A `bridge::Request` says what to ask, in `fetch_bridges` and in
 | `new()` | Asks for what works in the country the request comes from | By default |
 | `country("de")` | Asks for another country | If the user names one, or is behind a VPN |
 | `defaults()` | Asks for what the service gives where it has no advice. An automatic session does so by itself | After `NoneForCountry` or `CountryUnknown` |
-| `at(addr)` | Connects to the service there, and looks no name up | With `Config::without_bridge_lookup` |
+| `at(addr)` | Connects to the service there, and looks no name up | With `Lookup::refused` |
 | `by_meek(bridge)` | Asks through a meek bridge that leads to the service. Call it for several: the first that works is used, and the service is asked openly only if none does | Where the service is blocked, or the request is to be hidden |
 | `never_direct()` | Never asks openly, and returns no bridge without a transport. A session with `Reach::automatic().never_direct()` makes every request so | With `by_meek`, where an open request is dangerous |
 

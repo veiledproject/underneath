@@ -51,9 +51,8 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Changed
 
-- `Config::without_bridge_lookup` refuses the lookup of the name of the Tor
-  Project's service too, and `Config::on_relay_socket` sets up the connection
-  to it.
+- `Config::bridge_lookup` says who looks up the name of the Tor Project's
+  service too, and `Config::on_relay_socket` sets up the connection to it.
 - `Config::bridge` adds to the bridges an automatic session prefers.
 - Every start of a session ends. One that gets nowhere for 30 seconds, or
   has not reached the Tor network after five minutes, fails with
@@ -95,9 +94,11 @@ follows Underneath's pin, as the guide's Building section says.
   as part of reaching Tor; no other name is, and strict mode allows it.
 - `Bridge::with_addr`: the same bridge at another address. With the address
   of its web server, a webtunnel bridge is reached without a lookup.
-- `Config::without_bridge_lookup`: refuses that lookup. A bridge that needs
-  it then fails when the session is created or the bridge is checked, with an
-  error that says so.
+- `Config::bridge_lookup`, with `bridge::Lookup`: who makes that lookup. It
+  is the system's resolver by default, a resolver of the application's with
+  `Lookup::by`, or nobody with `Lookup::refused`. A bridge that needs a lookup
+  that is refused fails when the session is created or the bridge is checked,
+  with an error that says so.
 - `Session::check_bridge`, and the blocking form: tries one bridge apart
   from the session's Tor client, and returns how long it took to reach.
   A bridge that does not work fails with `ErrorKind::Bridge`, which holds

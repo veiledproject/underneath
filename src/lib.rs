@@ -138,8 +138,8 @@
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
 //!   connects to its relays or bridges directly, and the name of a webtunnel
-//!   or meek bridge's own server is looked up with the system's resolver,
-//!   unless [`Config::without_bridge_lookup`] refuses it. A session that is
+//!   or meek bridge's own server is looked up with the system's resolver, or
+//!   as [`Config::bridge_lookup`] says. A session that is
 //!   told to use whatever way works ([`Reach::automatic`]) asks the Tor
 //!   Project for bridges when no other does. Nothing of the
 //!   application's is sent until there is a way through Tor.
@@ -408,6 +408,7 @@ mod fetch;
 pub mod gate;
 pub mod io;
 pub mod local;
+mod lookup;
 #[cfg(test)]
 mod mangle;
 pub mod names;

@@ -224,10 +224,9 @@ impl Request {
 
     /// Connects to the service at `addr`, and looks nothing up.
     ///
-    /// Otherwise the system's resolver is asked for the service's name,
-    /// `bridges.torproject.org`, outside Tor, which
-    /// [`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)
-    /// refuses. The service is known by its certificate in both cases.
+    /// Otherwise the service's name, `bridges.torproject.org`, is looked up
+    /// outside Tor, as
+    /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) says. The service is known by its certificate in both cases.
     #[must_use]
     pub fn at(mut self, addr: SocketAddr) -> Self {
         self.at = Some(addr);
@@ -555,7 +554,7 @@ impl Request {
         let (host, port) = service.server();
         let addresses = match self.at {
             Some(at) => vec![at],
-            None => connect.find(host, port).await?,
+            None => connect.find_server(host, port).await?,
         };
         let stream = crate::direct::first(&**connect, &addresses, &OnceLock::new()).await?;
         service.post(stream, body, LONGEST_ANSWER).await

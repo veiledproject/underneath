@@ -53,7 +53,7 @@ use crate::bridge::Bridge;
 /// It is never asked with `without_fetching`, without the feature
 /// `fetch-bridges`, which is on by default, or by a session that refuses the
 /// lookup of the service's name
-/// ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup))
+/// ([`Lookup::refused`](crate::bridge::Lookup::refused))
 /// and has no address for it.
 ///
 /// # When the session is ready

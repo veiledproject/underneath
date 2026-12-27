@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use underneath::bridge::{Bridge, NotFetched, Request, Stage, Transport};
+use underneath::bridge::{Bridge, Lookup, NotFetched, Request, Stage, Transport};
 use underneath::names::{Source, lookup, lookup_addr};
 use underneath::net::{TcpListener, TcpStream};
 use underneath::onion::{ClientKey, Defences, OnionKey};
@@ -203,6 +203,35 @@ async fn webtunnel_named(description: &Path, destination: &str) {
     assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
 }
 
+/// Reaches the same bridge, and the service that gives bridges, by a resolver
+/// of the application's, which hears of no other name, in strict mode.
+async fn webtunnel_resolved(description: &Path, destination: &str) {
+    let given = bridge(description, "bridge-webtunnel-named");
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = std::sync::Arc::clone(&asked);
+    let lookup = Lookup::by(move |name| {
+        let found = match name.as_str() {
+            network::WEB_NAME => Ok(vec![network::webtunnel_bridge().ip()]),
+            network::SERVICE_NAME => Ok(vec![network::service().ip()]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        };
+        noted.lock().expect("the names").push(name);
+        async move { found }
+    });
+    let config = on_network(description).strict().bridge_lookup(lookup);
+    let session = Session::new(config.bridge(given.clone())).expect("a session");
+    let request = service(description, "some");
+    let bridges = session.fetch_bridges(&request).await.expect("bridges");
+    assert_eq!(bridges.len(), 2);
+    session.check_bridge(&given).await.expect("a bridge");
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+    let named = format!("{DESTINATION_NAME}:{}", DESTINATION.port());
+    assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
+    let names: HashSet<String> = asked.lock().expect("the names").drain(..).collect();
+    let expected = [network::WEB_NAME, network::SERVICE_NAME].map(str::to_owned);
+    assert_eq!(names, HashSet::from(expected));
+}
+
 /// Returns a request to the lab's service that gives bridges, which answers
 /// as `manner` says.
 fn service(description: &Path, manner: &str) -> Request {
@@ -262,7 +291,7 @@ async fn fetch(description: &Path) {
 /// Asks for bridges at an address that is given, in a session that looks no
 /// name up.
 async fn fetch_at(description: &Path) {
-    let config = on_network(description).without_bridge_lookup();
+    let config = on_network(description).bridge_lookup(Lookup::refused());
     let session = Session::new(config).expect("a session");
     let request = service(description, "some");
     let error = session.fetch_bridges(&request).await.expect_err("a lookup");
@@ -829,6 +858,7 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "webtunnel-named" => webtunnel_named(description, &destination).await,
+        "webtunnel-resolved" => webtunnel_resolved(description, &destination).await,
         "meek" => {
             let given = bridge(description, "bridge-meek");
             let config = on_network(description).sandboxed().bridge(given.clone());
@@ -1802,6 +1832,17 @@ fn a_webtunnel_bridge_is_reached_by_the_transport_built_in() {
 fn only_the_name_of_a_bridges_server_is_looked_up_outside_tor() {
     let web = HashSet::from([network::webtunnel_bridge()]);
     proved_to_look_up("webtunnel-named", &web, &[NO_NAME, network::WEB_NAME]);
+}
+
+/// With a resolver of the application's, the system's is asked nothing: the
+/// run has no leave to reach it, and it hears of no name.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn the_systems_resolver_is_not_asked_beside_the_applications() {
+    let before = network::network().names_asked().len();
+    let web = HashSet::from([network::webtunnel_bridge(), network::service()]);
+    proved("webtunnel-resolved", &web, &keeping_its_state());
+    assert_eq!(network::network().names_asked().len(), before);
 }
 
 /// Asserts what [`proved`] does of scenario `name`, and that it had the

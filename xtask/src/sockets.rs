@@ -36,6 +36,44 @@ use crate::source::{
     How, Lexed, Path, Token, attributes, closing, paths, resolutions, test_code, tokens,
 };
 
+/// What looks up a name that reaching Tor takes, and the files that may name
+/// it: the direct module, which makes the lookup, and the way from a bridge
+/// or the service that gives bridges to there. A name the application uses is
+/// looked up through Tor, so nothing that has one may name these.
+const LOOKING_UP: &[(&str, &[&str])] = &[
+    ("ask_application", &["src/direct.rs", "src/lookup.rs"]),
+    ("bridge_server", &["src/direct.rs", "src/session.rs"]),
+    (
+        "find_server",
+        &[
+            "src/arti/built_in.rs",
+            "src/arti/trial.rs",
+            "src/direct.rs",
+            "src/fetch.rs",
+            "src/session.rs",
+        ],
+    ),
+];
+
+/// Returns each use, outside its files, of what [`LOOKING_UP`] lists.
+fn lookups(shown: &str, tokens: &[Lexed]) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for lexed in tokens {
+        for (name, files) in LOOKING_UP {
+            if lexed.ident() == Some(name) && !files.contains(&shown) {
+                found.push((
+                    lexed.line,
+                    format!(
+                        "names {name}: it looks a name up outside Tor, which only what reaches \
+                         Tor may do"
+                    ),
+                ));
+            }
+        }
+    }
+    found
+}
+
 /// A module whose names are refused, except those that reach nothing.
 struct Watched {
     module: &'static [&'static str],
@@ -460,12 +498,16 @@ const CALLING: &[Calling] = &[
             (".connect", 0),
             (".accept", 0),
             ("crate::net::TcpListener::bind", 0),
+            ("crate::net::TcpStream::connect", 0),
+            ("crate::net::UdpSocket::bind", 0),
+            ("crate::net::lookup_host", 0),
         ],
         why: "the arti module's client, which listens on an onion address, over Tor's circuits \
               and on no socket; the channel an onion address's streams arrive on, polled for \
               the next and emptied when the client ends; in its tests, that channel again, and \
               the session's connector to relays, asked for a private address its gate refuses, \
-              and the crate's own listener on loopback, which stands in for a bridge",
+              the crate's own listener on loopback, which stands in for a bridge, and the \
+              application's calls that take a name, which goes to Tor",
     },
     Calling {
         file: "src/stream.rs",
@@ -933,6 +975,7 @@ pub(crate) fn problems(shown: &str, text: &str, used: &mut Used) -> Vec<String> 
         found.extend(unlisted);
         miscounted = wrong;
     }
+    found.extend(lookups(shown, &tokens));
     found.extend(tool_cfgs(&tokens));
     found.extend(carried_code(shown, tests, &tokens));
     found.sort();
@@ -1363,7 +1406,7 @@ fn in_own_support(shown: &str, target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED, CALLING, OPEN_SOCKETS, Used, problems, unused};
+    use super::{ALLOWED, CALLING, LOOKING_UP, OPEN_SOCKETS, Used, problems, unused};
 
     #[test]
     fn only_a_packages_own_test_folders_count_as_tests() {
@@ -1684,6 +1727,24 @@ mod tests {
                 .iter()
                 .any(|entry| entry.contains("session.rs: listed as calling .listen"))
         );
+    }
+
+    /// The names an application uses are in files such as `src/net/lookup.rs`,
+    /// which may not have one looked up outside Tor.
+    #[test]
+    fn only_what_reaches_tor_looks_a_name_up_outside_it() {
+        for (name, files) in LOOKING_UP {
+            for text in [
+                format!("async fn f(held: &Held) {{ held.{name}(a).await; }}"),
+                format!("use crate::direct::{name} as quietly;"),
+            ] {
+                let found = |shown| problems(shown, &text, &mut Used::new());
+                assert_eq!(found("src/net/lookup.rs").len(), 1, "{text}");
+                for file in *files {
+                    assert_eq!(found(file), Vec::<String>::new(), "{file}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

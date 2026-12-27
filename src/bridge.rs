@@ -22,6 +22,7 @@ use std::str::FromStr;
 #[cfg(feature = "fetch-bridges")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
 pub use crate::fetch::{NotFetched, Request};
+pub use crate::lookup::Lookup;
 
 /// A bridge, read from a bridge line in Tor's format.
 ///
@@ -86,8 +87,8 @@ impl Bridge {
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) does not
     /// set up. With the server's address in the line, nothing is looked up.
     /// The port is that of the `url`, which is 443 if it has none.
-    /// [`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)
-    /// refuses a line that would need the lookup.
+    /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) has the
+    /// application make the lookup instead, or refuses a line that needs it.
     ///
     /// # Errors
     ///

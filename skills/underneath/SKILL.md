@@ -268,13 +268,21 @@ network.
 Ask the user for a bridge line, and give it to
 `Config::bridge(line.parse()?)`. A plain line and one that begins with
 `obfs4`, `webtunnel` or `meek_lite` need nothing else: all three are built
-in. For a webtunnel or meek line, the library looks up the bridge's own web server with the
-system's resolver, which is part of reaching Tor. Apart from the Tor Project's
-service, when bridges are fetched, it looks up no other name. If the resolver's answers are blocked, give the server's address with
-`Bridge::with_addr`. If the user wants no such lookup, refuse it with
-`Config::without_bridge_lookup`. If the program logs through the `log` crate at
-`debug`, leave out the target `rustls`, which logs the server's name. A line of another
-transport also needs a program the application ships, given with
+in. For a webtunnel or meek line, the library looks up the bridge's own web
+server, which is part of reaching Tor, and it does the same for the Tor
+Project's service when bridges are fetched. It looks up no other name outside
+Tor. `Config::bridge_lookup` says who answers:
+
+| `bridge::Lookup` | Use it |
+|---|---|
+| `Lookup::system()` | By default |
+| `Lookup::by(resolver)` | In a program with a name server of its own choosing, or one that answers the system's lookups itself, such as a VPN, whose resolver must not ask the system's |
+| `Lookup::refused()` | If the user wants no such lookup |
+
+If the answers are blocked, give the server's address with
+`Bridge::with_addr`. If the program logs through the `log` crate at `debug`,
+leave out the target `rustls`, which logs the server's name. A line of
+another transport also needs a program the application ships, given with
 `Config::transport`. Never write a bridge line to a log: it is a secret.
 
 With `Config::bridge` the session uses the user's bridges and nothing else.

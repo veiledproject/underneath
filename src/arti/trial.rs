@@ -257,7 +257,10 @@ impl ConnectRelay for Watched {
         })
     }
 
-    fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
-        Box::pin(async move { self.progress.note(self.connect.find(server, port).await) })
+    fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+        Box::pin(async move {
+            self.progress
+                .note(self.connect.find_server(server, port).await)
+        })
     }
 }

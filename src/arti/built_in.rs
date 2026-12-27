@@ -290,7 +290,7 @@ async fn addresses(
 ) -> std::io::Result<Vec<SocketAddr>> {
     match host.parse::<IpAddr>() {
         Ok(address) => Ok(vec![SocketAddr::new(address, port)]),
-        Err(_) => connect.find(host, port).await,
+        Err(_) => connect.find_server(host, port).await,
     }
 }
 
@@ -431,7 +431,7 @@ mod tests {
                 crate::locked(&self.connected).push(relay);
                 Box::pin(async { Err(ErrorKind::ConnectionRefused.into()) })
             }
-            fn find<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+            fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
                 crate::locked(&self.names).push((server.to_owned(), port));
                 Box::pin(async move {
                     Ok(vec![

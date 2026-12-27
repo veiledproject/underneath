@@ -14,10 +14,11 @@
 //! is no exposure: on Windows, a listener on loopback for one connection,
 //! checked to be its own.
 //!
-//! One name is looked up here with the system's resolver: that of a
-//! bridge's own server, where the bridge's line gives no address for it.
-//! It is part of connecting to Tor, as the connections to relays are, and
-//! no name the application uses comes here.
+//! Two names are looked up here, with the system's resolver or the one the
+//! application gives for them: that of a bridge's own server, where the
+//! bridge's line gives no address for it, and that of the service that gives
+//! bridges. It is part of connecting to Tor, as the connections to relays
+//! are, and no name the application uses comes here.
 //!
 //! Incoming traffic is accepted here too: a connection from a listener, or
 //! a datagram from a socket, each only if [`Inbound`] accepts its source,
@@ -39,6 +40,8 @@ use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
+use crate::lookup::{How, Lookup};
+
 /// A connection to a relay in progress.
 pub(crate) type RelayConnecting<'a> =
     Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>>;
@@ -47,14 +50,14 @@ pub(crate) type RelayConnecting<'a> =
 /// machine's connections to the network, on which Tor is built.
 pub(crate) trait ConnectRelay: Send + Sync + 'static {
     /// Connects to the relay at `relay`: an address from the Tor network's
-    /// directory or from a bridge's line, or one [`ConnectRelay::find`]
-    /// returned.
+    /// directory or from a bridge's line, or one
+    /// [`ConnectRelay::find_server`] returned.
     fn connect(&self, relay: SocketAddr) -> RelayConnecting<'_>;
 
     /// Looks up the addresses of `server`, the name in a bridge's line of
     /// the server the bridge is behind, and returns those to connect to at
     /// `port`, of which there is at least one.
-    fn find<'a>(&'a self, server: &'a str, port: u16) -> Finding<'a> {
+    fn find_server<'a>(&'a self, server: &'a str, port: u16) -> Finding<'a> {
         let _ = (server, port);
         Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
     }
@@ -70,13 +73,57 @@ const FINDING: Duration = Duration::from_secs(8);
 /// How many addresses of a bridge's server are tried.
 const MOST_FOUND: usize = 4;
 
-/// Looks up `server`, the name of the server a bridge is behind, with the
-/// system's resolver, and returns its addresses at `port`.
+/// Looks up `server`, the name of the server a bridge is behind or of the
+/// service that gives bridges, as `lookup` says, and returns its addresses at
+/// `port`.
 ///
 /// This happens outside Tor, before there is a way through it. The caller
-/// passes only a name from a bridge's line, never one the application
-/// connects to or looks up.
-pub(crate) async fn bridge_server(server: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+/// passes only such a name, never one the application connects to or looks up:
+/// `cargo xtask arti-boundary` holds the calls to the files that reach Tor.
+///
+/// The system's resolver is asked if `lookup` says so, and never in place of
+/// the application's. `private_network` says whether the session is on one,
+/// whose servers can be in the block for testing networks.
+pub(crate) async fn bridge_server(
+    lookup: &Lookup,
+    private_network: bool,
+    server: &str,
+    port: u16,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let found: Vec<SocketAddr> = match lookup.how() {
+        How::System => by_the_system(server, port).await?,
+        How::By(resolver) => {
+            let name = server.trim_end_matches('.').to_owned();
+            let answering = resolver.ask_application(name);
+            let found = within_reason(answering).await?;
+            found
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        }
+        // No bridge that needs one gets here: a second line of defence.
+        How::Refused => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the session refuses the lookup of a bridge's own server",
+            ));
+        }
+    };
+    to_connect_to(found, private_network)
+}
+
+/// Returns what `looking` finds, unless it takes longer than [`FINDING`].
+async fn within_reason<T>(looking: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    crate::runtime::on_own(async move {
+        // The timer is made here, with the runtime entered.
+        tokio::time::timeout(FINDING, looking).await
+    })
+    .await?
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+/// Looks up `server` with the system's resolver.
+async fn by_the_system(server: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     // With a final dot, so that the resolver asks for this name alone and
     // none made of it and a domain of the local network's.
     let name = format!("{}.", server.trim_end_matches('.'));
@@ -85,23 +132,24 @@ pub(crate) async fn bridge_server(server: &str, port: u16) -> std::io::Result<Ve
         reason = "the lookup of a bridge's own server, without which Tor is not reached"
     )]
     let looking = tokio::net::lookup_host((name, port));
-    let found = crate::runtime::on_own(async move {
-        // The timer is made here, with the runtime entered.
-        tokio::time::timeout(FINDING, looking).await
-    })
-    .await?
-    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    to_connect_to(found)
+    Ok(within_reason(looking).await?.collect())
 }
 
 /// Returns the addresses among `found` that a bridge's server is tried at.
 ///
 /// Only public ones: whoever answers the lookup, or changes the answer on
 /// its way, could otherwise point the connection at this machine or its
-/// network.
-fn to_connect_to(found: impl Iterator<Item = SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+/// network. One in the block for testing networks is public to a session on a
+/// private network alone.
+fn to_connect_to(
+    found: Vec<SocketAddr>,
+    private_network: bool,
+) -> std::io::Result<Vec<SocketAddr>> {
+    use crate::net::zone::{is_for_testing, is_public};
     let public: Vec<SocketAddr> = found
-        .filter(|address| crate::net::zone::is_public(address.ip()))
+        .into_iter()
+        .filter(|address| is_public(address.ip()))
+        .filter(|address| private_network || !is_for_testing(address.ip()))
         .take(MOST_FOUND)
         .collect();
     if public.is_empty() {
@@ -2913,13 +2961,18 @@ mod tests {
             "240.0.0.1:443",
             "[fec0::1]:443",
             "[64:ff9b::a00:1]:443",
+            "198.18.0.1:443",
             "192.0.2.7:443",
         ]);
-        let public = to_connect_to(found.clone().into_iter()).unwrap();
+        let public = to_connect_to(found.clone(), false).unwrap();
         assert_eq!(public, addresses(&["192.0.2.7:443"]));
-        let none = to_connect_to(found.into_iter().take(13)).unwrap_err();
+        let none = to_connect_to(found[..14].to_vec(), false).unwrap_err();
         assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+        // A private Tor network is built in the block for testing networks.
+        let network = to_connect_to(found, true).unwrap();
+        assert_eq!(network, addresses(&["198.18.0.1:443", "192.0.2.7:443"]));
         let many = (1..=9).map(|last| SocketAddr::from(([192, 0, 2, last], 443)));
-        assert_eq!(to_connect_to(many).unwrap().len(), MOST_FOUND);
+        let many = to_connect_to(many.collect(), false).unwrap();
+        assert_eq!(many.len(), MOST_FOUND);
     }
 }
