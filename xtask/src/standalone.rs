@@ -9,8 +9,8 @@
 //!   built with (see `arti_copies.rs`), and its manifest asks for exactly
 //!   that release of each of Arti's crates, so an application built on it
 //!   gets the Arti the copies were checked against;
-//! - its build without optional features contains no crate under a licence
-//!   that asks more of an application than attribution;
+//! - its build without optional features contains no crate under a copyleft
+//!   licence, except those listed;
 //! - the images its checks run in use the Rust the repository is built
 //!   with.
 
@@ -445,27 +445,18 @@ fn pin_problems(manifest: &str, lock: &str) -> Vec<String> {
     problems
 }
 
-/// Markers of a licence that asks more of an application than attribution:
-/// that it be distributed so the library can be changed and relinked, or
-/// that its source be provided.
+/// Markers of a copyleft licence.
 const COPYLEFT: &[&str] = &[
     "GPL", "MPL", "EPL", "CDDL", "EUPL", "OSL", "SSPL", "CC-BY-SA", "CECILL",
 ];
 
 /// The crates in the build without optional features whose licence is in
-/// [`COPYLEFT`], each reviewed and accepted for the reason given.
-const COPYLEFT_IN_EVERY_BUILD: &[(&str, &str, &str)] = &[(
-    "option-ext",
-    "MPL-2.0",
-    "copyleft for its own files alone, which as a published crate are open: it asks nothing \
-     of the application",
-)];
+/// [`COPYLEFT`].
+const COPYLEFT_IN_EVERY_BUILD: &[(&str, &str)] = &[("option-ext", "MPL-2.0")];
 
 /// Returns the crates in `packages`, each given with its licence, that the
 /// build without optional features may not contain: any whose licence
-/// expression allows only [`COPYLEFT`] terms, except those listed. The LGPL
-/// crates of Tor's proof of work come only with the `proof-of-work`
-/// feature, and this check reports it if that changes.
+/// expression allows only [`COPYLEFT`] terms, except those listed.
 fn license_problems<'a>(packages: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     let mut problems = Vec::new();
     for (name, license) in packages {
@@ -478,7 +469,7 @@ fn license_problems<'a>(packages: impl Iterator<Item = (&'a str, &'a str)>) -> V
                 .any(|choice| !copyleft(choice) && !choice.trim().is_empty());
         let listed = COPYLEFT_IN_EVERY_BUILD
             .iter()
-            .any(|(listed, terms, _)| *listed == name && *terms == license);
+            .any(|(listed, terms)| *listed == name && *terms == license);
         if license.is_empty() {
             problems.push(format!(
                 "{name} names no licence, and is in the build without optional features"

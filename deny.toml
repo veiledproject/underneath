@@ -28,31 +28,18 @@ allow = [
 ]
 # Licences accepted for one named crate only.
 exceptions = [
-    # Arti's runtime traits and its watch of configuration files, in every
-    # build: public-domain dedications, which ask for nothing.
+    # In every build.
     { crate = "async_executors", allow = ["Unlicense"] },
     { crate = "notify", allow = ["CC0-1.0"] },
-    # Under the crate that finds Arti's default folders, in every build:
-    # MPL-2.0 is copyleft per file, and asks only that this crate's own
-    # files stay open, which as a published crate they are.
     { crate = "option-ext", allow = ["MPL-2.0"] },
-    # The hash of the Bloom filter Arti's onion addresses keep their replay
-    # log in: the Boost licence, which asks for its text in source copies
-    # only, not in binaries.
     { crate = "xxhash-rust", allow = ["BSL-1.0"] },
-    # Tor's proof of work for onion services, Arti's equix puzzle and the
-    # hashx hash it is built on, and the compiler hashx makes its code
-    # with: only behind the `proof-of-work` feature, off by default. The
-    # LGPL asks that a statically linked program be given out so that its
-    # user can relink it with a changed library; MPL-2.0 is copyleft per
-    # file.
+    # With the feature `proof-of-work`, off by default.
     { crate = "equix", allow = ["LGPL-3.0-only"] },
     { crate = "hashx", allow = ["LGPL-3.0-only"] },
     { crate = "dynasm", allow = ["MPL-2.0"] },
     { crate = "dynasmrt", allow = ["MPL-2.0"] },
-    # Mozilla's root certificates, for the TLS behind the features
-    # `webtunnel`, `meek` and `fetch-bridges`, and in the `fetch_https` example: a permissive data
-    # licence that asks only for its text with the data.
+    # With the features `webtunnel`, `meek` and `fetch-bridges`, and in the
+    # `fetch_https` example.
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
