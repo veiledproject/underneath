@@ -529,6 +529,22 @@ async fn answers(session: &Session, addr: &underneath::onion::OnionAddr) {
     assert_eq!(answer, "from the onion service\n");
 }
 
+/// Returns both ends of a connection to an onion address of `session`.
+async fn onion_pair(session: &Session) -> (TcpStream, TcpStream) {
+    let net = session.net();
+    let key = OnionKey::generate().expect("a key");
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key).expect("the key");
+    let listener = TcpListener::bind(&net, &addr).await.expect("listening");
+    let (connected, accepted) = tokio::join!(
+        patiently(session, "the onion service", || TcpStream::connect(
+            &net, &addr
+        )),
+        listener.accept(),
+    );
+    (connected, accepted.expect("a client").0)
+}
+
 /// Asserts that `held`, a stream of the way before, ends with an error.
 async fn cut_off(held: &mut TcpStream) {
     let ended = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0; 1]))
@@ -554,6 +570,7 @@ async fn reach_changed(description: &Path) {
     let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
     let mut held = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
     let addr = serving_onion(&session).await;
+    let (mut dialled, mut accepted) = onion_pair(&session).await;
     let bridge = bridge(description, "bridge");
 
     // What the session cannot use, and what allows the way it has.
@@ -577,6 +594,8 @@ async fn reach_changed(description: &Path) {
     }
     assert_eq!(session.way(), Some(Way::Bridges));
     cut_off(&mut held).await;
+    cut_off(&mut dialled).await;
+    cut_off(&mut accepted).await;
     connected.lock().expect("the relays").clear();
     let mut next = patiently(&session, "the echo by the bridge", || {
         TcpStream::connect(&net, echo)

@@ -32,6 +32,8 @@ follows Underneath's pin, as the guide's Building section says.
   bridge the Tor Project gave, when nothing has been carried for three
   minutes.
 - `ErrorKind::WayChanged`, for what waited on the way that was left.
+- `Blockage::ServerNotFound`, for a start by bridges whose servers' names
+  could not be looked up.
 - The meek pluggable transport is built in, behind the feature `meek`, which
   is on by default. It serves the bridge lines that begin with `meek_lite`.
 - An automatic session asks the Tor Project for bridges that suit the user's

@@ -40,6 +40,8 @@ pub(crate) struct Reading {
     pub(crate) others: u64,
     /// How many of those were made.
     pub(crate) made: u64,
+    /// How many lookups of a bridge's server failed.
+    pub(crate) not_found: u64,
 }
 
 /// What to do about the way in use.
@@ -221,6 +223,9 @@ impl Pathfinder {
     fn why(&self, now: Reading) -> Blockage {
         if now.no_network > self.last.no_network && now.others <= self.last.others {
             return Blockage::NoNetwork;
+        }
+        if now.not_found > self.last.not_found && now.others <= self.last.others {
+            return Blockage::ServerNotFound;
         }
         match now.blockage {
             Some(why @ (Blockage::ClockSkewed | Blockage::NoRelayList)) => why,

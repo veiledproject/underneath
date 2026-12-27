@@ -979,6 +979,7 @@ What to show the user:
 | `TorUnreachable` | No connection is made, or the way is too slow | Bridges, or another network |
 | `ClockSkewed` | The machine's clock is too far off | Set the clock |
 | `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
+| `ServerNotFound` | The name of a bridge's server could not be looked up | The resolver, if it is the application's; or the address, with `Bridge::with_addr` |
 
 ### Changing the way while the session runs
 
@@ -998,7 +999,7 @@ What becomes of what the session has open:
 | | After a change |
 |---|---|
 | The session, its handles, keys and settings | They stay |
-| Connections through Tor | They end, with an error or an end of the stream |
+| Connections through Tor | They end with an error, never as if the other end had finished. Only an end that had arrived before the change is still read as one |
 | Calls that were waiting | They fail with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`): make them again |
 | Listeners on onion addresses | They go on accepting, without the clients they had. The address answers once it is published again: `Event::Unreachable`, then `Event::Reachable` |
 | Direct connections | They are not affected |

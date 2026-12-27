@@ -276,6 +276,11 @@ pub enum Blockage {
     /// The session has no up-to-date list of the Tor network's relays (in
     /// Tor's terms, its directory), and cannot get one.
     NoRelayList,
+    /// The name of a bridge's server could not be looked up, and no
+    /// connection was begun without it. The resolver that was asked, which
+    /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) says, failed
+    /// or had no address that can be used.
+    ServerNotFound,
 }
 
 impl Blockage {
@@ -287,6 +292,7 @@ impl Blockage {
             Self::TorUnreachable => "the Tor network cannot be reached",
             Self::ClockSkewed => "this machine's clock is off",
             Self::NoRelayList => "no list of the Tor network's relays can be had",
+            Self::ServerNotFound => "the name of a bridge's server could not be looked up",
         }
     }
 }
@@ -975,6 +981,8 @@ pub(crate) struct Went {
     begun: AtomicU64,
     no_network: AtomicU64,
     made: AtomicU64,
+    /// How many lookups of a bridge's server failed.
+    not_found: AtomicU64,
 }
 
 impl Went {
@@ -1003,6 +1011,8 @@ impl Went {
     fn why(&self) -> Blockage {
         if self.no_network.load(Ordering::Relaxed) > 0 && self.others() == 0 {
             Blockage::NoNetwork
+        } else if self.not_found.load(Ordering::Relaxed) > 0 && self.others() == 0 {
+            Blockage::ServerNotFound
         } else {
             Blockage::TorUnreachable
         }
@@ -1018,6 +1028,7 @@ impl Went {
             no_network: self.no_network.load(Ordering::Relaxed),
             others: self.others(),
             made: self.made.load(Ordering::Relaxed),
+            not_found: self.not_found.load(Ordering::Relaxed),
         }
     }
 }
@@ -1210,7 +1221,10 @@ impl ConnectRelay for OwnRelays {
         Box::pin(async move {
             let found =
                 crate::direct::bridge_server(&self.lookup, self.private_network, server, port)
-                    .await?;
+                    .await
+                    .inspect_err(|_| {
+                        self.went.not_found.fetch_add(1, Ordering::Relaxed);
+                    })?;
             if let Some(only) = &self.only {
                 only.found(&found);
             }
@@ -4357,6 +4371,15 @@ mod tests {
         let stage = crate::bridge::Stage::Connection;
         assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
         assert_eq!(*crate::locked(&asked), ["good.example.com"]);
+        // What the resolver said is kept for the application.
+        let failing = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 \
+             url=https://fails.example.com/path"
+            .parse()
+            .unwrap();
+        let error = session.check_bridge(&failing).await.unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Bridge(stage)));
+        assert!(error.to_string().contains("host unreachable"), "{error}");
+        crate::locked(&asked).truncate(1);
         assert_eq!(
             *crate::locked(&tried),
             ["8.8.8.8:443", "[2001:4860::8]:443"]
@@ -5096,7 +5119,10 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            !session.shared.config.bridge_lookup.is_allowed(),
+            !matches!(
+                session.shared.config.bridge_lookup.how(),
+                crate::lookup::How::System
+            ),
             "it could leave the machine"
         );
         impatient(&session, Duration::from_millis(1500)).await;
@@ -5146,6 +5172,24 @@ mod tests {
         assert_eq!(went[0], Way::Bridges);
         assert!(went.contains(&Way::Relays), "{went:?}");
         session.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_says_that_a_bridges_server_was_not_found() {
+        let bridge = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 \
+             url=https://bridge.example.com/path"
+            .parse::<crate::bridge::Bridge>()
+            .unwrap();
+        let lookup =
+            crate::bridge::Lookup::by(|_| async { Err(std::io::ErrorKind::TimedOut.into()) });
+        let config = offline("underneath-test-not-found")
+            .bridge_lookup(lookup)
+            .reach(Reach::bridges([bridge]));
+        let (error, seen) = given_up(config).await;
+        assert_eq!(kind_of(&error), Some(ErrorKind::TorUnreachable));
+        let why = Blockage::ServerNotFound;
+        assert!(error.to_string().ends_with(why.description()), "{error}");
+        assert_eq!(seen, [(Way::Bridges, None), (Way::Bridges, Some(why))]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
