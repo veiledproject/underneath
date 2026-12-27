@@ -433,7 +433,7 @@ const CALLING: &[Calling] = &[
     Calling {
         file: "src/session.rs",
         calls: &[
-            (".listen", 1),
+            (".listen", 2),
             (".poll_recv", 2),
             (".try_recv", 1),
             (".connect", 0),

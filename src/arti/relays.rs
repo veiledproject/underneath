@@ -44,6 +44,60 @@ struct Open {
     /// How many bytes have arrived on all of them.
     arrived: u64,
     connections: HashMap<u64, Held>,
+    vain: Option<Vain>,
+}
+
+/// The connections that ended with nothing to show for them, since something
+/// last came from a relay on any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vain {
+    pub(crate) connections: u64,
+    /// When the first of them ended.
+    pub(crate) since: tokio::time::Instant,
+}
+
+/// How many bytes show that a connection to a relay works. One that is made
+/// brings more with its handshakes, and one that a filter ends brings less.
+const SIGN_OF_LIFE: u64 = 1024;
+
+/// A connection from when it is begun to when it ends, however it does: the
+/// Tor client drops one that nothing answers.
+struct Attempt {
+    open: Arc<Mutex<Open>>,
+    arrived: u64,
+}
+
+impl Attempt {
+    fn new(open: &Arc<Mutex<Open>>) -> Self {
+        Self {
+            open: Arc::clone(open),
+            arrived: 0,
+        }
+    }
+
+    /// Notes that `bytes` more have come.
+    fn arrived(&mut self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.arrived = self.arrived.saturating_add(bytes);
+        let mut open = crate::locked(&self.open);
+        open.arrived = open.arrived.saturating_add(bytes);
+        if self.arrived >= SIGN_OF_LIFE {
+            open.vain = None;
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if self.arrived < SIGN_OF_LIFE {
+            let mut open = crate::locked(&self.open);
+            let vain = open.vain.get_or_insert_with(|| Vain {
+                connections: 0,
+                since: tokio::time::Instant::now(),
+            });
+            vain.connections = vain.connections.saturating_add(1);
+        }
+    }
 }
 
 /// What cuts one connection, and says when it is gone.
@@ -82,8 +136,15 @@ impl Relays {
         crate::locked(&self.open).arrived
     }
 
-    /// Holds `stream`, connected to `relay`, for as long as Arti does.
-    fn hold(&self, relay: Option<SocketAddr>, stream: Carrier) -> RelayStream {
+    /// Returns the connections begun in vain, if there were any since
+    /// something last came.
+    pub(crate) fn vain(&self) -> Option<Vain> {
+        crate::locked(&self.open).vain
+    }
+
+    /// Holds `stream`, which `attempt` connected to `relay`, for as long as
+    /// Arti does.
+    fn hold(&self, attempt: Attempt, relay: Option<SocketAddr>, stream: Carrier) -> RelayStream {
         let (cut, cuts) = oneshot::channel();
         let (going, gone) = oneshot::channel();
         let mut open = crate::locked(&self.open);
@@ -92,6 +153,7 @@ impl Relays {
         open.connections.insert(number, Held { relay, cut, gone });
         RelayStream {
             stream,
+            attempt,
             cuts: Some(cuts),
             listed: Listed {
                 open: Arc::clone(&self.open),
@@ -202,6 +264,7 @@ enum Carrier {
 /// A connection to a relay, in the form Arti reads and writes.
 pub(crate) struct RelayStream {
     stream: Carrier,
+    attempt: Attempt,
     /// Completes when the connection is cut; `None` once it has been.
     cuts: Option<oneshot::Receiver<()>>,
     /// Dropped last, so the connection counts as gone once it is closed.
@@ -244,7 +307,7 @@ impl futures_io::AsyncRead for RelayStream {
         };
         let arrived = read.filled().len();
         if arrived > 0 {
-            crate::locked(&this.listed.open).arrived += arrived as u64;
+            this.attempt.arrived(arrived);
         }
         polled.map_ok(|()| arrived)
     }
@@ -339,17 +402,18 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
         Self: 'f,
     {
         Box::pin(async move {
+            let attempt = Attempt::new(&self.open);
             if let Some(transport) = super::built_in::at(*address) {
                 let carried =
                     Carried::new(transport, Arc::clone(&self.connect), self.progress.clone());
-                return Ok(self.hold(None, Carrier::BuiltIn(carried)));
+                return Ok(self.hold(attempt, None, Carrier::BuiltIn(carried)));
             }
             let stream = self.connect.connect(*address).await?;
             if let Some(progress) = &self.progress {
                 // No transport comes in between.
                 progress.pass(Stage::Transport);
             }
-            Ok(self.hold(Some(*address), Carrier::Direct(stream)))
+            Ok(self.hold(attempt, Some(*address), Carrier::Direct(stream)))
         })
     }
 
@@ -552,6 +616,27 @@ mod tests {
         assert!(crate::locked(&relays.open).connections.is_empty());
         let (reached, failure) = relays.try_again().await;
         assert!(reached.is_empty() && failure.is_none());
+    }
+
+    /// One connection that works ends the count, and one that worked is not
+    /// in vain when it ends.
+    #[test]
+    fn connections_that_brought_nothing_are_counted_until_something_comes() {
+        let open = Arc::new(Mutex::new(Open::default()));
+        let vain = || crate::locked(&open).vain.map(|vain| vain.connections);
+        let mut works = Attempt::new(&open);
+        works.arrived(5000);
+        let mut filtered = Attempt::new(&open);
+        filtered.arrived(7);
+        assert_eq!(vain(), None);
+        drop(filtered);
+        drop(Attempt::new(&open));
+        assert_eq!(vain(), Some(2));
+        works.arrived(1);
+        assert_eq!(vain(), None);
+        drop(works);
+        assert_eq!(vain(), None);
+        assert_eq!(crate::locked(&open).arrived, 5008);
     }
 
     #[tokio::test]

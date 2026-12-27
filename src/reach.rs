@@ -37,8 +37,13 @@ use crate::bridge::Bridge;
 /// - **A start that is cut short**, as by a timeout around it, is gone on
 ///   with by the next, on the way it was at. Give each at least ten seconds:
 ///   shorter ones, made far apart, never get beyond the first way.
-/// - **The way is chosen as the session starts.** Once started, the session
-///   keeps it, and the Tor client goes on trying it if it fails.
+/// - **A way that fails in a running session is tried on**, and
+///   [`Event::Offline`](crate::Event::Offline) reports it. An automatic
+///   session with another way leaves it after three minutes, unless the
+///   machine has no network at the time, and goes on as a start does:
+///   every stream ends, and listeners on onion addresses go on, as with
+///   [`Session::set_reach`](crate::Session::set_reach), which changes the
+///   way at any time.
 ///
 /// Except for the automatic ways, a session is ready once it can build
 /// circuits, which with a kept state can be before it has connected to any
@@ -136,6 +141,17 @@ impl Reach {
             bridges: Vec::new(),
             too_many: false,
         }
+    }
+
+    /// Returns the ways this may use, in the order they are tried.
+    pub(crate) fn ways(&self) -> Vec<Way> {
+        self.mode.ways(!self.bridges.is_empty())
+    }
+
+    /// Returns whether this allows `way` with `bridges`, the ones it goes
+    /// by if it goes by any.
+    pub(crate) fn allows(&self, way: Way, bridges: &[Bridge]) -> bool {
+        self.ways().contains(&way) && (way != Way::Bridges || self.bridges == bridges)
     }
 
     fn add(&mut self, bridges: impl IntoIterator<Item = Bridge>) {

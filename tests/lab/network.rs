@@ -48,6 +48,10 @@ const OBFS4_PORT: u16 = 6000;
 const WEB_PORT: u16 = 6443;
 const WEBTUNNEL_PORT: u16 = 6001;
 
+/// A port that passes connections on to the bridge's onion router port, until
+/// something connects to [`CUT_PORT`]: from then on it refuses them.
+const PASSING_PORT: u16 = 5001;
+
 /// The file that has what the system's resolver is asked.
 const ASKED: &str = "asked.log";
 
@@ -72,6 +76,10 @@ pub(crate) const PEER_PORTS: [u16; 2] = [81, 82];
 /// A port of the destination that sends back what it reads until the end
 /// of the stream, and then ends its own.
 pub(crate) const ECHO_PORT: u16 = 83;
+
+/// A port of the destination that ends what listens at [`passing_bridge`],
+/// with every connection it passes on.
+pub(crate) const CUT_PORT: u16 = 84;
 
 /// The resolver the exits ask, which knows only the destination's name.
 /// C Tor's exits cannot answer any name without a resolver.
@@ -212,6 +220,39 @@ impl Network {
                 .arg("EXEC:cat"),
             &dir.join("destination-echo.log"),
         ));
+        lifelines.push(lifelong(
+            Command::new("socat")
+                .arg(format!(
+                    "TCP-LISTEN:{PASSING_PORT},bind={},reuseaddr,fork",
+                    passing_bridge().ip()
+                ))
+                .arg(format!("TCP:{}", bridge())),
+            &dir.join("passing.log"),
+        ));
+        // Each connection is passed on by a process of its own, which its
+        // command line shows. The pattern does not match the script itself.
+        let cut = dir.join("cut.sh");
+        let (last, first) = (PASSING_PORT % 10, PASSING_PORT / 10);
+        std::fs::write(
+            &cut,
+            format!(
+                "for each in /proc/[0-9]*; do\n\
+                 grep -q 'LISTEN:{first}[{last}],' \"$each/cmdline\" 2>/dev/null &&\n\
+                 kill \"${{each#/proc/}}\"\n\
+                 done\n\
+                 echo cut\n"
+            ),
+        )
+        .expect("written");
+        lifelines.push(lifelong(
+            Command::new("socat")
+                .arg(format!(
+                    "TCP-LISTEN:{CUT_PORT},bind={},reuseaddr,fork",
+                    DESTINATION.ip()
+                ))
+                .arg(format!("EXEC:/bin/sh {}", cut.display())),
+            &dir.join("cut.log"),
+        ));
 
         let network = Self {
             bridge_identity: wait_for(&dir, || fingerprint(&node_folder(&dir, BRIDGE))),
@@ -254,6 +295,11 @@ impl Network {
         std::fs::write(
             self.dir.join("bridge"),
             format!("{} {}", bridge(), self.bridge_identity),
+        )
+        .expect("written");
+        std::fs::write(
+            self.dir.join("bridge-passing"),
+            format!("{} {}", passing_bridge(), self.bridge_identity),
         )
         .expect("written");
         std::fs::write(
@@ -318,6 +364,11 @@ pub(crate) fn system_resolver() -> SocketAddr {
 /// Returns the bridge's onion router port.
 pub(crate) fn bridge() -> SocketAddr {
     SocketAddr::new(address(BRIDGE).into(), OR_PORT)
+}
+
+/// Returns the port that passes connections on to the bridge.
+pub(crate) fn passing_bridge() -> SocketAddr {
+    SocketAddr::new(address(BRIDGE).into(), PASSING_PORT)
 }
 
 /// Returns the bridge's obfs4 port.

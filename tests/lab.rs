@@ -46,7 +46,7 @@ use underneath::onion::{ClientKey, Defences, OnionKey};
 use underneath::private_network::DirectoryAuthority;
 use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Reach, Session, Way};
 
-use lab::network::{self, ANSWER, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
+use lab::network::{self, ANSWER, CUT_PORT, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
 use support::trace::{Allowed, Printed, checked, traced};
 
 /// The environment variables that name the scenario a copy of this binary
@@ -267,6 +267,201 @@ async fn reach_never_direct(description: &Path) {
     }
 }
 
+/// The events a session has told.
+type Told = std::sync::Arc<std::sync::Mutex<Vec<Event>>>;
+
+/// Has `config` note each event in the list returned.
+fn noting(config: Config) -> (Config, Told) {
+    let told = Told::default();
+    let noted = Told::clone(&told);
+    let config = config.on_event(move |event| {
+        noted.lock().expect("the events").push(event.clone());
+    });
+    (config, told)
+}
+
+/// Returns what has been told so far, and forgets it.
+fn taken(told: &Told) -> Vec<Event> {
+    std::mem::take(&mut told.lock().expect("the events"))
+}
+
+/// Serves an onion address in `session`, and returns it once it is reached.
+async fn serving_onion(session: &Session) -> underneath::onion::OnionAddr {
+    let net = session.net();
+    let key = OnionKey::generate().expect("a key");
+    let addr = key.onion_addr(80);
+    session.add_onion_key(key).expect("the key");
+    let listener = TcpListener::bind(&net, &addr).await.expect("listening");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.write_all(b"from the onion service\n").await;
+            });
+        }
+    });
+    answers(session, &addr).await;
+    addr
+}
+
+/// Waits until the onion address `addr` of [`serving_onion`] answers.
+async fn answers(session: &Session, addr: &underneath::onion::OnionAddr) {
+    let net = session.net();
+    let answer = patiently(session, "the onion service", || said(&net, addr)).await;
+    assert_eq!(answer, "from the onion service\n");
+}
+
+/// Asserts that `held`, a stream of the way before, ends with an error.
+async fn cut_off(held: &mut TcpStream) {
+    let ended = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0; 1]))
+        .await
+        .expect("the end of the stream");
+    assert!(ended.is_err(), "the stream ended as if in full: {ended:?}");
+}
+
+/// Goes from the relays to a bridge while the session runs and back, with a
+/// stream open and an onion address listened on.
+async fn reach_changed(description: &Path) {
+    use std::sync::{Arc, Mutex};
+
+    let connected = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&connected);
+    let config = on_network(description).on_relay_socket(move |_, relay| {
+        seen.lock().expect("the relays").push(relay.addr());
+        Ok(())
+    });
+    let (config, told) = noting(config);
+    let session = Session::new(config).expect("a session");
+    let net = session.net();
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let mut held = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+    let addr = serving_onion(&session).await;
+    let bridge = bridge(description, "bridge");
+
+    // What the session cannot use, and what allows the way it has.
+    session
+        .set_reach(Reach::bridges([]))
+        .await
+        .expect_err("a reach without a way");
+    session.set_reach(Reach::automatic()).await.expect("kept");
+    echoed(&mut held, "still\n").await;
+    assert_eq!(session.way(), Some(Way::Relays));
+    taken(&told);
+
+    let began = Instant::now();
+    let changed = session.set_reach(Reach::bridges([bridge.clone()]));
+    // A connection made meanwhile waits for the new way or is told of it.
+    let (changed, meanwhile) = tokio::join!(changed, TcpStream::connect(&net, echo));
+    changed.expect("the bridge");
+    eprintln!("figure: the way changed in {:?}", began.elapsed());
+    if let Err(error) = meanwhile {
+        eprintln!("figure: a connection made meanwhile failed: {error}");
+    }
+    assert_eq!(session.way(), Some(Way::Bridges));
+    cut_off(&mut held).await;
+    connected.lock().expect("the relays").clear();
+    let mut next = patiently(&session, "the echo by the bridge", || {
+        TcpStream::connect(&net, echo)
+    })
+    .await;
+    echoed(&mut next, "by the bridge\n").await;
+    answers(&session, &addr).await;
+    eprintln!(
+        "figure: the onion address answers after {:?}",
+        began.elapsed()
+    );
+    let went = taken(&told);
+    assert_eq!(
+        ways(&went),
+        [(Way::Bridges, "tried"), (Way::Bridges, "used")]
+    );
+    let address = addr.host().to_owned();
+    let down = went.iter().filter(
+        |event| matches!(event, Event::Unreachable { address: down, .. } if *down == address),
+    );
+    assert_eq!(down.count(), 1, "{went:?}");
+    // Nothing but the bridge was connected to since.
+    let since = connected.lock().expect("the relays").clone();
+    assert!(
+        since.iter().all(|relay| *relay == bridge.addr()),
+        "{since:?}"
+    );
+
+    // Two changes at a time leave one client, on the way of the last.
+    let (one, two) = tokio::join!(
+        session.set_reach(Reach::direct()),
+        session.set_reach(Reach::automatic().prefer([bridge.clone()]))
+    );
+    one.expect("the first");
+    two.expect("the second");
+    assert_eq!(session.way(), Some(Way::Bridges));
+    session
+        .set_reach(Reach::direct())
+        .await
+        .expect("the relays");
+    assert_eq!(session.way(), Some(Way::Relays));
+    answers(&session, &addr).await;
+    // A stop during a change ends both.
+    let (changed, ()) = tokio::join!(session.set_reach(Reach::bridges([bridge])), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.stop();
+    });
+    let error = changed.expect_err("a change cut short");
+    assert_eq!(
+        Error::of(&error).map(Error::kind),
+        Some(ErrorKind::Stopped),
+        "{error}"
+    );
+    session.close().expect("closed");
+}
+
+/// Leaves a bridge that fails while the session runs for the relays, by
+/// itself. The bridge fails as if it had gone away: its connections end, and
+/// none is made again.
+async fn reach_leaves(description: &Path) {
+    let bridge = bridge(description, "bridge-passing");
+    let config = on_network(description).reach(Reach::automatic().prefer([bridge]));
+    let (config, told) = noting(config);
+    let session = Session::new(config).expect("a session");
+    let net = session.net();
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let mut stream = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+    echoed(&mut stream, "by the bridge\n").await;
+    let addr = serving_onion(&session).await;
+    assert_eq!(session.way(), Some(Way::Bridges));
+    taken(&told);
+
+    // The answer may be cut off with the rest.
+    let cut = SocketAddr::new(DESTINATION.ip(), CUT_PORT);
+    let _ = said_at(&net, cut).await;
+    let began = Instant::now();
+    while session.way() != Some(Way::Relays) {
+        assert!(
+            began.elapsed() < Duration::from_secs(420),
+            "{:?}",
+            taken(&told)
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!(
+        "figure: the failed way was left after {:?}",
+        began.elapsed()
+    );
+    cut_off(&mut stream).await;
+    let went = taken(&told);
+    assert_eq!(ways(&went), [(Way::Relays, "tried"), (Way::Relays, "used")]);
+    assert!(
+        went.iter()
+            .any(|event| matches!(event, Event::Offline { .. })),
+        "{went:?}"
+    );
+    assert_eq!(
+        fetched(&session, &DESTINATION.to_string()).await.trim(),
+        ANSWER
+    );
+    answers(&session, &addr).await;
+    session.close().expect("closed");
+}
+
 /// Tries bridges through a transport's program, which all of them share.
 async fn check_bridge_by_program(description: &Path) {
     let transport = Transport::new(OBFS4, ["obfs4"]).expect("a transport");
@@ -451,6 +646,8 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(session.way(), Some(Way::Bridges));
         }
         "reach-never-direct" => reach_never_direct(description).await,
+        "reach-changed" => reach_changed(description).await,
+        "reach-leaves" => reach_leaves(description).await,
         "check-bridge" => check_bridge(description).await,
         "check-bridge-program" => check_bridge_by_program(description).await,
         "onion" => {
@@ -1262,6 +1459,14 @@ async fn reconnect(description: &Path) {
     served.abort();
 }
 
+/// Returns what the server at `at` writes until it ends the stream.
+async fn said_at(net: &Net, at: SocketAddr) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(net, at).await?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await?;
+    Ok(answer)
+}
+
 /// Returns what the listener on `addr` writes until it ends the stream.
 async fn said(net: &Net, addr: &underneath::onion::OnionAddr) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(net, addr).await?;
@@ -1414,6 +1619,22 @@ fn a_reach_that_rules_out_the_relays_connects_to_none() {
         &HashSet::from([closed]),
         &keeping_its_state(),
     );
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_that_is_changed_in_a_running_session_takes_its_listeners_along() {
+    let mut reached = network::relays();
+    reached.insert(network::bridge());
+    proved("reach-changed", &reached, &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_whose_way_fails_in_a_running_session_goes_another() {
+    let mut reached = network::relays();
+    reached.insert(network::passing_bridge());
+    proved("reach-leaves", &reached, &keeping_its_state());
 }
 
 #[test]

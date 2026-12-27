@@ -38,6 +38,12 @@ pub enum ErrorKind {
     /// A call that needs the client fails with it once the session has
     /// stopped, and so does a start that a stop cut short.
     Stopped,
+    /// The session went over to another way to the Tor network, by
+    /// [`Session::set_reach`](crate::Session::set_reach) or because the
+    /// one it used failed, and what waited on the one before ended.
+    ///
+    /// Make the call again: it uses the new way.
+    WayChanged,
     /// The Tor network no longer accepts this release of the crate.
     ///
     /// Connections through Tor fail until the application is built with a
@@ -142,6 +148,7 @@ impl ErrorKind {
             Self::TorUnreachable => "could not reach the Tor network",
             Self::Bridge(stage) => stage.failure(),
             Self::Stopped => "the session has stopped",
+            Self::WayChanged => "the session changed its way to the Tor network",
             Self::Obsolete => {
                 "the Tor network no longer accepts this build: a newer release is needed"
             }
@@ -301,6 +308,7 @@ impl From<Error> for std::io::Error {
             ErrorKind::TorUnreachable | ErrorKind::NoPath => Io::NetworkUnreachable,
             ErrorKind::OnionNoAnswer | ErrorKind::Bridge(_) => Io::HostUnreachable,
             ErrorKind::Stopped => Io::NotConnected,
+            ErrorKind::WayChanged => Io::ConnectionReset,
             ErrorKind::Obsolete => Io::Unsupported,
             ErrorKind::InvalidConfig
             | ErrorKind::InvalidAddress
@@ -352,6 +360,7 @@ mod tests {
             ErrorKind::TorUnreachable,
             ErrorKind::Bridge(crate::bridge::Stage::Connection),
             ErrorKind::Stopped,
+            ErrorKind::WayChanged,
             ErrorKind::Obsolete,
             ErrorKind::InvalidAddress,
             ErrorKind::NameNotFound,
@@ -389,6 +398,7 @@ mod tests {
                     ErrorKind::Failed => Io::Other,
                     ErrorKind::TorUnreachable | ErrorKind::NoPath => Io::NetworkUnreachable,
                     ErrorKind::Stopped => Io::NotConnected,
+                    ErrorKind::WayChanged => Io::ConnectionReset,
                     ErrorKind::Obsolete => Io::Unsupported,
                     ErrorKind::NameNotFound | ErrorKind::LocalName | ErrorKind::OnionNotFound => {
                         Io::NotFound

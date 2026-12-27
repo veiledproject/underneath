@@ -414,6 +414,8 @@ const GROUPS: &[Group] = &[
             "Automatic::*",
             "Way",
             "Way::*",
+            "Session::set_reach",
+            "Session::blocking_set_reach",
             "Session::way",
             "Config::bridge",
             "Config::bridges",

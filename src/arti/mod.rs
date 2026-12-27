@@ -41,6 +41,7 @@ pub(crate) use listen::{
     Listening, Publication, address_of, address_of_public, client_public_of, expand, public_of,
 };
 pub(crate) use mistrust::{check_private, check_program};
+pub(crate) use relays::Vain;
 pub(crate) use trial::{Programs, try_bridge};
 
 use crate::client::{IpVersion, Opens};
@@ -515,6 +516,12 @@ impl Tor {
         )
     }
 
+    /// Returns the connections to relays begun in vain, if there were any
+    /// since something last came.
+    pub(crate) fn vain(&self) -> Option<Vain> {
+        self.relays.vain()
+    }
+
     /// Returns the subprotocols the network requires of clients that this
     /// build lacks, as its directory stands, if that stops the client.
     fn required_and_lacking(&self) -> Option<String> {
@@ -558,6 +565,13 @@ impl Tor {
     /// [`ErrorKind::Obsolete`].
     pub(crate) fn end_obsolete(&self) {
         self.runtime.0.end_obsolete();
+    }
+
+    /// Ends the client like [`Tor::end`], because the session leaves it for
+    /// another. Everything waiting on it fails with
+    /// [`ErrorKind::WayChanged`].
+    pub(crate) fn end_left(&self) {
+        self.runtime.0.end_left();
     }
 
     /// Runs `task` on the client's runtime, alongside the client: it does

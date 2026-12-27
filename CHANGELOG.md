@@ -26,6 +26,11 @@ follows Underneath's pin, as the guide's Building section says.
   no relay without a bridge. The guide lists what each tries, in order.
 - `Session::way`, `Event::Trying`, `Event::NotReached` and the field `way`
   of `Event::Ready`: which way is tried, was left and is in use.
+- `Session::set_reach`, and `Session::blocking_set_reach`: changes how a
+  session reaches Tor while it runs. Its handles and its onion addresses
+  stay. An automatic session with more than one way goes to another by
+  itself when the one in use has carried nothing for three minutes.
+- `ErrorKind::WayChanged`, for what waited on the way that was left.
 
 ### Changed
 
@@ -38,6 +43,13 @@ follows Underneath's pin, as the guide's Building section says.
   another address, as it is about to be made.
 - A state kept by an automatic session does not open in an earlier release,
   which discards it and starts from nothing.
+
+### Fixed
+
+- `Event::Offline` is reported for an outage that begins after the session
+  has been connected: when the session's connections to relays are begun in
+  vain. Before, it was reported only while the session had never been
+  connected, or had no usable directory.
 
 ## [0.2.6] - 2026-12-27
 

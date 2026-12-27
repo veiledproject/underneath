@@ -92,6 +92,10 @@ pub(crate) struct Client {
     pub(crate) tor: Tor,
     /// How it reaches the Tor network.
     pub(crate) way: crate::reach::Way,
+    /// The bridges it was given, if it goes by those.
+    pub(crate) bridges: Vec<crate::bridge::Bridge>,
+    /// How its connections to relays went.
+    pub(crate) went: std::sync::Arc<crate::session::Went>,
 }
 
 impl std::fmt::Debug for Client {

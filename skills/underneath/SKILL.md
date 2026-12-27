@@ -287,6 +287,11 @@ A start fails with `ErrorKind::TorUnreachable` when nothing works, and does
 not try again by itself: say what `Event::NotReached` gave as the reason, and
 let the user try again.
 
+When the user gives a bridge while the program runs, call
+`session.set_reach(Reach::bridges([bridge])).await`. The session, its handles
+and its onion addresses stay. Its connections through Tor end, and a call
+that was waiting fails with `ErrorKind::WayChanged`: make it again.
+
 To tell the user whether a bridge works, call
 `session.check_bridge(&bridge).await`. Try only the bridges the user
 gives, never a list of them: each one tried is seen by whoever watches the

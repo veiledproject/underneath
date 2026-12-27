@@ -98,6 +98,9 @@ pub(crate) fn bounded_extend<T>(
     items.next().is_some()
 }
 
+/// What is wrong with more bridges than a session takes.
+const TOO_MANY_BRIDGES: &str = "more than 256 bridges are given";
+
 /// The configuration a [`Session`](crate::Session) starts with.
 #[derive(Clone)]
 pub struct Config {
@@ -275,12 +278,30 @@ impl Config {
                 .concerning(program()));
             }
         }
-        if self.mode.ways(!self.bridges.is_empty()).is_empty() {
-            return Err(Error::invalid_config(
+        self.check_reach(&self.how_to_reach())
+    }
+
+    /// Returns how the session reaches the Tor network as it begins.
+    pub(crate) fn how_to_reach(&self) -> Reach {
+        Reach {
+            mode: self.mode,
+            bridges: self.bridges.clone(),
+            too_many: false,
+        }
+    }
+
+    /// Checks that a session of this configuration can go by `reach`.
+    pub(crate) fn check_reach(&self, reach: &Reach) -> Result<(), crate::Error> {
+        if reach.too_many {
+            return Err(crate::Error::invalid_config(TOO_MANY_BRIDGES));
+        }
+        if reach.ways().is_empty() {
+            return Err(crate::Error::invalid_config(
                 "the session may use bridges alone, and is given none",
             ));
         }
-        self.bridges
+        reach
+            .bridges
             .iter()
             .try_for_each(|bridge| self.check_bridge(bridge))
     }
@@ -559,7 +580,7 @@ impl Config {
     pub fn reach(mut self, reach: impl Into<Reach>) -> Self {
         let reach = reach.into();
         if reach.too_many {
-            self.names.fail("more than 256 bridges are given");
+            self.names.fail(TOO_MANY_BRIDGES);
         }
         self.mode = reach.mode;
         self.bridges = reach.bridges;
@@ -593,7 +614,7 @@ impl Config {
     #[must_use]
     pub fn bridges(mut self, bridges: impl IntoIterator<Item = crate::bridge::Bridge>) -> Self {
         if bounded_extend(&mut self.bridges, bridges, MOST_BRIDGES) {
-            self.names.fail("more than 256 bridges are given");
+            self.names.fail(TOO_MANY_BRIDGES);
         }
         if self.mode == Mode::Direct && !self.bridges.is_empty() {
             self.mode = Mode::Bridges;

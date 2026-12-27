@@ -29,24 +29,54 @@ use crate::stream::Stream;
 #[derive(Clone, Default)]
 pub(crate) struct Ports(Arc<Mutex<Listeners>>);
 
-#[derive(Default)]
 struct Listeners {
     by_port: HashMap<u16, tokio::sync::mpsc::Sender<Stream>>,
     /// Whether the address is no longer listened on. Its listeners are
     /// handed no more streams, and are told so.
     closed: bool,
+    /// The number of the launch that serves the address, or of the last
+    /// change if none does. A launch that was left has another, and
+    /// neither closes the ports nor says how reachable the address is.
+    launch: u64,
+    /// How close the address is to being reachable.
+    publication: tokio::sync::watch::Sender<Publication>,
 }
 
-/// Closes the ports it holds when dropped.
+impl Default for Listeners {
+    fn default() -> Self {
+        Self {
+            by_port: HashMap::new(),
+            closed: false,
+            launch: 0,
+            publication: tokio::sync::watch::Sender::new(Publication::Publishing),
+        }
+    }
+}
+
+/// Closes the ports it holds when dropped, unless its launch was left for
+/// another.
 ///
 /// The task that accepts an address's clients holds this, so however that
 /// task ends, with the client or on its own, no listener is left waiting
 /// for a stream that cannot come.
-struct Closing(Ports);
+struct Closing(Ports, u64);
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        self.0.close();
+        let mut ports = locked(&self.0.0);
+        if ports.launch == self.1 {
+            ports.close();
+        }
+    }
+}
+
+impl Listeners {
+    /// Marks the address as no longer listened on: each listener finds that
+    /// no more streams come.
+    fn close(&mut self) {
+        self.closed = true;
+        self.by_port.clear();
+        self.publication.send_replace(Publication::Ended);
     }
 }
 
@@ -76,12 +106,27 @@ impl Ports {
         locked(&self.0).closed
     }
 
-    /// Marks the address as no longer listened on: each listener finds that
-    /// no more streams come.
-    fn close(&self) {
+    /// Leaves the launch that serves the address, and returns the number of
+    /// the next one, with how reachable the address was.
+    fn leave(&self) -> (u64, Publication) {
         let mut ports = locked(&self.0);
-        ports.closed = true;
-        ports.by_port.clear();
+        ports.launch += 1;
+        let was = *ports.publication.borrow();
+        if !ports.closed {
+            ports.publication.send_replace(Publication::Publishing);
+        }
+        (ports.launch, was)
+    }
+
+    /// Takes in how close the address is to being reachable, as `launch`
+    /// has it, and returns whether that launch still serves the address.
+    fn tell(&self, launch: u64, publication: Publication) -> bool {
+        let ports = locked(&self.0);
+        let serves = ports.launch == launch && !ports.closed;
+        if serves {
+            ports.publication.send_replace(publication);
+        }
+        serves
     }
 
     fn get(&self, port: u16) -> Option<tokio::sync::mpsc::Sender<Stream>> {
@@ -126,35 +171,48 @@ pub(crate) enum Publication {
     Reachable,
     /// The Tor client has found that it cannot be published at all.
     Broken,
+    /// It is no longer listened on.
+    Ended,
 }
 
-/// An onion address being listened on: the running address, and the tasks
-/// that end with it, which hand its streams to the listeners of their ports
-/// and follow how close it is to being reachable.
+/// An onion address being listened on, with the listeners of its ports. It
+/// outlasts the Tor client that serves it: another can take it over.
 pub(crate) struct Listening {
+    key: crate::onion::OnionKey,
+    ports: Ports,
+    served: Mutex<Served>,
+    /// Called with `true` each time the address becomes reachable, and with
+    /// `false` each time it stops being so or turns out not to be
+    /// publishable at all.
+    reached: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+/// How an onion address is served.
+struct Served {
+    /// The clients it admits and whether it is published. A key given to
+    /// the session again does not change them; only [`Listening::admit`]
+    /// does.
+    admits: (Vec<[u8; 32]>, bool),
+    launch: Option<Launch>,
+}
+
+/// An onion address as a Tor client runs it: the running address, and the
+/// tasks that end with it, which hand its streams to the listeners of their
+/// ports and follow how close it is to being reachable.
+struct Launch {
     running: Arc<RunningOnionService>,
-    /// What its configuration is built from again when the clients it
-    /// admits are replaced: the name Arti files it under, and its defences.
+    /// The name Arti files it under.
     name: String,
-    defences: crate::onion::Defences,
-    /// How many clients its descriptor lists at least, if set.
-    padding: Option<usize>,
     /// The empty folder of client keys it reads while it is not published.
     admitted: std::path::PathBuf,
     /// What the task that follows its reachability takes in.
     inputs: tokio::sync::mpsc::Sender<Input>,
-    /// The clients it admits and whether it is published, as the Tor
-    /// client was last configured. A key given to the session again does
-    /// not change them; only [`Listening::admit`] does.
-    admits: Mutex<(Vec<[u8; 32]>, bool)>,
-    ports: Ports,
-    reach: tokio::sync::watch::Receiver<Publication>,
     handing: tokio::task::AbortHandle,
     forwarding: tokio::task::AbortHandle,
     watching: tokio::task::AbortHandle,
 }
 
-impl Drop for Listening {
+impl Drop for Launch {
     fn drop(&mut self) {
         self.handing.abort();
         self.forwarding.abort();
@@ -163,6 +221,52 @@ impl Drop for Listening {
 }
 
 impl Listening {
+    /// Returns the address that `key` owns, served by no client yet,
+    /// admitting its clients and published if it says so.
+    pub(crate) fn new(
+        key: crate::onion::OnionKey,
+        reached: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Self {
+        let clients = key.clients().iter().map(|client| client.public).collect();
+        Self {
+            served: Mutex::new(Served {
+                admits: (clients, key.published()),
+                launch: None,
+            }),
+            key,
+            ports: Ports::default(),
+            reached: Arc::new(reached),
+        }
+    }
+
+    /// Leaves the client that serves the address, whose listeners then wait
+    /// for the next one. Returns what to call, with nothing locked, if the
+    /// address was reachable.
+    pub(crate) fn leave(&self) -> Option<Arc<dyn Fn(bool) + Send + Sync>> {
+        let mut served = locked(&self.served);
+        let (_, was) = self.ports.leave();
+        served.launch = None;
+        (was == Publication::Reachable).then(|| Arc::clone(&self.reached))
+    }
+
+    /// Returns whether a client serves the address.
+    pub(crate) fn is_served(&self) -> bool {
+        locked(&self.served).launch.is_some()
+    }
+
+    /// Reports that the address cannot be reached. Call it with nothing
+    /// locked.
+    pub(crate) fn report_unreachable(&self) {
+        (self.reached)(false);
+    }
+
+    /// Ends the listeners: no client serves the address any more.
+    pub(crate) fn close(&self) {
+        let mut served = locked(&self.served);
+        locked(&self.ports.0).close();
+        served.launch = None;
+    }
+
     /// Returns the listeners of the address's ports.
     pub(crate) fn ports(&self) -> &Ports {
         &self.ports
@@ -170,7 +274,7 @@ impl Listening {
 
     /// Returns how close the address is to being reachable, as it changes.
     pub(crate) fn reach(&self) -> tokio::sync::watch::Receiver<Publication> {
-        self.reach.clone()
+        locked(&self.ports.0).publication.subscribe()
     }
 
     /// Replaces the clients the address admits with `clients`, and whether
@@ -179,28 +283,30 @@ impl Listening {
     /// The Tor client builds the address's descriptor again for the new
     /// clients and publishes it, at most once a minute, or uploads nothing
     /// while it is not to be published. Its introduction points stay, and
-    /// so do the circuits and streams of clients already connected.
+    /// so do the circuits and streams of clients already connected. An
+    /// address that no client serves is launched with them.
     pub(crate) fn admit(&self, clients: &[[u8; 32]], published: bool) -> Result<(), Error> {
-        let unpublished = (!published).then_some(self.admitted.as_path());
-        let config = service_config(
-            &self.name,
-            clients,
-            &self.defences,
-            self.padding,
-            unpublished,
-        )?;
-        let mut admits = locked(&self.admits);
-        self.running
-            .reconfigure(config, tor_config::Reconfigure::AllOrNothing)
-            .map_err(|_| Error::new(ErrorKind::Failed))?;
-        *admits = (clients.to_vec(), published);
-        drop(admits);
-        if published {
+        let mut served = locked(&self.served);
+        if let Some(launch) = &served.launch {
+            let config = service_config(
+                &launch.name,
+                clients,
+                &self.key.defences(),
+                self.key.client_padding(),
+                (!published).then_some(launch.admitted.as_path()),
+            )?;
+            launch
+                .running
+                .reconfigure(config, tor_config::Reconfigure::AllOrNothing)
+                .map_err(|_| Error::new(ErrorKind::Failed))?;
+        }
+        served.admits = (clients.to_vec(), published);
+        if published && let Some(launch) = &served.launch {
             // The Tor client reports the address as not published until its
             // next upload; meanwhile a client that reaches it shows it is
             // reachable again. Dropped only when statuses fill the queue,
             // which report the upload themselves.
-            let _ = self.inputs.try_send(Input::Published);
+            let _ = launch.inputs.try_send(Input::Published);
         }
         Ok(())
     }
@@ -208,7 +314,7 @@ impl Listening {
     /// Returns the clients the address admits, and whether it is
     /// published, as the Tor client runs it.
     pub(crate) fn admits(&self) -> (Vec<[u8; 32]>, bool) {
-        locked(&self.admits).clone()
+        locked(&self.served).admits.clone()
     }
 }
 
@@ -536,10 +642,11 @@ pub(crate) fn expand(seed: &[u8; 32]) -> [u8; 64] {
 }
 
 impl Tor {
-    /// Starts listening on the onion address that `key` owns, admitting its
-    /// clients and defended by its defences, launched by
+    /// Serves the onion address `listening`, admitting its clients and
+    /// defended by its defences, launched by
     /// Arti from the session's own working folder: its descriptor is
-    /// published and its introduction points are maintained.
+    /// published and its introduction points are maintained. No client may
+    /// serve it already.
     ///
     /// `name` is what Arti files the address under: its key in the
     /// in-memory key store and a folder of its working files. It is a
@@ -547,43 +654,40 @@ impl Tor {
     /// address, since the working folder may be on a disk. It must be one
     /// never given before: Arti's tasks of an earlier launch hold that
     /// name's files for some time after the launch is dropped, and its key
-    /// stays filed under it. Unless the key says the address is
+    /// stays filed under it. Unless the address is
     /// published, its descriptor is not uploaded until [`Listening::admit`]
-    /// says it is to be. `reached` is called with `true` each time
-    /// the address becomes reachable, and with `false` each time it stops
-    /// being reachable or turns out not to be publishable at all, always
-    /// from a separate task, never from this call.
+    /// says it is to be. How reachable it is is told from a separate task,
+    /// never from this call.
     ///
     /// The tasks that accept its clients end with the client, and its
     /// listeners then find that no more streams come.
-    pub(crate) fn listen(
-        &self,
-        name: &str,
-        key: &crate::onion::OnionKey,
-        reached: Box<dyn Fn(bool) + Send + Sync>,
-    ) -> Result<Listening, Error> {
+    pub(crate) fn listen(&self, name: &str, listening: &Listening) -> Result<(), Error> {
         let failed = || Error::new(ErrorKind::Failed);
         let ended = || Error::new(ErrorKind::Stopped);
         let held = self.runtime.0.clone();
-        let secret = &key.secret;
-        let clients: Vec<[u8; 32]> = key.clients().iter().map(|client| client.public).collect();
-        let defences = &key.defences();
-        let unpublished = (!key.published()).then_some(self.admitted.as_path());
-        let padding = key.client_padding();
-        let config = service_config(name, &clients, defences, padding, unpublished)?;
+        let key = &listening.key;
+        let mut served = locked(&listening.served);
+        let (clients, published) = &served.admits;
+        let config = service_config(
+            name,
+            clients,
+            &key.defences(),
+            key.client_padding(),
+            (!published).then_some(self.admitted.as_path()),
+        )?;
         // Launching starts the address's tasks and timers, which belong to
         // the client's runtime.
         let _entered = held.enter();
         let keypair =
-            ed25519::ExpandedKeypair::from_secret_key_bytes(*secret).ok_or_else(failed)?;
+            ed25519::ExpandedKeypair::from_secret_key_bytes(key.secret).ok_or_else(failed)?;
         let (running, requests) = self
             .client
             .launch_onion_service_with_hsid(config, HsIdKeypair::from(keypair))
             .map_err(|_| failed())?
             .ok_or_else(failed)?;
         let requests: Pin<Box<dyn futures_core::Stream<Item = _> + Send>> = Box::pin(requests);
-        let ports = Ports::default();
-        let handed = ports.clone();
+        let ports = listening.ports.clone();
+        let (number, _) = ports.leave();
         let hands = held.clone();
         // Statuses are never dropped. An introduction is dropped when the
         // queue is full, which only delays the news of one.
@@ -592,7 +696,7 @@ impl Tor {
         let told_inputs = inputs.clone();
         // Made before the task, so a task dropped before it first runs, as
         // when the client ends at once, still closes the ports.
-        let closing = Closing(handed);
+        let closing = Closing(ports.clone(), number);
         let handing = held
             .spawn(async move {
                 let closing = closing;
@@ -609,7 +713,8 @@ impl Tor {
             .ok_or_else(ended)?;
         let mut follow = Follow::new();
         let mut was = follow.see(seen(&running.status()), std::time::Instant::now());
-        let (told, reach) = tokio::sync::watch::channel(was);
+        ports.tell(number, was);
+        let reached = Arc::clone(&listening.reached);
         let mut statuses = running.status_events();
         let forwarding = held.spawn(async move {
             while let Some(status) = next(&mut statuses).await {
@@ -648,37 +753,36 @@ impl Tor {
                     Err(_) => follow.recheck(now),
                 };
                 if now != was {
+                    if !ports.tell(number, now) {
+                        return;
+                    }
                     match now {
                         Publication::Reachable => reached(true),
                         Publication::Broken => reached(false),
                         // "Not yet published" is not news; "no longer" is.
                         Publication::Publishing if was == Publication::Reachable => reached(false),
-                        Publication::Publishing => {}
+                        Publication::Publishing | Publication::Ended => {}
                     }
-                    let _ = told.send(now);
                     was = now;
                 }
             }
+            ports.tell(number, Publication::Ended);
         });
         let Some(watching) = watching else {
             handing.abort();
             forwarding.abort();
             return Err(ended());
         };
-        Ok(Listening {
+        served.launch = Some(Launch {
             running,
             name: name.to_owned(),
-            defences: *defences,
-            padding,
             admitted: self.admitted.clone(),
             inputs: told_inputs,
-            admits: Mutex::new((clients, key.published())),
-            ports,
-            reach,
             handing,
             forwarding,
             watching,
-        })
+        });
+        Ok(())
     }
 }
 
@@ -903,7 +1007,12 @@ mod tests {
         assert!(!ports.is_closed());
         // As when the task that accepts the address's clients ends, with
         // the Tor client or otherwise.
-        drop(Closing(ports.clone()));
+        let (left, _) = ports.leave();
+        let (number, _) = ports.leave();
+        // The one before it closes nothing.
+        drop(Closing(ports.clone(), left));
+        assert!(!ports.is_closed() && !ports.tell(left, Publication::Reachable));
+        drop(Closing(ports.clone(), number));
         assert!(ports.is_closed());
         assert!(streams.recv().await.is_none());
         assert_eq!(ports.place(Some(80)).unwrap_err(), Refusal::NoListener);

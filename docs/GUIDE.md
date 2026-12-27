@@ -908,8 +908,22 @@ optional, for a program that wants more of Tor than private connections.
   - **What happens is reported**: `Event::Trying` for each way,
     `Event::NotReached` with a `Blockage` for one that failed, and
     `Event::Ready` with the way in use, which `Session::way` returns.
-  - **The way is chosen as the session starts**, and kept: if it fails
-    later, `Event::Offline` reports it, and the Tor client goes on trying.
+  - **The way can change while the session runs.** `Session::set_reach`
+    says anew how Tor is reached, and returns before the change is made. If
+    the way in use is among those it allows, nothing else happens.
+    Otherwise the session leaves its Tor client and starts another, over a
+    way that is allowed. An automatic session with more than one way does the
+    same by itself, once the way in use has carried nothing for three minutes
+    while connections were tried. Any other goes on with the way it has,
+    and `Event::Offline` reports the outage.
+  - **What a change ends**: the connections through Tor, with an error or an
+    end of the stream, and what was waiting for the client left behind,
+    with `ErrorKind::WayChanged` (`io::ErrorKind::ConnectionReset`). Make
+    such a call again. The session, its handles and its onion addresses
+    stay, and direct connections are not affected. A listener goes on
+    accepting, but the clients it had are gone, and the address does not
+    answer until it is published again: `Event::Unreachable` and then
+    `Event::Reachable` report it.
   - **A session that rules the relays out connects to none.** Its
     connections to anything but its bridges are refused as they are about to
     be made, whatever the Tor client asks for. A transport's program makes

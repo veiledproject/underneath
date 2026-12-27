@@ -54,10 +54,25 @@ struct Hold {
     obsolete: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     /// Whether the network was found to require what the build lacks.
     lacking: AtomicBool,
+    /// Whether the session left the client for another.
+    left: AtomicBool,
     /// Whether the client has ended or was found to lack what the network
     /// requires, which releases everything waiting on Arti for the
     /// application.
     stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl Hold {
+    /// Returns what ended the client.
+    fn why_ended(&self) -> ErrorKind {
+        if self.lacking.load(Ordering::SeqCst) {
+            ErrorKind::Obsolete
+        } else if self.left.load(Ordering::SeqCst) {
+            ErrorKind::WayChanged
+        } else {
+            ErrorKind::Stopped
+        }
+    }
 }
 
 /// How long the client's tasks are waited for once they have been ended,
@@ -119,6 +134,7 @@ impl Held {
                 ended: AtomicBool::new(false),
                 obsolete: Mutex::new(None),
                 lacking: AtomicBool::new(false),
+                left: AtomicBool::new(false),
                 stopped: tokio::sync::watch::Sender::new(false),
             }),
         })
@@ -204,6 +220,13 @@ impl Held {
         self.end();
     }
 
+    /// Ends the client because the session leaves it for another.
+    /// Everything waiting on it fails with [`ErrorKind::WayChanged`].
+    pub(crate) fn end_left(&self) {
+        self.hold.left.store(true, Ordering::SeqCst);
+        self.end();
+    }
+
     /// Runs `task` on the runtime as one of the client's tasks, which ends
     /// with the client.
     ///
@@ -236,8 +259,8 @@ impl Held {
 
     /// Runs `work`, which waits on Arti for the application, unless the
     /// client ends first or the network turns out to require what the build
-    /// lacks. In those cases it fails with [`ErrorKind::Stopped`] or
-    /// [`ErrorKind::Obsolete`] instead of waiting on timers that never run
+    /// lacks. In those cases it fails with [`ErrorKind::Stopped`],
+    /// [`ErrorKind::WayChanged`] or [`ErrorKind::Obsolete`] instead of waiting on timers that never run
     /// out.
     ///
     /// `work` is polled with the runtime entered, so what Arti makes for it
@@ -263,7 +286,7 @@ impl Held {
                     Poll::Ready(Err(Error::new(ErrorKind::Obsolete)))
                 }
                 Poll::Ready(Err(_)) if hold.ended.load(Ordering::SeqCst) => {
-                    Poll::Ready(Err(Error::new(ErrorKind::Stopped)))
+                    Poll::Ready(Err(Error::new(hold.why_ended())))
                 }
                 other => other,
             }
@@ -277,11 +300,7 @@ impl Held {
         let mut stopped = self.hold.stopped.subscribe();
         // The sender is held here, so it cannot have been dropped.
         let _ = stopped.wait_for(|stopped| *stopped).await;
-        if self.hold.lacking.load(Ordering::SeqCst) {
-            ErrorKind::Obsolete
-        } else {
-            ErrorKind::Stopped
-        }
+        self.hold.why_ended()
     }
 
     /// Returns how many of the client's tasks have not ended.
@@ -596,6 +615,15 @@ mod tests {
         assert_eq!(
             waiting.await.unwrap().unwrap_err().kind(),
             ErrorKind::Stopped
+        );
+
+        let held = Held::on(tokio::runtime::Handle::current()).unwrap();
+        let waiting = waits(&held);
+        tokio::task::yield_now().await;
+        held.end_left();
+        assert_eq!(
+            waiting.await.unwrap().unwrap_err().kind(),
+            ErrorKind::WayChanged
         );
 
         let held = Held::on(tokio::runtime::Handle::current()).unwrap();

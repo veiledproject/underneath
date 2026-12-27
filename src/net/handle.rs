@@ -525,9 +525,10 @@ impl Net {
     /// No event is sent here: the session admits what it starts as it
     /// starts it.
     fn may_start(&self) -> std::io::Result<()> {
+        let reach = self.shared.reach();
         self.refused.refuses_none(crate::gate::at_start(
             self.shared.transports(),
-            self.shared.bridges(),
+            &reach.bridges,
         ))?;
         self.refused
             .refuses_none(self.shared.private_network_exposures())?;
