@@ -36,14 +36,16 @@ use crate::bridge::Bridge;
 /// | A way gets nowhere for 30 seconds, or has not reached the Tor network after five minutes | Leaves it for the next |
 /// | The machine has no network | Ends the start, since every way needs one |
 /// | The machine's clock proves wrong | Tries the other ways, but asks for no bridges |
+/// | A bridge the Tor Project gave answers, and no connection to Tor comes of it | Goes on by the next of them that works, on the same way |
 /// | No way is left | Ends the start, and the connection it was made for, with [`ErrorKind::TorUnreachable`](crate::ErrorKind::TorUnreachable). The next call begins again with the first way |
 /// | The start is cut short, as by a timeout around it | Goes on with the same way at the next call. Give each at least ten seconds: shorter ones, made far apart, never get beyond the first way |
-/// | The way in use fails in a running session | Tries it on, and reports [`Event::Offline`](crate::Event::Offline). An automatic session with another way leaves it after three minutes, unless the machine has no network, and goes on as after [`Session::set_reach`](crate::Session::set_reach) |
+/// | The way in use fails in a running session | Tries it on, and reports [`Event::Offline`](crate::Event::Offline). An automatic session with another way, or another of the bridges the Tor Project gave, leaves it after three minutes, unless the machine has no network, and goes on as after [`Session::set_reach`](crate::Session::set_reach) |
 ///
 /// # When the Tor Project is asked for bridges
 ///
 /// Only by an automatic session, once in a start, when every way before has
-/// been tried and failed. The bridges it gives are tried a few at a time until
+/// been tried and failed, and once more for its defaults if it has nothing for
+/// the country. The bridges it gives are tried a few at a time until
 /// one works, those of the transports built in first. A program gets 10
 /// answers, and one more every five minutes, for all its sessions together:
 /// beyond that, a start goes on with the bridges it was given before.
@@ -173,9 +175,9 @@ impl Reach {
 
     /// Returns whether this allows `way` with `bridges`, the ones it goes
     /// by if it goes by any.
-    pub(crate) fn allows(&self, way: Way, bridges: &[Bridge], config: &crate::Config) -> bool {
-        let fetches = self.fetches(config);
-        self.ways(self.keeps(), fetches).contains(&way)
+    pub(crate) fn allows(&self, way: Way, bridges: &[Bridge]) -> bool {
+        // Bridges once fetched are used where those kept are.
+        self.ways(self.keeps(), self.keeps()).contains(&way)
             && match way {
                 Way::Relays => true,
                 Way::Bridges => self.bridges == bridges,
@@ -217,12 +219,19 @@ impl Reach {
         config.check_request(&request).ok().map(|()| request)
     }
 
-    /// Fails if the application gave a request that nobody could make.
+    /// Fails if the application gave a request that nobody could make, or
+    /// that is made on a private network alone, and `config` is for none.
     #[cfg(feature = "fetch-bridges")]
-    pub(crate) fn check_request(&self) -> Result<(), crate::Error> {
-        self.request
-            .as_ref()
-            .map_or(Ok(()), crate::fetch::Request::check)
+    pub(crate) fn check_request(&self, config: &crate::Config) -> Result<(), crate::Error> {
+        let Some(request) = &self.request else {
+            return Ok(());
+        };
+        request.check()?;
+        #[cfg(feature = "private-network")]
+        config.check_service(request)?;
+        #[cfg(not(feature = "private-network"))]
+        let _ = config;
+        Ok(())
     }
 
     /// Returns whether a session takes `bridge` from the Tor Project. One
@@ -274,7 +283,9 @@ impl Automatic {
     ///
     /// The Tor Project is then asked for bridges through meek alone, since a
     /// connection to its service shows whoever watches that the user looks
-    /// for Tor. Without bridges to prefer, and without a request that has a
+    /// for Tor. That holds for
+    /// [`Session::fetch_bridges`](crate::Session::fetch_bridges) as well.
+    /// Without bridges to prefer, and without a request that has a
     /// meek bridge to go through, [`Session::new`](crate::Session::new)
     /// fails.
     #[must_use]

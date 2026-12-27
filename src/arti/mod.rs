@@ -5,6 +5,7 @@ mod again;
 mod built_in;
 mod early;
 mod ending;
+mod guards;
 mod listen;
 mod mistrust;
 mod protocols;
@@ -353,6 +354,7 @@ impl Tor {
         // panics when it builds its configuration if there is none. A
         // provider the application installed stays.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        guards::forget_moved(&dir.join(crate::state::ARTI_STATE), ways.bridges);
         // Both fail on this machine, not on the network, and say so.
         let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
         let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
@@ -1031,7 +1033,6 @@ impl Tor {
 
     /// Returns whether the session put the client to sleep and nothing has
     /// woken it since.
-    #[cfg(test)]
     pub(crate) fn is_asleep(&self) -> bool {
         self.asleep.load(Ordering::SeqCst)
     }

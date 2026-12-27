@@ -49,7 +49,7 @@ webtunnel = ["underneath-transports/webtunnel"]
 meek = ["underneath-transports/meek"]
 # `Session::fetch_bridges`, and the bridges an automatic session asks the
 # Tor Project for when no other way works.
-fetch-bridges = ["underneath-transports/fetch-bridges", "dep:serde_json"]
+fetch-bridges = ["underneath-transports/fetch-bridges"]
 # Compiles SQLite, which holds Arti's directory cache, into the build
 # instead of linking the system's.
 static-sqlite = ["arti-client/static-sqlite"]
@@ -191,7 +191,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 zeroize = { version = "1.9", default-features = false }
 # File format: the answer of the service that gives bridges. Arti already
 # brings it.
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 # File format: Arti's directory database, read to prune it; the release
 # Arti links, since a build links one SQLite.
 rusqlite = { version = "0.42", default-features = false }
@@ -222,7 +222,7 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 # The lab runs its sessions on a private Tor network.
 [[test]]
 name = "lab"
-required-features = ["private-network"]
+required-features = ["private-network", "fetch-bridges"]
 
 # The examples that start with `#[underneath::main]` need the macros.
 [[example]]

@@ -79,6 +79,8 @@ pub(crate) struct Pathfinder {
     idle: Duration,
     /// How long it has been in use.
     used: Duration,
+    /// How long it has been looked for a bridge that works, to go by.
+    pub(crate) sought: Duration,
     /// How long it may get nowhere.
     patience: Duration,
     /// Whether the clock was found to be wrong on a way left before.
@@ -102,6 +104,7 @@ impl Pathfinder {
             last: Reading::default(),
             idle: Duration::ZERO,
             used: Duration::ZERO,
+            sought: Duration::ZERO,
             patience: PATIENCE,
             skewed: false,
             looked: None,
@@ -128,11 +131,13 @@ impl Pathfinder {
             self.at = 0;
             self.start_over();
             self.used = Duration::ZERO;
+            self.sought = Duration::ZERO;
             return true;
         }
         if away >= TOGETHER {
             self.idle = self.idle.min(self.patience.saturating_sub(AGAIN));
             self.used = Duration::ZERO;
+            self.sought = Duration::ZERO;
         }
         false
     }
@@ -142,6 +147,14 @@ impl Pathfinder {
     pub(crate) fn start_over(&mut self) {
         self.idle = Duration::ZERO;
         self.last = Reading::default();
+    }
+
+    /// Gives the way in use its time to get somewhere again, by another
+    /// bridge. Returns whether it has any left: all of them together have as
+    /// long as one way.
+    pub(crate) fn another_bridge(&mut self) -> bool {
+        self.start_over();
+        self.used < LONGEST && self.sought < LONGEST
     }
 
     /// Notes that the Tor client starts from the beginning, on the way in
@@ -177,6 +190,7 @@ impl Pathfinder {
         self.last = Reading::default();
         self.idle = Duration::ZERO;
         self.used = Duration::ZERO;
+        self.sought = Duration::ZERO;
         // Every way needs a network, and none is at fault without one.
         if why == Blockage::NoNetwork {
             self.at = 0;
@@ -265,6 +279,25 @@ mod tests {
             assert_eq!(mode.ways(true, false, true), without(Kept));
             assert_eq!(mode.ways(true, true, false), without(Fetched));
         }
+    }
+
+    #[test]
+    fn the_bridges_of_a_way_have_its_time_together() {
+        let mut finder = both();
+        let mut seconds = 0;
+        loop {
+            let (took, said) = after(&mut finder, failing).unwrap();
+            seconds += took;
+            assert_eq!(said, Verdict::Leave(Blockage::TorUnreachable));
+            if !finder.another_bridge() {
+                break;
+            }
+            assert_eq!(finder.way(), Way::Bridges);
+        }
+        assert_eq!(seconds, LONGEST.as_secs());
+        assert!(finder.leave(Blockage::TorUnreachable) && finder.another_bridge());
+        finder.sought = LONGEST;
+        assert!(!finder.another_bridge());
     }
 
     #[test]

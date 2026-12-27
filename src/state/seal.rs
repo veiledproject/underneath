@@ -62,7 +62,7 @@ pub(crate) enum Kind {
     OnionKey,
     /// The way to the Tor network that worked last.
     Way,
-    /// The bridges the Tor Project gave, and when.
+    /// The bridges the Tor Project gave.
     Given,
 }
 

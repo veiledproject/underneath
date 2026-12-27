@@ -402,11 +402,18 @@ impl Network {
             line(closed),
             line(obfs4_bridge())
         );
+        let plain = format!("{} {}", bridge(), self.bridge_identity);
+        let two = format!(
+            r#"{{"settings": [{{"bridges": {{"bridge_strings": ["{}"]}}}},
+             {{"bridges": {{"bridge_strings": ["{plain}"]}}}}], "country": "de"}}"#,
+            line(obfs4_bridge())
+        );
         let none = r#"{"errors": [{"code": 404, "detail": "none for the country"}]}"#;
         let unneeded = r#"{"settings": [], "country": "se"}"#;
         for (folder, asked, answer) in [
             ("some", "settings", given.as_str()),
             ("once", "settings", &given),
+            ("two", "settings", &two),
             ("unneeded", "settings", unneeded),
             ("none", "settings", none),
             ("none", "defaults", &given),

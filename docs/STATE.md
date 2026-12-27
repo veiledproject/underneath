@@ -15,8 +15,10 @@ which is slower, and new guards on every run, which Tor's design argues
 against (a client that keeps its guards is harder to observe over time).
 
 So the working files live in memory where possible and are removed when
-the session ends, and only one file is kept. It holds only what Tor needs
-for a warm start, with every date but one pruned from its directory. It
+the session ends, and only one file is kept. It holds only what the next start
+needs, with every date but one pruned from its directory: what Tor needs for a
+warm start and, of an automatic session, the way that worked last and the
+bridges the Tor Project gave. It
 is sealed, padded, dated to a fixed time wherever a program can set the
 date, kept where backups commonly leave it out, and overwritten when it
 is discarded or replaced. This reduces the footprint; it does not remove

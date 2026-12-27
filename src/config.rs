@@ -303,7 +303,7 @@ impl Config {
             return Err(crate::Error::invalid_config(TOO_MANY_BRIDGES));
         }
         #[cfg(feature = "fetch-bridges")]
-        reach.check_request()?;
+        reach.check_request(self)?;
         if !reach.has_a_way(self) {
             return Err(crate::Error::invalid_config(
                 "the session may use bridges alone, and is given none",
@@ -330,7 +330,25 @@ impl Config {
             ));
         }
         request.check()?;
+        #[cfg(feature = "private-network")]
+        self.check_service(request)?;
         request.check_lookup(self.bridge_lookup)
+    }
+
+    /// Fails if `request` is made to a service of a private network's by a
+    /// session that is on none: its connection would be one outside Tor to
+    /// wherever the application says.
+    #[cfg(all(feature = "fetch-bridges", feature = "private-network"))]
+    pub(crate) fn check_service(
+        &self,
+        request: &crate::fetch::Request,
+    ) -> Result<(), crate::Error> {
+        if request.is_of_a_private_network() && !self.on_private_network() {
+            return Err(crate::error::Error::invalid_config(
+                "only a session on a private network asks for bridges at a service of its own",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the names of the transports the session has, those built in

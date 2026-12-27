@@ -97,7 +97,7 @@ const DATED: Duration = Duration::from_hours(271_752);
 /// inside the state folder where Arti writes its state.
 pub(crate) const CACHE: &str = "cache";
 pub(crate) const STATE: &str = "state";
-const ARTI_STATE: &str = "state/state";
+pub(crate) const ARTI_STATE: &str = "state/state";
 
 /// The way that worked last, in the working folder: [`note_way`] writes it.
 const WAY: &str = "way";
@@ -107,7 +107,7 @@ const WAY: &str = "way";
 const GIVEN: &str = "given";
 
 /// The guard set and the vanguard sets, in Arti's state folder.
-const GUARDS: &str = "guards.json";
+pub(crate) const GUARDS: &str = "guards.json";
 const VANGUARDS: &str = "vanguards.json";
 
 /// The state file of this user on this machine.
@@ -433,8 +433,8 @@ impl Store {
                 Err(error) => return Err(error),
             }
         }
-        // Kept whether or not a client ever started: when the Tor Project
-        // was asked has to outlast a run that reached nothing.
+        // Kept whether or not a client ever started: one of them may work the
+        // next time.
         if let Ok(given) = fs::read(work.join(GIVEN)) {
             files.push(kept(Kind::Given, "", given));
         }

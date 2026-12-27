@@ -28,8 +28,9 @@ follows Underneath's pin, as the guide's Building section says.
   of `Event::Ready`: which way is tried, was left and is in use.
 - `Session::set_reach`, and `Session::blocking_set_reach`: changes how a
   session reaches Tor while it runs. Its handles and its onion addresses
-  stay. An automatic session with more than one way goes to another by
-  itself when the one in use has carried nothing for three minutes.
+  stay. An automatic session goes by itself to another way, or to another
+  bridge the Tor Project gave, when nothing has been carried for three
+  minutes.
 - `ErrorKind::WayChanged`, for what waited on the way that was left.
 - The meek pluggable transport is built in, behind the feature `meek`, which
   is on by default. It serves the bridge lines that begin with `meek_lite`.
@@ -42,11 +43,18 @@ follows Underneath's pin, as the guide's Building section says.
 - `Session::fetch_bridges`, and `Session::blocking_fetch_bridges`: bridges
   that the Tor Project gives, for an application to show or use itself. The
   program has one list of them, which every session returns for an hour, so
-  that it is no tool for collecting bridges. `ErrorKind::NoBridges` says why
-  there are none.
+  that it is no tool for collecting bridges. A program gets 10 answers, and
+  one more every five minutes, for these calls and its automatic sessions
+  together. `ErrorKind::NoBridges` says why there are none.
+- `bridge::Request::service`, behind the feature `private-network`: another
+  service to ask, for a test network.
 
 ### Changed
 
+- `Config::without_bridge_lookup` refuses the lookup of the name of the Tor
+  Project's service too, and `Config::on_relay_socket` sets up the connection
+  to it.
+- `Config::bridge` adds to the bridges an automatic session prefers.
 - Every start of a session ends. One that gets nowhere for 30 seconds, or
   has not reached the Tor network after five minutes, fails with
   `ErrorKind::TorUnreachable`, whose message says what is wrong. Before, it
@@ -59,6 +67,9 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Fixed
 
+- A bridge given at another address, or by another transport, than in an
+  earlier run that kept its state is reached. Before, the Tor client went on
+  remembering it as it was, and did not connect to it.
 - `Event::Offline` is reported for an outage that begins after the session
   has been connected: when the session's connections to relays are begun in
   vain. Before, it was reported only while the session had never been

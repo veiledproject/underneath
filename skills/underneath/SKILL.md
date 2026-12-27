@@ -269,8 +269,8 @@ Ask the user for a bridge line, and give it to
 `Config::bridge(line.parse()?)`. A plain line and one that begins with
 `obfs4`, `webtunnel` or `meek_lite` need nothing else: all three are built
 in. For a webtunnel or meek line, the library looks up the bridge's own web server with the
-system's resolver, which is part of reaching Tor. It looks up no other
-name. If the resolver's answers are blocked, give the server's address with
+system's resolver, which is part of reaching Tor. Apart from the Tor Project's
+service, when bridges are fetched, it looks up no other name. If the resolver's answers are blocked, give the server's address with
 `Bridge::with_addr`. If the user wants no such lookup, refuse it with
 `Config::without_bridge_lookup`. If the program logs through the `log` crate at
 `debug`, leave out the target `rustls`, which logs the server's name. A line of another
@@ -288,7 +288,8 @@ the user first: where it is dangerous to be seen reaching for Tor, a try of
 the relays shows it.
 A start fails with `ErrorKind::TorUnreachable` when nothing works, and does
 not try again by itself: say what `Event::NotReached` gave as the reason, and
-let the user try again.
+let the user try again. An application that shows "offline" after
+`Event::Offline` clears it on `Event::Online`.
 
 When the user gives a bridge while the program runs, call
 `session.set_reach(Reach::bridges([bridge])).await`. The session, its handles
@@ -297,7 +298,7 @@ that was waiting fails with `ErrorKind::WayChanged`: make it again.
 
 To tell the user whether a bridge works, call
 `session.check_bridge(&bridge).await`. Try only the bridges the user
-gives, never a list of them: each one tried is seen by whoever watches the
+gives, or asked to have fetched: each one tried is seen by whoever watches the
 network.
 
 If the user has no bridge, use `Reach::automatic()`: the session asks the Tor

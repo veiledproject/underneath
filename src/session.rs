@@ -213,16 +213,17 @@ pub enum Event {
     /// `why`.
     ///
     /// Connections and lookups through Tor wait or fail until
-    /// [`Event::Online`] reports that it is back. The session keeps trying
-    /// on its own. Only reported once the session has connected, and to the
-    /// session's observer alone.
+    /// [`Event::Online`] reports that it is back. The session keeps trying on
+    /// its own, and an automatic one ([`Reach::automatic`]) goes another way
+    /// after three minutes. Only reported once the session has connected, and
+    /// to the session's observer alone.
     #[non_exhaustive]
     Offline {
         /// What the client finds in its way.
         why: Blockage,
     },
     /// The session is connected to the Tor network again, after
-    /// [`Event::Offline`].
+    /// [`Event::Offline`], by the same way or by another.
     ///
     /// Reported to the session's observer alone.
     Online,
@@ -377,8 +378,18 @@ pub(crate) struct Shared {
     /// exists, and those whose key the client's key store already holds.
     listening: Mutex<Listened>,
     trials: Trials,
-    /// How the session may reach the Tor network.
-    reach: Mutex<Arc<Reach>>,
+    /// How the session may reach the Tor network, which its connections to
+    /// relays look at too.
+    reach: Arc<Mutex<Arc<Reach>>>,
+    /// How many calls start the client, or wait to.
+    starts: AtomicUsize,
+    /// How many tasks of the session's own change its way now, which is one
+    /// at most.
+    changes: AtomicUsize,
+    /// Whether the application was last told that the session is offline.
+    offline: AtomicBool,
+    /// Whether the client that was left was asleep, for the next to be.
+    asleep: AtomicBool,
     /// Whether a task starts the client again by and by.
     starting_later: AtomicBool,
     /// Whether the client was left for another, and none is in its place yet.
@@ -418,6 +429,12 @@ impl Default for Trials {
 }
 
 impl Trials {
+    /// Waits for a turn to try a bridge. There is none, and no wait, once the
+    /// session has stopped.
+    async fn turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.turns.acquire().await.ok()
+    }
+
     /// Ends the trials under way and the programs, and lets no other begin.
     fn end(&self) {
         // Whoever waits for a turn learns that the session has stopped.
@@ -940,6 +957,8 @@ struct OwnRelays {
     lookup: bool,
     /// The bridges that alone may be connected to, if the relays may not.
     only: Option<OnlyBridges>,
+    /// What a client goes by, once it is one's connections.
+    going: Option<Going>,
     /// How the connections went, in all.
     went: Arc<Went>,
 }
@@ -1066,6 +1085,22 @@ const MOST_TOLD: usize = 256;
 /// forgotten: several lookups of every bridge a session takes.
 const MOST_FOUND: usize = 4096;
 
+/// The way a client goes by, and whether the session may still go by it. A
+/// client goes on by itself for as long as the application does not look
+/// after the start it belongs to.
+struct Going {
+    way: Way,
+    bridges: Vec<crate::bridge::Bridge>,
+    reach: Arc<Mutex<Arc<Reach>>>,
+}
+
+impl Going {
+    fn may_go_on(&self) -> bool {
+        let reach = Arc::clone(&crate::locked(&self.reach));
+        reach.allows(self.way, &self.bridges)
+    }
+}
+
 impl OwnRelays {
     fn new(config: &Config) -> Self {
         Self {
@@ -1078,17 +1113,28 @@ impl OwnRelays {
             told: Mutex::default(),
             lookup: config.bridge_lookup,
             only: None,
+            going: None,
             went: Arc::default(),
         }
     }
 
     /// Returns the connections of a client that goes by `way`, with
-    /// `bridges` if that is through them.
-    fn by(way: Way, bridges: &[crate::bridge::Bridge], config: &Config) -> Self {
+    /// `bridges` if that is through them, for as long as `reach` allows it.
+    fn by(
+        way: Way,
+        bridges: &[crate::bridge::Bridge],
+        reach: &Arc<Mutex<Arc<Reach>>>,
+        config: &Config,
+    ) -> Self {
         Self {
             only: way
                 .is_by_bridges()
                 .then(|| OnlyBridges::new(bridges, config)),
+            going: Some(Going {
+                way,
+                bridges: bridges.to_vec(),
+                reach: Arc::clone(reach),
+            }),
             ..Self::new(config)
         }
     }
@@ -1103,6 +1149,12 @@ impl OwnRelays {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "a relay at an address no connection can be made to",
+            ));
+        }
+        if self.going.as_ref().is_some_and(|going| !going.may_go_on()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the session goes by this way no more",
             ));
         }
         // Whatever the Tor client asks for, and whyever.
@@ -1201,8 +1253,8 @@ impl Session {
     /// made to, a bridge that names a transport that is neither built in nor
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
     /// line lacks what a transport built in needs or gives it more than 510
-    /// bytes of parameters, a webtunnel bridge with a placeholder for its
-    /// address and a server that is not on the Internet
+    /// bytes of parameters, a webtunnel or meek bridge with a placeholder for
+    /// its address and a server that is not on the Internet
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), one whose
     /// server would be looked up by a session that refuses it
     /// ([`Config::without_bridge_lookup`](crate::Config::without_bridge_lookup)), or
@@ -1242,7 +1294,11 @@ impl Session {
                         .collect(),
                 ),
                 listening: Mutex::default(),
-                reach: Mutex::new(Arc::new(config.how_to_reach())),
+                reach: Arc::new(Mutex::new(Arc::new(config.how_to_reach()))),
+                starts: AtomicUsize::new(0),
+                changes: AtomicUsize::new(0),
+                offline: AtomicBool::new(false),
+                asleep: AtomicBool::new(false),
                 starting_later: AtomicBool::new(false),
                 left: AtomicBool::new(false),
                 changing: AtomicUsize::new(0),
@@ -1325,11 +1381,12 @@ impl Session {
     /// Changes how the session reaches the Tor network, in place of what
     /// [`Config::reach`](crate::Config::reach) or an earlier call set.
     ///
-    /// Before the session has started, this decides how it will; a start
-    /// under way goes over to `reach`. A session that has started stays as it
-    /// is if `reach` allows the way it uses, with the same bridges if it goes
-    /// by those. Otherwise its Tor client is ended and another started, by
-    /// the ways of `reach` alone:
+    /// Before the session has started, this decides how it will. A start under
+    /// way goes over to `reach`, and this returns at once: the call that
+    /// starts the session says how it went. A session that has started stays
+    /// as it is if `reach` allows the way it uses, with the same bridges if it
+    /// goes by those. Otherwise its Tor client is ended and another started,
+    /// by the ways of `reach` alone:
     ///
     /// - No connection the way before used is left. Every stream through Tor
     ///   ends, and what waits on one fails, most of it with
@@ -1349,9 +1406,9 @@ impl Session {
     /// Fails with [`ErrorKind::InvalidConfig`] if the session cannot use
     /// `reach`, as [`Session::new`] would with it, and changes nothing. Fails
     /// as [`Session::start`] does if the Tor network is not reached: the way
-    /// before is not taken up again, the next connection tries anew, and a
-    /// session that listens on an onion address tries by itself, less and
-    /// less often.
+    /// before is not taken up again, and the next connection tries anew. A
+    /// session that listens on an onion address, or has reported
+    /// [`Event::Offline`], tries by itself too, less and less often.
     ///
     /// # Examples
     ///
@@ -1460,6 +1517,9 @@ impl Session {
     pub fn suspend(&self) {
         if let Some(client) = self.shared.started() {
             client.sleep(true);
+        } else if self.shared.left.load(Ordering::SeqCst) {
+            // Between two clients: the next is put to sleep.
+            self.shared.asleep.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1467,6 +1527,7 @@ impl Session {
     /// brings its list of relays up to date before the next connection
     /// needs it. Before the client has started, this does nothing.
     pub fn resume(&self) {
+        self.shared.asleep.store(false, Ordering::SeqCst);
         if let Some(client) = self.shared.started() {
             client.sleep(false);
         }
@@ -1558,8 +1619,8 @@ impl Session {
     /// [`Transport`](crate::bridge::Transport) in the configuration. The Tor
     /// client is not started, and one that runs is not affected.
     ///
-    /// The name of a webtunnel bridge's server is looked up if its line has
-    /// a placeholder for the address, as
+    /// The name of a webtunnel or meek bridge's server is looked up if its
+    /// line has a placeholder for the address, as
     /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) says.
     ///
     /// The bridge, and whoever watches this machine's network, sees the
@@ -1634,7 +1695,14 @@ impl Session {
     /// | The first | Yes |
     /// | A later one within the hour, in any session, whatever the `request` | No: it returns the program's list |
     /// | One within the hour after an automatic session ([`Reach::automatic`]) has asked by itself | No: it returns the program's list |
-    /// | One after an hour, or after a call that failed | Yes |
+    /// | One for which the list has no bridge that it could use | Yes |
+    /// | One after an hour, or after a call that failed or returned none | Yes |
+    ///
+    /// Calls made at once for the same `request` share one answer. In a
+    /// session that never connects to the relays
+    /// ([`Automatic::never_direct`](crate::Automatic::never_direct)), the
+    /// request is never made openly either, whatever it says, as
+    /// [`Request::never_direct`](crate::bridge::Request::never_direct) has it.
     ///
     /// The list is kept in memory alone.
     ///
@@ -1644,10 +1712,10 @@ impl Session {
     /// 10 answers, and one more every five minutes.
     ///
     /// None of the bridges has been tried: [`Session::check_bridge`] tries
-    /// one, and [`Session::set_reach`] has the session use it. Those the
-    /// session could not use are left out. There are none if the service
-    /// holds that the country needs no bridge. The Tor client is neither
-    /// started nor needed. Most of the bridges were given to this network
+    /// one, and [`Session::set_reach`] has the session use them. Those the
+    /// session could not use are left out. An empty list says that the
+    /// service holds that the country needs no bridge. The Tor client is
+    /// neither started nor needed. Most of the bridges were given to this network
     /// alone, so don't write them to a log or send them anywhere.
     ///
     /// The request goes outside Tor, over a connection that
@@ -2157,11 +2225,16 @@ impl Shared {
 
     /// Tries `bridge`, as [`Session::check_bridge`] describes.
     async fn check_bridge(&self, bridge: &crate::bridge::Bridge) -> Result<Duration, Error> {
+        // A mistake is told at once, whoever has the turns.
+        self.may_start()?;
+        self.config.check_bridge(bridge)?;
+        let _turn = self.trials.turn().await;
         self.check_bridge_by(bridge, Arc::new(OwnRelays::new(&self.config)))
             .await
     }
 
-    /// Tries `bridge`, over connections made by `connect`.
+    /// Tries `bridge`, over connections made by `connect`. The caller has a
+    /// turn.
     async fn check_bridge_by(
         &self,
         bridge: &crate::bridge::Bridge,
@@ -2175,9 +2248,6 @@ impl Shared {
                 "a bridge is at port 0, which no connection can be made to",
             ));
         }
-        // It fails once the session has stopped.
-        let _turn = self.trials.turns.acquire().await;
-        self.may_start()?;
         // Of two given for one transport, the Tor client runs the last.
         let program = self.config.transports.iter().rfind(|transport| {
             bridge
@@ -2273,22 +2343,39 @@ impl Shared {
         // A task of its own, so that a call cut short does not leave a
         // client on a way it may no longer use.
         let change = async move { session.while_held(session.follow_reach()).await };
-        crate::runtime::own()
+        let mut change = crate::runtime::own()
             .map_err(|error| Error::io(ErrorKind::Failed, error))?
-            .spawn(change)
-            .await
-            .map_err(|_| Error::new(ErrorKind::Failed))?
-            .unwrap_or_else(|| Err(self.ended()))
+            .spawn(change);
+        loop {
+            let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut change));
+            if let Ok(changed) = looked
+                .await
+                .map_err(|error| Error::io(ErrorKind::Failed, error))?
+            {
+                return changed
+                    .map_err(|_| Error::new(ErrorKind::Failed))?
+                    .unwrap_or_else(|| Err(self.ended()));
+            }
+            // A start goes over to the new manner by itself, and its own call
+            // says how that went. Were it waited for here, an application
+            // whose one task has begun both would wait for ever. A change of
+            // the session's own goes on whoever looks.
+            if self.starts.load(Ordering::SeqCst) > 0
+                && self.changes.load(Ordering::SeqCst) == 0
+                && self.started().is_none()
+            {
+                return Ok(());
+            }
+        }
     }
 
     /// Goes over to a way the session may use, unless it is on one.
     async fn follow_reach(&self) -> Result<(), Error> {
         let mut starting = self.starting.lock().await;
+        let _one = Counted::one_more(&self.changes);
         self.may_start()?;
         let stays = match self.started() {
-            Some(client) => self
-                .reach()
-                .allows(client.way, &client.bridges, &self.config),
+            Some(client) => self.reach().allows(client.way, &client.bridges),
             // One that was left, with no other started since, is to be
             // followed by one. Before the first there is nothing to change.
             None => !self.left.load(Ordering::SeqCst),
@@ -2315,6 +2402,7 @@ impl Shared {
     /// client is in its place.
     async fn leave_failed(&self, left: Weak<Client>) {
         let mut starting = self.starting.lock().await;
+        let _one = Counted::one_more(&self.changes);
         let Some(client) = self.started().filter(|now| is_same(&left, now)) else {
             return;
         };
@@ -2327,21 +2415,74 @@ impl Shared {
         let Some(mut finder) = Pathfinder::new(self.ways(&reach), Some(left)) else {
             return;
         };
-        if finder.way() == left {
+        // The Tor Project is asked only once none of those kept works.
+        let others = self.others_given(&reach, left, &client.bridges);
+        if finder.way() == left && !others {
             finder.leave(Blockage::TorUnreachable);
         }
+        let failed = client.bridges.clone();
         drop(client);
         self.leave_client(&mut starting).await;
         starting.search(Some(finder));
+        if left == Way::Kept {
+            for bridge in &failed {
+                self.pass_over(&starting.tries, bridge);
+            }
+        }
         starting.sought = Some(reach);
         let _ = self.start_another(&mut starting).await;
     }
 
-    /// Returns whether an automatic session has another way than the one it
-    /// uses.
-    fn may_go_another_way(&self) -> bool {
+    /// Returns whether an automatic session that goes by `way`, through
+    /// `bridges` if it is by any, has another way or another bridge.
+    fn may_go_another_way(&self, way: Way, bridges: &[crate::bridge::Bridge]) -> bool {
         let reach = self.reach();
-        matches!(reach.mode, Mode::Automatic { .. }) && self.ways(&reach).len() > 1
+        matches!(reach.mode, Mode::Automatic { .. })
+            && (self.ways(&reach).len() > 1 || self.others_given(&reach, way, bridges))
+    }
+
+    /// Returns whether a session that goes by `way`, through `bridges` that
+    /// the Tor Project gave, has others of those.
+    fn others_given(&self, reach: &Reach, way: Way, bridges: &[crate::bridge::Bridge]) -> bool {
+        matches!(way, Way::Kept | Way::Fetched)
+            && self.ways(reach).contains(&Way::Kept)
+            && crate::locked(&self.given)
+                .iter()
+                .flatten()
+                .any(|bridge| !bridges.contains(bridge) && self.takes(reach, bridge))
+    }
+
+    /// Notes that no client gets on by `bridge`, one of the Tor Project's: it
+    /// is over in `tries`, and the last to be tried another time.
+    fn pass_over(&self, tries: &Tries, bridge: &crate::bridge::Bridge) {
+        tries.begin(Tried::Bridge(bridge.clone())).ended(false);
+        if let Some(given) = &mut *crate::locked(&self.given) {
+            given.sort_by_key(|other| other == bridge);
+        }
+    }
+
+    /// Passes `bridge` over, by which a client did not reach the Tor network
+    /// because of `why`, and returns whether to go on with another of the Tor
+    /// Project's on the same way.
+    fn goes_by_another(
+        &self,
+        reach: &Reach,
+        starting: &mut Starting,
+        bridge: &crate::bridge::Bridge,
+        why: Blockage,
+    ) -> bool {
+        // Neither is a fault of the bridge's.
+        if matches!(why, Blockage::NoNetwork | Blockage::ClockSkewed) {
+            return false;
+        }
+        self.pass_over(&starting.tries, bridge);
+        let left = crate::locked(&self.given).iter().flatten().any(|bridge| {
+            self.takes(reach, bridge) && !starting.tries.is_over(&Tried::Bridge(bridge.clone()))
+        });
+        left && starting
+            .finder
+            .as_mut()
+            .is_some_and(Pathfinder::another_bridge)
     }
 
     /// Runs `work`, for a session that its task alone would otherwise keep:
@@ -2374,6 +2515,7 @@ impl Shared {
             let live = listened.live();
             live.iter().filter_map(|address| address.leave()).collect()
         };
+        self.asleep.store(client.tor.is_asleep(), Ordering::SeqCst);
         self.left.store(true, Ordering::SeqCst);
         client.tor.end_left();
         let ender = client.tor.ender();
@@ -2405,7 +2547,8 @@ impl Shared {
     }
 
     /// Starts a client in place of one that was left. If none can be, and the
-    /// session listens on an onion address, it is tried again by and by.
+    /// session listens on an onion address or was offline, it is tried again
+    /// by and by.
     async fn start_another(&self, starting: &mut Starting) -> Result<(), Error> {
         let started = self.start_with(starting, &mut |_| {}).await;
         if started.is_err() {
@@ -2415,12 +2558,14 @@ impl Shared {
     }
 
     /// Starts the client again by and by, while an onion address of the
-    /// session's waits for one.
+    /// session's waits for one, or the application for word that the session
+    /// is back.
     fn start_later(&self) {
         let waits = |session: &Self| {
             session.may_start().is_ok()
                 && session.started().is_none()
-                && !crate::locked(&session.listening).live().is_empty()
+                && (session.offline.load(Ordering::SeqCst)
+                    || !crate::locked(&session.listening).live().is_empty())
         };
         if !waits(self) || self.starting_later.swap(true, Ordering::SeqCst) {
             return;
@@ -2433,7 +2578,7 @@ impl Shared {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                if waits(&session) {
+                if waits(&session) && !session.asleep.load(Ordering::SeqCst) {
                     let start = async { session.client(&mut |_| {}).await.is_ok() };
                     let _ = session.while_held(start).await;
                 }
@@ -2922,6 +3067,9 @@ impl Shared {
             return Ok(client);
         }
         self.may_start()?;
+        // Counted from here: the lock may be handed to a call that nobody
+        // polls any more.
+        let _one = Counted::one_more(&self.starts);
         let mut starting = self.starting.lock().await;
         // Another caller may have started it in the meantime, or the
         // session may have stopped while this one waited its turn. A start
@@ -2987,6 +3135,9 @@ impl Shared {
             way: client.way,
             took: begun_at.elapsed(),
         });
+        if self.offline.swap(false, Ordering::SeqCst) {
+            self.report(&Event::Online);
+        }
         self.serve_again(&client);
         if let Some(lacking) = client.tor.lacking_protocols() {
             // News of the whole session, not of the call that started it.
@@ -3020,6 +3171,9 @@ impl Shared {
             if self.may_start().is_ok() {
                 *place = Some(Arc::clone(&client));
                 self.left.store(false, Ordering::SeqCst);
+                if self.asleep.swap(false, Ordering::SeqCst) {
+                    client.tor.sleep(true);
+                }
                 // What ends the start is what ends the client, which is
                 // found in its place from here on.
                 *crate::locked(&self.begun) = None;
@@ -3073,9 +3227,12 @@ impl Shared {
             starting.tries.clear();
             starting.asking = Asking::default();
         }
+        // Whether it goes on by another bridge of the same way.
+        let mut another = false;
         loop {
             let now = self.reach();
             if !Arc::ptr_eq(&now, &reach) {
+                another = false;
                 reach = now;
                 for event in self.admit_ways(self.transports(), &reach.bridges)? {
                     events(event);
@@ -3107,12 +3264,19 @@ impl Shared {
                 starting.search(Some(finder));
                 way
             };
-            events(Event::Trying { way });
+            if !std::mem::take(&mut another) {
+                events(Event::Trying { way });
+            }
+            let mut given = None;
             let started = match self.bridges_for(&reach, way, &dir, starting).await {
-                Ok(bridges) => self
-                    .start_by(&reach, (way, &bridges), &dir, starting, events)
-                    .await
-                    .map(|(tor, went)| (tor, went, bridges)),
+                Ok(bridges) => {
+                    if matches!(way, Way::Kept | Way::Fetched) {
+                        given = bridges.first().cloned();
+                    }
+                    self.start_by(&reach, (way, &bridges), &dir, starting, events)
+                        .await
+                        .map(|(tor, went)| (tor, went, bridges))
+                }
                 Err(why) => Err(why),
             };
             let why = match started {
@@ -3163,13 +3327,19 @@ impl Shared {
                 }
             };
             self.may_start()?;
-            events(Event::NotReached { way, why });
             // What the client has fetched serves the next one, unless a task
             // of its own may still be writing there.
             if !self.begun_is_quiet().await {
                 starting.working = None;
                 starting.warm = false;
             }
+            if let Some(bridge) = given
+                && self.goes_by_another(&reach, starting, &bridge, why)
+            {
+                another = true;
+                continue;
+            }
+            events(Event::NotReached { way, why });
             if !starting
                 .finder
                 .as_mut()
@@ -3354,9 +3524,17 @@ impl Shared {
     /// use. One at a private address would have it connect to this machine or
     /// its network on the word of whoever answered.
     fn takes(&self, reach: &Reach, bridge: &crate::bridge::Bridge) -> bool {
+        reach.takes(bridge) && self.may_use_given(bridge)
+    }
+
+    /// Returns whether the session could use `bridge`, which the Tor Project
+    /// gave, however it is to reach the Tor network.
+    fn may_use_given(&self, bridge: &crate::bridge::Bridge) -> bool {
         crate::net::zone::is_public(bridge.addr().ip())
-            && reach.takes(bridge)
             && self.config.check_bridge(bridge).is_ok()
+            // A program would take a server in the line that the transport
+            // built in refuses, such as one on the machine's own network.
+            && !matches!(crate::arti::check_built_in(bridge), Some(Err(_)))
     }
 
     /// Notes the bridges the Tor Project gave in `dir`, for the state to
@@ -3409,8 +3587,14 @@ impl Shared {
             self.takes(reach, bridge) && !tries.is_over(&Tried::Bridge(bridge.clone()))
         });
         let trying = self.while_sought(reach, self.working_among(&given, tries));
-        let works = crate::runtime::on_own(tokio::time::timeout(LONGEST, trying))
-            .await
+        let sought = starting.finder.as_ref().map(|finder| finder.sought);
+        let left = LONGEST.saturating_sub(sought.unwrap_or_default());
+        let began = std::time::Instant::now();
+        let tried = crate::runtime::on_own(tokio::time::timeout(left, trying)).await;
+        if let Some(finder) = &mut starting.finder {
+            finder.sought += began.elapsed();
+        }
+        let works = tried
             .map_err(|error| Error::io(ErrorKind::Failed, error))?
             .unwrap_or(Err(NotStarted::Left(Blockage::TorUnreachable)))??;
         if let Some(given) = &mut *crate::locked(&self.given) {
@@ -3496,8 +3680,11 @@ impl Shared {
             {
                 let mut relays = OwnRelays::new(&self.config);
                 relays.went = Arc::clone(&went);
-                let this = tries.begin(Tried::Bridge(bridge.clone()));
                 under_way.push(Box::pin(async move {
+                    // The application's own trials may have every turn, which
+                    // says nothing about this bridge.
+                    let _turn = self.trials.turn().await;
+                    let this = tries.begin(Tried::Bridge(bridge.clone()));
                     let trial = self.check_bridge_by(bridge, Arc::new(relays));
                     let long = if by_program(bridge) {
                         TRIED_BY_PROGRAM_FOR
@@ -3559,22 +3746,23 @@ impl Shared {
         request: &crate::bridge::Request,
     ) -> Result<Vec<crate::bridge::Bridge>, Error> {
         self.may_start()?;
-        self.config.check_request(request)?;
+        let mut request = request.clone();
+        // What the session never does by itself, no call has it do unawares.
+        if self.reach().mode == (Mode::Automatic { never_direct: true }) {
+            request = request.never_direct();
+        }
+        self.config.check_request(&request)?;
         let names = self.config.transport_names();
         let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
-        let mut asking = std::pin::pin!(request.listed_or_ask(&names, connect));
+        let takes = |bridge: &crate::bridge::Bridge| self.may_use_given(bridge);
+        let mut asking = std::pin::pin!(request.listed_or_ask(&names, connect, takes));
         loop {
             let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut asking));
             if let Ok(answer) = looked
                 .await
                 .map_err(|error| Error::io(ErrorKind::Failed, error))?
             {
-                let mut bridges = answer.map_err(|why| Error::new(ErrorKind::NoBridges(why)))?;
-                bridges.retain(|bridge| {
-                    crate::net::zone::is_public(bridge.addr().ip())
-                        && self.config.check_bridge(bridge).is_ok()
-                });
-                return Ok(bridges);
+                return answer.map_err(|why| Error::new(ErrorKind::NoBridges(why)));
             }
             self.may_start()?;
         }
@@ -3594,7 +3782,7 @@ impl Shared {
         // anything. That a way works shows only once it has.
         let until_connected = matches!(reach.mode, Mode::Automatic { .. });
         let gauge = crate::arti::Gauge::default();
-        let relays = Arc::new(OwnRelays::by(way, ways.bridges, &self.config));
+        let relays = Arc::new(OwnRelays::by(way, ways.bridges, &self.reach, &self.config));
         let connect = Arc::clone(&relays) as Arc<dyn ConnectRelay>;
         let mut starting = std::pin::pin!(Tor::start(dir, connect, ways, begun, &gauge));
         let mut started = None;
@@ -3721,6 +3909,7 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
     let mut health = Health::default();
     let mut changes_end = false;
     let mut pulse = Pulse::default();
+    let mut awake = Instant::now();
     loop {
         let wake = seal_at.min(look_at);
         let change = if changes_end {
@@ -3758,7 +3947,14 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
             None => {
                 if now >= look_at {
                     look_at = now + LOOK_EVERY;
-                    let silence = pulse.read(own.tor.vain(), &own.went, now);
+                    // Asleep, it does not try to get anywhere, and what it
+                    // did before says nothing about the network it wakes in.
+                    if own.tor.is_asleep() {
+                        awake = now;
+                    }
+                    let silence = pulse
+                        .read(own.tor.vain(), &own.went, awake, now)
+                        .filter(|_| awake < now);
                     let blockage = own.tor.blockage().or(silence.map(|silence| silence.why));
                     let told = match blockage {
                         None => health.online(),
@@ -3768,18 +3964,23 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
                         }
                     };
                     if let Some(event) = told {
+                        let offline = matches!(event, Event::Offline { .. });
+                        session.offline.store(offline, Ordering::SeqCst);
                         session.report(&event);
                     }
                     // Without a network no other way is any better.
                     if silence.is_some_and(|silence| {
                         silence.why != Blockage::NoNetwork && silence.lasted >= LEAVE_AFTER
-                    }) && session.may_go_another_way()
+                    }) && session.may_go_another_way(own.way, &own.bridges)
                     {
                         session.leave_way(client);
                         return;
                     }
                 }
                 if now >= seal_at {
+                    // Not held as it seals: a client left meanwhile has to
+                    // let its folder go.
+                    drop(own);
                     // Sealing reads and writes files, so it runs off the
                     // runtime's threads.
                     let _ = tokio::task::spawn_blocking(move || session.seal_running()).await;
@@ -3840,13 +4041,14 @@ struct Silence {
 }
 
 impl Pulse {
-    /// Returns whether the client is silent as of `now`, given the
-    /// connections in `vain` and how all of them went. A client that has
+    /// Returns whether the client, `awake` since then, is silent as of `now`,
+    /// given the connections in `vain` and how all of them went. A client that has
     /// nothing to do is quiet, not silent: it begins no connection.
     fn read(
         &mut self,
         vain: Option<Vain>,
         went: &Went,
+        awake: tokio::time::Instant,
         now: tokio::time::Instant,
     ) -> Option<Silence> {
         let no_network = went.no_network.load(Ordering::Relaxed);
@@ -3861,7 +4063,7 @@ impl Pulse {
             } else {
                 Blockage::TorUnreachable
             },
-            lasted: now.saturating_duration_since(vain.since),
+            lasted: now.saturating_duration_since(vain.since.max(awake)),
         })
     }
 }
@@ -4363,8 +4565,24 @@ mod tests {
             "192.168.1.7:443",
             "10.0.0.1:443",
             "[fe80::1]:443",
+            // Shared behind a carrier's translator, by way of NAT64.
+            "[64:ff9b::6440:1]:443",
         ] {
             assert!(!takes(private), "{private}");
+        }
+        // Nor through a program, which would take what the transport built in
+        // refuses.
+        #[cfg(feature = "webtunnel")]
+        {
+            let program = crate::bridge::Transport::new("/usr/bin/other", ["webtunnel"]).unwrap();
+            let config = Config::new("underneath-test-taken").transport(program);
+            let session = Session::new(config).unwrap();
+            let takes = |url: &str| {
+                let id = "0123456789ABCDEF0123456789ABCDEF01234567";
+                let line = format!("webtunnel [2001:db8::1]:443 {id} url=https://{url}/path");
+                session.shared.may_use_given(&line.parse().unwrap())
+            };
+            assert!(takes("example.com") && !takes("192.168.1.1"));
         }
     }
 
@@ -4416,6 +4634,78 @@ mod tests {
             Err(NotStarted::Left(Blockage::TorUnreachable))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One that answers and yet leads nowhere must not hide the others.
+    #[test]
+    fn a_bridge_no_client_gets_on_by_gives_way_to_the_others() {
+        let config = offline("underneath-test-another").reach(Reach::automatic());
+        let session = Session::new(config).unwrap();
+        let shared = &session.shared;
+        let [one, two] = ["8.8.8.8:443", "8.8.4.4:443"].map(|at| bridge_at(at.parse().unwrap()));
+        *crate::locked(&shared.given) = Some(vec![one.clone(), two.clone()]);
+        let reach = shared.reach();
+        let mut starting = Starting::default();
+        starting.search(Pathfinder::new(vec![Way::Kept], None));
+        let mut goes_on = |bridge, why| shared.goes_by_another(&reach, &mut starting, bridge, why);
+        // Nothing is wrong with the bridge.
+        for why in [Blockage::NoNetwork, Blockage::ClockSkewed] {
+            assert!(!goes_on(&one, why));
+        }
+        assert!(goes_on(&one, Blockage::Filtered));
+        // It is the last to be tried from here on.
+        let order = crate::locked(&shared.given).clone().unwrap();
+        assert_eq!(order, [two.clone(), one.clone()]);
+        assert!(!goes_on(&two, Blockage::TorUnreachable));
+    }
+
+    /// No call has a session ask openly that never does so by itself, or has
+    /// one on no private network connect to wherever the application says.
+    #[cfg(feature = "fetch-bridges")]
+    #[tokio::test]
+    async fn a_call_asks_for_bridges_only_as_the_session_may() {
+        use crate::bridge::Request;
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let asked = async |config: Config, request: Request| {
+            let session = Session::new(config).unwrap();
+            kind_of(&session.fetch_bridges(&request).await.unwrap_err())
+        };
+        let hidden = Reach::automatic().never_direct().prefer([bridge]);
+        let config = offline("underneath-test-ask-hidden").reach(hidden);
+        let nowhere = Request::new().at("192.0.2.1:443".parse().unwrap());
+        assert_eq!(asked(config, nowhere).await, Some(ErrorKind::InvalidConfig));
+        #[cfg(feature = "private-network")]
+        {
+            let own = Request::new().service("https://moat.example.net/", [1]);
+            let own = own.at("192.0.2.1:443".parse().unwrap());
+            let config = || offline("underneath-test-ask-own");
+            assert_eq!(
+                asked(config(), own.clone()).await,
+                Some(ErrorKind::InvalidConfig)
+            );
+            let reach = Reach::automatic().fetch_with(own);
+            assert!(Session::new(config().reach(reach)).is_err());
+        }
+    }
+
+    /// The Tor Project is asked only once no bridge it gave before works.
+    #[cfg(feature = "fetch-bridges")]
+    #[test]
+    fn a_running_session_goes_from_one_bridge_kept_to_another() {
+        let config = offline("underneath-test-others").reach(Reach::automatic());
+        let session = Session::new(config).unwrap();
+        let shared = &session.shared;
+        let reach = shared.reach();
+        let [one, two] = ["8.8.8.8:443", "8.8.4.4:443"].map(|at| bridge_at(at.parse().unwrap()));
+        let used = [one.clone()];
+        *crate::locked(&shared.given) = Some(vec![one]);
+        assert!(!shared.others_given(&reach, Way::Kept, &used));
+        *crate::locked(&shared.given) = Some(vec![used[0].clone(), two]);
+        assert!(shared.others_given(&reach, Way::Fetched, &used));
+        assert!(shared.others_given(&reach, Way::Kept, &used));
+        assert!(!shared.others_given(&reach, Way::Bridges, &used));
+        let without = Reach::from(Reach::automatic().without_fetching());
+        assert!(!shared.others_given(&without, Way::Kept, &used));
     }
 
     /// Without a network nobody is asked for bridges, and no way is at fault.
@@ -4571,15 +4861,30 @@ mod tests {
             tokio::spawn(async move { changes.set_reach(Reach::bridges([bridge])).await });
         assert!(eventually(|| crate::locked(&seen).len() == 2).await);
         assert_eq!(*crate::locked(&seen), [Way::Relays, Way::Bridges]);
+        // The start's own call says how it goes.
+        let ended = |call| tokio::time::timeout(Duration::from_secs(5), call);
+        ended(changing).await.unwrap().unwrap().unwrap();
         session.stop();
-        for ended in [starting, changing] {
-            let error = tokio::time::timeout(Duration::from_secs(5), ended)
-                .await
-                .expect("it goes on after the stop")
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
-        }
+        let error = ended(starting).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(kind_of(&error), Some(ErrorKind::Stopped));
+    }
+
+    /// An application's one task may begin a start, and leave it as it waits
+    /// for the change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_waits_for_no_start_that_nobody_polls() {
+        let session = Session::new(offline("underneath-test-set-unpolled")).unwrap();
+        let mut starting = Box::pin(session.start());
+        let cut = tokio::time::timeout(Duration::from_millis(500), &mut starting).await;
+        assert!(cut.is_err(), "the start ended: {cut:?}");
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        let change = session.set_reach(Reach::bridges([bridge]));
+        tokio::time::timeout(Duration::from_secs(5), change)
+            .await
+            .expect("it waits for the start")
+            .unwrap();
+        drop(starting);
+        session.stop();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4644,7 +4949,7 @@ mod tests {
         ] {
             let config = Config::new("underneath-test-may-leave").reach(reach);
             let session = Session::new(config).unwrap();
-            assert_eq!(session.shared.may_go_another_way(), may);
+            assert_eq!(session.shared.may_go_another_way(Way::Relays, &[]), may);
         }
     }
 
@@ -4733,13 +5038,41 @@ mod tests {
         );
     }
 
+    /// Returns the connections of a client that goes by `way` as `config`
+    /// has it.
+    fn relays_by(way: Way, config: &Config) -> OwnRelays {
+        let reach = config.how_to_reach();
+        let bridges = reach.bridges.clone();
+        OwnRelays::by(
+            way,
+            &bridges,
+            &Arc::new(Mutex::new(Arc::new(reach))),
+            config,
+        )
+    }
+
+    /// A client whose start nobody polls goes on by itself.
+    #[test]
+    fn a_client_on_a_way_no_more_allowed_connects_to_nothing_new() {
+        let config = Config::new("underneath-test-no-more");
+        let reach = Arc::new(Mutex::new(Arc::new(config.how_to_reach())));
+        let relays = OwnRelays::by(Way::Relays, &[], &reach, &config);
+        let relay = "192.0.2.8:443".parse().unwrap();
+        assert!(relays.admit(relay).is_ok());
+        *crate::locked(&reach) = Arc::new(Reach::automatic().into());
+        assert!(relays.admit(relay).is_ok());
+        let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
+        *crate::locked(&reach) = Arc::new(Reach::bridges([bridge]));
+        assert!(relays.admit(relay).is_err());
+    }
+
     /// Whatever the Tor client asks for: the refusal is at the socket.
     #[tokio::test]
     async fn a_client_that_uses_bridges_alone_connects_to_nothing_else() {
         let plain = bridge_at("192.0.2.7:443".parse().unwrap());
         let config = Config::new("underneath-test-only").bridge(plain.clone());
         assert_eq!(config.mode, Mode::Bridges);
-        let relays = OwnRelays::by(Way::Bridges, &config.bridges, &config);
+        let relays = relays_by(Way::Bridges, &config);
         assert!(relays.admit(plain.addr()).is_ok());
         for other in ["192.0.2.7:9001", "192.0.2.8:443", "127.0.0.1:443"] {
             let error = relays.connect(other.parse().unwrap()).await.unwrap_err();
@@ -4749,8 +5082,9 @@ mod tests {
                 "{other}"
             );
         }
+        let direct = Config::new("underneath-test-only");
         assert!(
-            OwnRelays::by(Way::Relays, &config.bridges, &config)
+            relays_by(Way::Relays, &direct)
                 .admit("192.0.2.8:443".parse().unwrap())
                 .is_ok()
         );
@@ -4761,7 +5095,7 @@ mod tests {
         let config = Config::new("underneath-test-only")
             .bridge(line.parse().unwrap())
             .transport(transport);
-        let relays = OwnRelays::by(Way::Bridges, &config.bridges, &config);
+        let relays = relays_by(Way::Bridges, &config);
         assert!(relays.admit("127.0.0.1:4000".parse().unwrap()).is_ok());
         assert!(relays.admit(plain.addr()).is_err());
     }
@@ -4780,7 +5114,7 @@ mod tests {
         let config = Config::new("underneath-test-found")
             .bridges([line("198.51.100.7:8443"), line("example.com")]);
         config.check().unwrap();
-        let relays = OwnRelays::by(Way::Bridges, &config.bridges, &config);
+        let relays = relays_by(Way::Bridges, &config);
         let admitted = |at: &str| relays.admit(at.parse().unwrap()).is_ok();
         assert!(admitted("198.51.100.7:8443"));
         assert!(!admitted("198.51.100.7:443") && !admitted("192.0.2.1:443"));
@@ -5701,19 +6035,22 @@ mod tests {
         let begin = |count: &AtomicU64| count.fetch_add(1, Ordering::Relaxed);
         let mut pulse = Pulse::default();
         begin(&went.begun);
-        assert_eq!(pulse.read(None, &went, after(0)), None);
+        assert_eq!(pulse.read(None, &went, start, after(0)), None);
         // One relay gone is no outage.
-        assert_eq!(pulse.read(vain(1), &went, after(1000)), None);
+        assert_eq!(pulse.read(vain(1), &went, start, after(1000)), None);
         for _ in 0..2 {
             begin(&went.begun);
             begin(&went.no_network);
         }
-        let silence = pulse.read(vain(2), &went, after(40));
+        let silence = pulse.read(vain(2), &went, start, after(40));
         assert_eq!(silence, silent(Blockage::NoNetwork, 40));
         begin(&went.begun);
-        let silence = pulse.read(vain(3), &went, after(190));
+        let silence = pulse.read(vain(3), &went, start, after(190));
         assert_eq!(silence, silent(Blockage::TorUnreachable, 190));
-        assert_eq!(pulse.read(None, &went, after(200)), None);
+        // Having slept, it has its time again.
+        let silence = pulse.read(vain(3), &went, after(180), after(190));
+        assert_eq!(silence, silent(Blockage::TorUnreachable, 10));
+        assert_eq!(pulse.read(None, &went, start, after(200)), None);
     }
 
     #[test]

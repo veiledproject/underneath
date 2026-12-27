@@ -161,8 +161,8 @@ Windows its permissions are the application's to choose, since the
 working folder inherits them. A host that forbids starting programs, such as the App Sandbox on
 macOS, wants `Config::sandboxed()`: the machine is then identified only
 through the system's own interfaces and files, and a `Transport`, which
-is a program, is a mistake in the configuration. obfs4 and webtunnel,
-which are built in, work there. On iOS
+is a program, is a mistake in the configuration. obfs4, webtunnel and
+meek, which are built in, work there. On iOS
 every session is sandboxed.
 
 ### With a coding agent
@@ -293,8 +293,8 @@ transports, and, behind a feature, `private_network`. Behind these types:
   | The TLS handshake with a webtunnel bridge | The same | The web server's name, or the `servername` of the line in its place | A line with a `servername` |
   | The TLS handshake with a meek bridge | The same | The name of the website in front of it, the line's `front` | |
   | The lookup of a webtunnel or meek bridge's server | Whoever runs the resolver, or watches the way to it | The web server's name | `Bridge::with_addr`, and `Config::without_bridge_lookup` to rule the lookup out |
-  | A request for bridges | Whoever watches the machine's network, and whoever runs the resolver | That it asks the Tor Project for bridges: the name of the service | `Request::by_meek` with `never_direct`; `without_fetching` to make none |
-  | The same | The Tor Project's service, or the website in front of meek | The machine's address. The service also learns the country, if the application gives it, and which transports the session has | The same |
+  | A request for bridges | Whoever watches the machine's network, and whoever runs the resolver | That it asks the Tor Project for bridges: the name of the service | `Request::by_meek` with `never_direct`; `Request::at` for the resolver; `without_fetching`, and no call of `fetch_bridges`, to make none |
+  | The same | The Tor Project's service, or the website in front of meek | The machine's address. The service also learns the country, if the application gives it, and which transports the session has | `without_fetching`, and no call of `fetch_bridges` |
 
   The relay or bridge connected to learns the machine's address, and nothing
   of what is done through it. A transport's program makes connections and
@@ -631,8 +631,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   to a `tracing` subscriber the application installs; Underneath installs
   none, so its log reaches only an application that asks for it. The one
   exception is the message the client writes to the standard error
-  stream when the network requires what the build lacks. The TLS of the
-  webtunnel transport logs to the `log` crate's logger instead. Both are
+  stream when the network requires what the build lacks. The TLS of
+  webtunnel, meek and the fetching of bridges logs to the `log` crate's logger instead. Both are
   described under [Limitations](#limitations). Nothing is recorded for the `metrics`
   crate in this build, so a `metrics` recorder the application installs
   receives nothing of Tor's. When the Tor client starts, the crate
@@ -644,7 +644,7 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
   Rust crates of its own beside it, and so does what obfs4 needs and
   aws-lc-rs lacks: XSalsa20, Poly1305, SipHash and arithmetic on
-  Curve25519. webtunnel's TLS uses aws-lc-rs whatever provider the
+  Curve25519. The TLS of webtunnel, meek and the fetching of bridges uses aws-lc-rs whatever provider the
   application installs, and the web's certificate authorities as Mozilla
   lists them, compiled in from the crate `webpki-roots`.
 
@@ -874,10 +874,13 @@ it goes through bridges: relays that are not listed. `Config::reach` takes a
 | Never to be seen connecting to a listed relay | `Reach::automatic().never_direct()` | Bridges to prefer, or a meek bridge to ask through |
 | Automatic, without asking the Tor Project | `Reach::automatic().without_fetching()` | |
 
-A failed try of the relays shows whoever watches the network that the user
-reached for Tor, and so does an open request for bridges. In an application
-whose users may be where that is dangerous, ask before the first start, and use
-`Reach::bridges` or `never_direct`.
+Some applications need more than that:
+
+| Application | Also |
+|---|---|
+| A phone app, or a sandboxed one | Only the transports built in work. Set `Config::state_folder` and `Config::identity`, so that the way that worked and the bridges are kept |
+| One whose users may be at risk | Ask them before the first start, and use `Reach::bridges` or `never_direct`: a failed try of the relays shows whoever watches the network that the user reached for Tor, and so does an open request for bridges |
+| One that takes the machine's traffic into a tunnel | `Config::without_bridge_lookup`, with `Bridge::with_addr` and `Request::at`, so that no lookup goes into the tunnel |
 
 ```rust,no_run
 use underneath::bridge::Bridge;
@@ -910,12 +913,13 @@ fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
 |---|---|---|---|
 | The relays | `Way::Relays` | The relays the network lists, without a bridge | |
 | The bridges | `Way::Bridges` | The bridges given. They count as one way: the Tor client goes from one to another by itself | |
-| Kept | `Way::Kept` | Bridges the Tor Project gave earlier, in this run or in the state of one before | If there are none, or with `without_fetching` |
-| Fetched | `Way::Fetched` | Bridges the Tor Project is asked for now | With `without_fetching`, without the feature `fetch-bridges`, or if the session refuses the lookup of the service's name and has no address for it |
+| Kept | `Way::Kept` | Bridges the Tor Project gave earlier, in this run or in the state of one before | If there are none the session can use, with `without_fetching`, or without the feature `fetch-bridges` |
+| Fetched | `Way::Fetched` | Bridges the Tor Project is asked for now | With `without_fetching`; without the feature `fetch-bridges`; with `never_direct`, unless `fetch_with` gives a meek bridge to ask through; if the session refuses the lookup of the service's name and has no address for it; or if the clock proved wrong |
 
 An automatic session that keeps its state begins with the way that worked last,
 if it is given the same bridges as then, and tries the others in the order of
-the table.
+the table. With `never_direct`, bridges without a transport are left out of
+those kept and fetched, since a connection to one can be recognized as Tor's.
 
 ### How a start goes
 
@@ -928,22 +932,50 @@ the table.
 | No way is left | Ends the start with `ErrorKind::TorUnreachable`, and with it the connection it was made for |
 | The application cuts the start short, as with a timeout | Goes on with the same way at the next call. Give each call at least ten seconds: shorter ones, made far apart, never get beyond the first way |
 
-The session does not start again by itself. The next call does, from the first
-way.
+The session does not start again by itself: the next call does, from the first
+way. A session that had started and lost its way does so by itself, if it listens
+on an onion address or has reported `Event::Offline`. It tries again after 30
+seconds, and then less and less often, down to every ten minutes.
 
-These events report it:
+If a kept or fetched bridge answers and no connection to Tor comes of it, the
+next one of them that works is used. The way is left once none does.
+
+| Step | Takes at most |
+|---|---|
+| A way that gets nowhere | 30 seconds |
+| A way in all | 5 minutes, and for kept and fetched bridges 5 more, to find those that work |
+| A fetched or kept bridge that is tried in a start | 20 seconds, or 40 through a program |
+| A request for bridges | 30 seconds for each meek bridge to ask through, and 30 openly |
+| `Session::check_bridge` | 45 seconds |
+| The lookup of a bridge's server | 8 seconds |
+| A running session without traffic, before `Event::Offline` | 30 seconds |
+| The same, before an automatic session goes another way | 3 minutes |
+
+These events report how it goes:
 
 | Event | When |
 |---|---|
 | `Event::Trying` | A way is begun |
 | `Event::NotReached` | A way was left, with a `Blockage` that says why |
-| `Event::Ready` | The session has reached the Tor network, with the way in use, which `Session::way` returns too |
-| `Event::Offline`, `Event::Online` | A session that had started lost the Tor network, or has it again |
+| `Event::Ready` | Connections can be made, by the way it names, which `Session::way` returns too. Only an automatic session has connected by then for certain: another that starts from a kept state is ready before. To know that a bridge works, use `check_bridge` |
+| `Event::Offline` | A session that had started lost the Tor network |
+| `Event::Online` | It has it again, by the same way or, after another `Event::Ready`, by another |
+
+What to show the user:
+
+| Event or error | Show | Offer |
+|---|---|---|
+| `Event::Starting`, `Event::Trying` | "Connecting", and for `Way::Fetched` "Looking for a bridge" | To cancel |
+| `Event::NotReached` | Nothing yet: keep its `why` | |
+| `Event::Ready` | "Connected", and by its `way` whether through a bridge | |
+| `ErrorKind::TorUnreachable` | What the last `why` means | To try again, or to enter a bridge |
+| `Event::Offline` | "Connection lost", until `Event::Online` | |
+| `ErrorKind::WayChanged` | Nothing | Nothing: make the call again |
 
 | `Blockage` | What it means | What helps |
 |---|---|---|
 | `NoNetwork` | The machine has no network | Connect it to one |
-| `Filtered` | Connections are made and fail as they start: the network seems to block Tor | Bridges |
+| `Filtered` | Connections are made and fail as they start: the network seems to block Tor | Bridges. Check the clock too: a wrong one often shows as this at first |
 | `TorUnreachable` | No connection is made, or the way is too slow | Bridges, or another network |
 | `ClockSkewed` | The machine's clock is too far off | Set the clock |
 | `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
@@ -955,9 +987,11 @@ a bridge.
 
 | When | What happens |
 |---|---|
-| The way in use is among those allowed | Nothing changes, and the call returns at once |
+| The session has not started | Nothing yet: its start will go by the new `Reach` |
+| A start is under way | It goes over to the new `Reach`, and the call returns at once: the call that starts the session says how it went |
+| The way in use is among those allowed, with the same bridges if it goes by those given | Nothing changes, and the call returns at once |
 | It is not | The Tor client ends, and another starts by a way that is allowed. The call returns once it has started, or fails as `Session::start` does. The change goes on if the call is cut short |
-| The way in use has carried nothing for three minutes while connections were tried | An automatic session with more than one way goes to another by itself. Any other goes on with the way it has |
+| The way in use has carried nothing for three minutes while connections were tried | An automatic session goes by itself to another way, or to another of the bridges the Tor Project gave, unless the machine has no network. Any other goes on with the way it has |
 
 What becomes of what the session has open:
 
@@ -998,9 +1032,11 @@ What the difference means to an application:
 | `Session::check_bridge` | Tries it | Tries it, through the program |
 | At the end of the session | Ends with it | May run on, as `Transport` says |
 
-The crate ships no program and no list of bridges. A `Bridge`'s debug output
-shows only its transport's name, and it has no `Display`: `Bridge::line` returns
-the secret line, for an application that writes it back to where it keeps it.
+What the network sees of each, and what can still give it away, is under
+[Limitations](#limitations). The crate ships no program and no list of bridges.
+A `Bridge`'s debug output shows only its transport's name, and it has no
+`Display`: `Bridge::line` returns the secret line, for an application that
+writes it back to where it keeps it.
 
 ```rust,no_run
 use underneath::bridge::{Bridge, Transport};
@@ -1037,9 +1073,9 @@ fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
 | The line must have | `cert`, `iat-mode` | `url`, which is `https` | `url`, which is `https` |
 | It may have | | `servername`, `cert` | `front`, `cert` |
 | Has no effect | | | `utls`, which has other clients imitate a browser's TLS |
-| The placeholder for an address | None: the line has the bridge's own | In `2001:db8::/32` | In `192.0.2.0/24` |
-| The name looked up for a placeholder | | That of the `url` | The `front` |
-| The name the connection shows | None | The `servername`, or else that of the `url` | The `front` |
+| The placeholder for an address | None: the line has the bridge's own | In `2001:db8::/32` | In `192.0.2.0/24` or `2001:db8::/32` |
+| The name looked up for a placeholder | | That of the `url` | The `front`, or else that of the `url` |
+| The name the connection shows | None | The `servername`, or else that of the `url` | The `front`, or else that of the `url` |
 | Use it | Where the network lets unknown protocols through | Where only the web gets through | Where nothing else works: it is slow, and its operator pays for each byte |
 
 A line that lacks what it must have fails in `Session::new`.
@@ -1111,9 +1147,10 @@ same ones for a day or so, so to ask sooner gains nothing.
 | A later one within the hour, in any session, whatever the `Request` says | No | The program's list |
 | One after an automatic session has asked by itself | No | The program's list |
 | One after an hour, or after the program was started again | Yes, once | The answer |
-| One after a call that failed | Yes, once | The answer |
+| One for which the list has no bridge it could use | Yes, once | The answer |
+| One after a call that failed, or that returned none | Yes, once | The answer |
 | An automatic session, while another way works | No | |
-| An automatic session, once every other way has failed | Yes, once in a start, even within the hour | The answer |
+| An automatic session, once every other way has failed | Yes, once in a start, even within the hour, and once more for the defaults if there is nothing for the country | The answer |
 | Any of these, once the program has used its allowance up | No | The program's list, however old, or what the session has kept |
 
 The allowance is 10 answers, and one more every five minutes, for all sessions
@@ -1139,35 +1176,40 @@ A `bridge::Request` says what to ask, in `fetch_bridges` and in
 | `defaults()` | Asks for what the service gives where it has no advice. An automatic session does so by itself | After `NoneForCountry` or `CountryUnknown` |
 | `at(addr)` | Connects to the service there, and looks no name up | With `Config::without_bridge_lookup` |
 | `by_meek(bridge)` | Asks through a meek bridge that leads to the service. Call it for several: the first that works is used, and the service is asked openly only if none does | Where the service is blocked, or the request is to be hidden |
-| `never_direct()` | Never asks openly | With `by_meek`, where an open request is dangerous |
+| `never_direct()` | Never asks openly, and returns no bridge without a transport. A session with `Reach::automatic().never_direct()` makes every request so | With `by_meek`, where an open request is dangerous |
 
 The crate has no meek bridge to ask through: the application has it from whoever
 runs it.
 
-`ErrorKind::NoBridges` says why there are none:
+What `fetch_bridges` returns when it has no bridges is an empty list, or
+`ErrorKind::NoBridges` with a reason:
 
-| `NotFetched` | What it means | What helps |
+| Returned | What it means | What helps |
 |---|---|---|
+| An empty list | The country needs no bridge as far as the service knows | The relays, or `defaults()` |
 | `Unreachable` | The service was not reached | `by_meek`, or a bridge from the user |
 | `Refused` | It refused the request, or something else answered | Try later |
 | `NoneForCountry` | It has nothing for the country that the session could use | `defaults()` |
 | `CountryUnknown` | It cannot tell the country | `country(…)`, which the user names, or `defaults()` |
 | `TooOften` | The allowance is used up, and the program has no list | Wait: one more request every five minutes |
 
+To use what it returns, give the whole list to the session, whose Tor client goes
+from one bridge to another by itself, or find one that works first, with
+`first_that_works` of the next section:
+
 ```rust,no_run
 use underneath::bridge::Request;
 use underneath::{Reach, Session};
 
-/// Finds a bridge that works and has the session use it. Returns whether
-/// there was one.
-async fn found_a_bridge(session: &Session) -> std::io::Result<bool> {
-    for bridge in session.fetch_bridges(&Request::new()).await? {
-        if session.check_bridge(&bridge).await.is_ok() {
-            session.set_reach(Reach::bridges([bridge])).await?;
-            return Ok(true);
-        }
+/// Has the session use the bridges the Tor Project gives. Returns whether
+/// there were any.
+async fn by_fetched_bridges(session: &Session) -> std::io::Result<bool> {
+    let bridges = session.fetch_bridges(&Request::new()).await?;
+    if bridges.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    session.set_reach(Reach::bridges(bridges)).await?;
+    Ok(true)
 }
 ```
 
@@ -1182,7 +1224,7 @@ came:
 | `Stage` | What failed | The likely cause |
 |---|---|---|
 | `Connection` | The connection to the address, or the lookup of the server's name | The bridge is gone or blocked, or there is no network |
-| `Transport` | The transport's handshake, or anything before Tor's with a program | A wrong line, or something on the way interferes |
+| `Transport` | The transport's handshake, or anything before Tor's with a program | A wrong line, a wrong clock, or something on the way interferes |
 | `Handshake` | Tor's handshake | What answered is no Tor relay, or the clock is far ahead |
 | `Identity` | The relay's identity | The fingerprint in the line is another relay's |
 
@@ -1518,12 +1560,12 @@ runs for a second, with nothing extra to call:
 
 - **Loss and recovery of Tor connectivity are reported.** Once the client
   has started, `Event::Offline` reports that it has been unable to carry
-  traffic for thirty seconds, with a `Blockage`: no network, a network
-  that filters Tor, a clock that is wrong, no list of the network's
-  relays available, or another reason the Tor network cannot be reached.
-  `Event::Online` reports that it can carry traffic again. The client
-  keeps retrying on its own; streams and lookups through Tor wait or fail
-  in the meantime.
+  traffic for thirty seconds, with a `Blockage`, and `Event::Online` that
+  it can again. The client keeps retrying on its own; streams and lookups
+  through Tor wait or fail in the meantime. An automatic session may go
+  another way after three minutes:
+  [How a start goes](#how-a-start-goes) lists the events and what each
+  `Blockage` means.
 
 - **Loss of an onion address is reported.** `Event::Unreachable` reports
   that an address being listened on cannot be published, at once, or that
@@ -1563,10 +1605,18 @@ Underneath:
   that is no longer needed. No RAM disk is created for it, since on macOS
   the system log would record that.
 
-- **One file is kept, holding only what Tor needs for a warm start**: the
-  guards, and a directory reduced to one consensus and the descriptors it
-  lists, with those that a newer consensus the client was still fetching also
-  lists. The history of build times is not kept, nor any other consensus.
+- **One file is kept, holding only what the next start needs**:
+
+  | What | Kept by the session | For the application to store |
+  |---|---|---|
+  | The guards, and a directory reduced to one consensus and the descriptors it lists, with those that a newer consensus the client was still fetching also lists | Yes | |
+  | The way that worked last | By an automatic session | |
+  | The bridges the Tor Project gave an automatic session | Yes, until `purge`, even if none has worked. `without_fetching` leaves them unused | |
+  | Bridges that `fetch_bridges` returned | No: in memory, for the program's list | Those the user takes, by `Bridge::line`, as a secret |
+  | The user's own bridges | No, only a digest of them, beside the way that worked | `Bridge::line`, as a secret |
+  | The `Reach` the user chose | No | The choice, for `Config::reach` in each run |
+
+  The history of build times is not kept, nor any other consensus.
   A directory with a table or column that a later release of the Tor
   client adds is not kept at all until it has been reviewed, nor is one
   with a trigger or a view, which the client's has none of. An
@@ -1628,8 +1678,9 @@ What remains:
   file systems that record one. The modification time of the user's cache
   folder shows when the state's folder was last created or removed.
 - To someone who can read the user's files and derive the key: the week
-  the file was written, that one hour, and the guards with the dates the
-  Tor client keeps for them.
+  the file was written, that one hour, the guards with the dates the
+  Tor client keeps for them, and, of an automatic session, the way that
+  worked last and the lines of the bridges the Tor Project gave.
 - Overwriting a file does not reach every copy the system may have made of
   it, on a solid-state drive, a copy-on-write file system or in swap.
 
@@ -1771,27 +1822,16 @@ provide.
   Multipath TCP, unless the machine is configured to make every TCP
   connection Multipath, which is outside the crate's control.
 
-- obfs4 hides from whoever watches the network that a connection is Tor's.
-  It does not hide that there is a connection, to which address, or how
-  much it carries and when, which the paced modes a bridge line can ask
-  for blur at the cost of speed. A bridge answers only a client whose
-  clock is within about an hour of its own. Who blocks the answers of a
-  bridge, and watches, can tell the client from the Tor Project's own by
-  how soon it gives up: after about ten seconds, against a minute.
+- A transport hides from whoever watches the network that a connection is
+  Tor's, and not that there is one, how much it carries and when:
 
-- webtunnel hides from whoever watches the network that a connection is
-  Tor's, behind one to a website. It does not hide the website: its
-  address, and its name, which TLS sends in the clear, are seen, as are
-  how much the connection carries and when. Whoever answers the lookup of
-  the name learns it too, and can keep the bridge from being found. The TLS
-  handshake is not that of a browser, so whoever compares the two can tell
-  them apart.
-
-- meek hides which server of a large website's a connection is for, and its
-  TLS handshake is no browser's either. The website sees the machine's
-  address and every request, and which bridge they are for. The steady
-  requests while nothing is carried, one every five seconds at least, can be
-  told from a visitor's.
+  | | obfs4 | webtunnel | meek |
+  |---|---|---|---|
+  | Looks like | Bytes without a pattern | A visit to a website | A visit to a large website |
+  | Seen all the same | The bridge's address | The website's address, and its name, which TLS sends in the clear | The same, of the website in front |
+  | Can tell it apart | It gives up on a bridge that does not answer after about ten seconds, against a minute of the Tor Project's own client | Its TLS handshake is no browser's | The same, and its steady requests while nothing is carried, one every five seconds at least |
+  | Who else learns of it | | Whoever answers the lookup of the name, and can keep the bridge from being found | The same, and the website, which sees the machine's address, every request and which bridge they are for |
+  | Also | A bridge answers only a client whose clock is within about an hour of its own. The paced modes a line can ask for blur the amount and the times, at the cost of speed | | |
 
 - The bridges fetched are as good as the service that gives them. It learns
   the machine's address, and it chooses the bridges the session then uses.

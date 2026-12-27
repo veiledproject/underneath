@@ -6,10 +6,11 @@
 //! blocked. A pluggable transport carries connections to bridges in a form a
 //! censor does not recognize. obfs4, webtunnel and meek are built in, each
 //! with the feature of its name, which is on by default; any other is a program,
-//! given as a [`Transport`]. A session given bridges
-//! makes Tor's own connections to them alone.
-//! [`Session::check_bridge`](crate::Session::check_bridge) tries a bridge
-//! before it is used, and `Session::fetch_bridges` returns some that
+//! given as a [`Transport`]. A session given bridges with
+//! [`Config::bridge`](crate::Config::bridge) or
+//! [`Reach::bridges`](crate::Reach::bridges) makes Tor's own connections to
+//! them alone. [`Session::check_bridge`](crate::Session::check_bridge) tries a
+//! bridge before it is used, and `Session::fetch_bridges` returns some that
 //! the Tor Project gives. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
 //! each connection to a relay.
@@ -37,7 +38,7 @@ pub use crate::fetch::{NotFetched, Request};
 /// this is a bridge and which transport it names, and there is no
 /// `Display` form. [`Bridge::line`] reveals the line, for an application
 /// that writes it back to where it keeps it. The TLS library that webtunnel
-/// uses logs the name of the bridge's web server, as the guide's
+/// and meek use logs the name of the bridge's web server, as the guide's
 /// Limitations say.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Bridge {
@@ -243,7 +244,7 @@ impl From<BridgeError> for std::io::Error {
 /// on a session that has one. The Tor client reaches the program
 /// at a loopback address the program gives, which is also
 /// [`Exposure::Loopback`](crate::gate::Exposure::Loopback): a session that
-/// refuses loopback cannot use a transport, and says so when it starts.
+/// refuses loopback cannot use one, and `Session::new` fails.
 ///
 /// The program runs as the user, with the process's environment plus the
 /// variables of the pluggable transport protocol. What it does with the

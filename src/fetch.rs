@@ -114,8 +114,31 @@ const FRESH_FOR: Duration = Duration::from_hours(1);
 static LIST: Mutex<Option<List>> = Mutex::new(None);
 
 /// Held while an application's call asks, so that another one made meanwhile
-/// waits for the list in place of asking too.
-static ONE_CALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// waits for the list in place of asking too. It holds what the last came to,
+/// for the calls that waited for it.
+static ONE_CALL: tokio::sync::Mutex<Option<Call>> = tokio::sync::Mutex::const_new(None);
+
+/// A call that has asked.
+struct Call {
+    request: Request,
+    transports: Vec<String>,
+    ended: Instant,
+    came_to: Result<Vec<Bridge>, NotFetched>,
+}
+
+impl Call {
+    /// Returns what the call came to, if one that `began` before it ended
+    /// asked for the same.
+    fn shared(
+        &self,
+        request: &Request,
+        transports: &[&str],
+        began: Instant,
+    ) -> Option<Result<Vec<Bridge>, NotFetched>> {
+        let same = self.request == *request && self.transports == transports;
+        (same && began < self.ended).then(|| self.came_to.clone())
+    }
+}
 
 /// Bridges that were given, by which service and when.
 struct List {
@@ -157,7 +180,7 @@ impl List {
 /// let request = Request::new().country("de");
 /// # let _ = request;
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Request {
     country: Option<String>,
     defaults: bool,
@@ -249,7 +272,8 @@ impl Request {
 
     /// Asks the service at `url` in place of the Tor Project's, for a
     /// private network. `authority` is the certificate, in DER, of the
-    /// authority that vouches for it.
+    /// authority that vouches for it. A session on no private network fails
+    /// with [`ErrorKind::InvalidConfig`](crate::ErrorKind::InvalidConfig).
     #[cfg(feature = "private-network")]
     #[cfg_attr(docsrs, doc(cfg(feature = "private-network")))]
     #[must_use]
@@ -279,6 +303,17 @@ impl Request {
         {
             return Err(Error::invalid_config(
                 "the address of the service that gives bridges is none to connect to",
+            ));
+        }
+        #[cfg(feature = "private-network")]
+        if let Some((url, _)) = &self.service
+            && Service::new(url).is_some_and(|service| {
+                let host = service.server().0.trim_end_matches('.');
+                SERVICE.contains(&format!("/{}/", host.to_ascii_lowercase()))
+            })
+        {
+            return Err(Error::invalid_config(
+                "the service of a private network is the Tor Project's own",
             ));
         }
         if self.too_many {
@@ -390,21 +425,52 @@ impl Request {
         self.meek.iter().map(Some).chain(openly).collect()
     }
 
-    /// Returns the list the program has while it is fresh, and otherwise asks
-    /// as [`Request::ask`] does.
+    /// Returns those of the bridges the program has listed that the session
+    /// `takes`, while the list is fresh, and otherwise asks as
+    /// [`Request::ask`] does. A list with none of them is no answer.
     pub(crate) async fn listed_or_ask(
         &self,
         transports: &[&str],
         connect: Arc<dyn ConnectRelay>,
+        takes: impl Fn(&Bridge) -> bool,
     ) -> Result<Vec<Bridge>, NotFetched> {
-        let _one = ONE_CALL.lock().await;
+        let usable = |mut bridges: Vec<Bridge>| {
+            let any = !bridges.is_empty();
+            bridges.retain(|bridge| self.wants(bridge) && takes(bridge));
+            if any && bridges.is_empty() {
+                Err(NotFetched::NoneForCountry)
+            } else {
+                Ok(bridges)
+            }
+        };
+        let began = Instant::now();
+        let mut last = ONE_CALL.lock().await;
+        if let Some(came_to) = last
+            .as_ref()
+            .and_then(|call| call.shared(self, transports, began))
+        {
+            return came_to.and_then(usable);
+        }
         let listed = crate::locked(&LIST)
             .as_ref()
             .and_then(|list| list.fresh(self.other_service(), Instant::now()));
-        if let Some(bridges) = listed {
+        if let Some(Ok(bridges)) = listed.map(usable) {
             return Ok(bridges);
         }
-        self.ask(transports, connect, &Tries::default()).await
+        let came_to = self.ask(transports, connect, &Tries::default()).await;
+        *last = Some(Call {
+            request: self.clone(),
+            transports: transports.iter().map(ToString::to_string).collect(),
+            ended: Instant::now(),
+            came_to: came_to.clone(),
+        });
+        came_to.and_then(usable)
+    }
+
+    /// Returns whether a bridge the program was given is one that whoever
+    /// makes this request wants.
+    fn wants(&self, bridge: &Bridge) -> bool {
+        !self.never_direct || bridge.transport().is_some()
     }
 
     /// Asks for bridges a session with `transports` can use, over connections
@@ -522,8 +588,9 @@ pub enum NotFetched {
     /// The service refused the request, or answered with what is not an
     /// answer.
     Refused,
-    /// The service has nothing for the country among the transports the
-    /// session has. [`Request::defaults`] may get some that work.
+    /// The service has nothing for the country that the session can use, with
+    /// the transports it has and as the request asks. [`Request::defaults`]
+    /// may get some that work.
     NoneForCountry,
     /// The service does not know which country the request came from. Ask the
     /// user, and give it with [`Request::country`], or use
@@ -733,6 +800,36 @@ mod tests {
         assert_eq!(list.of(Some(&other)), None);
     }
 
+    /// Were each to ask for itself, the last of several would wait for all.
+    #[test]
+    fn calls_made_at_once_share_what_one_came_to() {
+        let began = Instant::now();
+        let call = Call {
+            request: Request::new(),
+            transports: vec!["obfs4".to_owned()],
+            ended: began + Duration::from_secs(30),
+            came_to: Err(NotFetched::Unreachable),
+        };
+        let shared = |request: &Request, transports: &[&str], began| {
+            call.shared(request, transports, began).is_some()
+        };
+        let same = Request::new();
+        assert!(shared(&same, &["obfs4"], began));
+        // One made afterwards asks again, and so does another request.
+        assert!(!shared(&same, &["obfs4"], call.ended));
+        assert!(!shared(&same, &[], began));
+        assert!(!shared(&Request::new().country("de"), &["obfs4"], began));
+    }
+
+    #[test]
+    fn no_bridge_without_a_transport_is_given_to_a_request_never_made_openly() {
+        let [with, without]: [Bridge; 2] = [ONE, TWO].map(|line| line.parse().unwrap());
+        let open = Request::new();
+        assert!(open.wants(&with) && open.wants(&without));
+        let hidden = open.never_direct();
+        assert!(hidden.wants(&with) && !hidden.wants(&without));
+    }
+
     #[test]
     fn the_service_is_asked_through_meek_first() {
         let [one, two]: [Bridge; 2] = [ONE, TWO].map(|line| line.parse().unwrap());
@@ -821,6 +918,15 @@ mod tests {
                 Request::new().country(country).check().is_err(),
                 "{country}"
             );
+        }
+        #[cfg(feature = "private-network")]
+        for (url, of_its_own) in [
+            ("https://moat.example.net/", true),
+            (SERVICE, false),
+            ("https://Bridges.TorProject.org.:443/x", false),
+        ] {
+            let request = Request::new().service(url, [1]);
+            assert_eq!(request.check().is_ok(), of_its_own, "{url}");
         }
         // The lookup of the service's name is refused as a bridge's is.
         assert!(Request::new().check_lookup(false).is_err());

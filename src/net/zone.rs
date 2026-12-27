@@ -134,7 +134,13 @@ pub(crate) fn is_public(address: IpAddr) -> bool {
             [0 | 240..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _]
         ),
         // The site-local block, which was given up for the unique local one.
-        IpAddr::V6(v6) => !matches!(v6.segments(), [0xfec0..=0xfeff, ..]),
+        IpAddr::V6(v6) => {
+            !matches!(v6.segments(), [0xfec0..=0xfeff, ..])
+                && wrapped(v6)
+                    .into_iter()
+                    .flatten()
+                    .all(|v4| is_public(v4.into()))
+        }
     }
 }
 

@@ -354,6 +354,41 @@ async fn reach_fetches_hidden(description: &Path, destination: &str) {
     assert!(refused.is_err());
 }
 
+/// Goes on by the other of two bridges once the client gets nowhere by the
+/// one that answered a trial first, without asking again.
+async fn reach_fetches_another(description: &Path, destination: &str) {
+    let bridges = [network::bridge(), network::obfs4_bridge()];
+    let seen = std::sync::Mutex::new((Vec::new(), None));
+    let reach = Reach::automatic().fetch_with(service(description, "two"));
+    let config = on_network(description)
+        .reach(reach)
+        .on_relay_socket(move |_, relay| {
+            let addr = relay.addr();
+            if addr == network::service() {
+                return Ok(());
+            }
+            let (seen, failing) = &mut *seen.lock().expect("the addresses");
+            if !bridges.contains(&addr) {
+                return Err(std::io::Error::other("blocked"));
+            }
+            // The first connection to each is a trial, and the second one to
+            // either is the client's.
+            if seen.contains(&addr) && *failing.get_or_insert(addr) == addr {
+                return Err(std::io::Error::other("cut off"));
+            }
+            seen.push(addr);
+            Ok(())
+        });
+    let events = a_run_of(config, destination).await;
+    let went = [
+        (Way::Relays, "tried"),
+        (Way::Relays, "left"),
+        (Way::Fetched, "tried"),
+        (Way::Fetched, "used"),
+    ];
+    assert_eq!(ways(&events), went);
+}
+
 /// Returns the lab's bridge at a port where nothing listens.
 fn closed_bridge(description: &Path) -> Bridge {
     let bridge = bridge(description, "bridge");
@@ -609,6 +644,7 @@ async fn reach_leaves(description: &Path) {
             .any(|event| matches!(event, Event::Offline { .. })),
         "{went:?}"
     );
+    assert_eq!(count(&went, &Event::Online), 1, "{went:?}");
     assert_eq!(
         fetched(&session, &DESTINATION.to_string()).await.trim(),
         ANSWER
@@ -820,6 +856,7 @@ async fn run(name: &str, description: &Path) {
         "fetch" => fetch(description).await,
         "fetch-at" => fetch_at(description).await,
         "reach-fetches" => reach_fetches(description, &destination).await,
+        "reach-fetches-another" => reach_fetches_another(description, &destination).await,
         "reach-fetches-hidden" => reach_fetches_hidden(description, &destination).await,
         "reach-falls-back" => reach_falls_back(description, &destination).await,
         "reach-prefers" => {
@@ -1851,6 +1888,20 @@ fn a_reach_whose_ways_all_fail_fetches_bridges_once() {
     proved_to_look_up("reach-fetches", &reached, &[network::SERVICE_NAME]);
     let asked = ["settings", "defaults"].map(|what| format!("POST /blocked/{what} HTTP/1.1"));
     assert_eq!(network::network().requests("blocked"), asked);
+}
+
+/// A bridge that answers and carries nothing does not hide the others.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_goes_on_by_another_of_the_bridges_fetched() {
+    let reached = HashSet::from([
+        network::bridge(),
+        network::obfs4_bridge(),
+        network::service(),
+    ]);
+    proved_to_look_up("reach-fetches-another", &reached, &[network::SERVICE_NAME]);
+    let asked = ["POST /two/settings HTTP/1.1"];
+    assert_eq!(network::network().requests("two"), asked);
 }
 
 /// Neither a relay nor the service is connected to.
