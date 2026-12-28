@@ -195,13 +195,19 @@ create, move or delete a tag.
    request. The release refuses a tag that is not on `main`.
 3. Once `ci.yml` has passed on that commit on `main`, tag it and push the
    tag, so the release promotes that run's crates:
-   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+   `git tag vX.Y.Z && git push origin vX.Y.Z`. If only `darwin-arm64` did
+   not pass, and because GitHub never found a machine for it, rerun it. If
+   there is still none, run `cargo xtask ci` on that commit on macOS on
+   arm64, and tag it once that passes.
 
 The workflow then checks the tag again, and that it is on `main`; finds
-`main`'s successful `ci.yml` run of the tagged commit, whose crates were
-packaged and tested there, or runs the pipeline itself if there is none
-or its crates have expired; runs the live proof; packages the crates
-again and refuses to publish unless each is byte for byte the one tested
+`main`'s `ci.yml` run of the tagged commit, whose crates were packaged
+and tested there, or runs the pipeline itself if there is none or its
+crates have expired. Every job of that run must have passed, except a
+`darwin-arm64` that never started, for which the release's summary asks
+the maintainer who approves it for the run by hand. The workflow then
+runs the live proof; packages the crates again and refuses to publish
+unless each is byte for byte the one tested
 (`cargo xtask package-match`); publishes the four crates to crates.io,
 the companions first; makes a GitHub release with the changelog's entry
 as its notes and the run the crates were tested in; and starts the

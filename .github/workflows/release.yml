@@ -1,8 +1,8 @@
 # Releases Underneath when a version tag such as v0.1.0 is pushed: checks
-# the tag against the manifests and the changelog, finds main's successful
-# pipeline run of the tagged commit and promotes its crates, runs the live
-# proof, publishes the four crates byte for byte as that run packaged and
-# tested them, makes a GitHub release and starts the rebuild of the site,
+# the tag against the manifests and the changelog, finds main's
+# tested pipeline run of the tagged commit and promotes its crates, runs the
+# live proof, publishes the four crates byte for byte as that run packaged
+# and tested them, makes a GitHub release and starts the rebuild of the site,
 # underneath.dev. It builds nothing again: only when main has no such run,
 # or its crates have expired, does it run the pipeline once itself.
 #
@@ -47,9 +47,14 @@ jobs:
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - run: cargo xtask release-check "$GITHUB_REF_NAME"
 
-  # main's successful pipeline run of the tagged commit, whose crates were
-  # packaged and tested there: a release builds nothing again. When there is
-  # none, or its crates have expired, `pipeline` runs once in this run.
+  # main's pipeline run of the tagged commit, whose crates were packaged and
+  # tested there: a release builds nothing again. Every job of it passed, but
+  # for `darwin-arm64` where GitHub never found a machine for it: such a job
+  # ends as cancelled, with no runner and no step, and a job that started and
+  # did not pass never looks so. The run's summary then asks whoever approves
+  # the release to run the checks on such a Mac first. When there is no such
+  # run, or its crates have expired, `pipeline` runs once in this run, and
+  # there every job has to pass.
   find:
     name: Find tested crates
     needs: gate
@@ -65,8 +70,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success&per_page=10" \
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=completed&per_page=1" \
             --jq '.workflow_runs[0].id // empty')
+          missing=false
+          if [ -n "$run" ]; then
+            gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/jobs.json"
+            verdict=$(jq -r '
+              def never_started: .name == "Pipeline / darwin-arm64"
+                and .conclusion == "cancelled"
+                and (.runner_name // "") == "" and (.steps // [] | length) == 0;
+              (.jobs | map(select(.conclusion != "success"))) as $rest
+              | if .total_count != (.jobs | length) or .total_count < 2 then "unread"
+                elif $rest == [] then "passed"
+                elif ($rest | length) == 1 and ($rest[0] | never_started) then "no machine"
+                else "not passed: " + ($rest | map(.name) | join(", ")) end
+              ' "$RUNNER_TEMP/jobs.json")
+            echo "main's run $run of this commit: $verdict"
+            case "$verdict" in
+              passed) ;;
+              "no machine") missing=true ;;
+              *) run= ;;
+            esac
+          fi
           if [ -n "$run" ]; then
             kept=$(gh api "repos/$REPO/actions/runs/$run/artifacts?name=crates" \
               --jq '[.artifacts[] | select(.expired == false)] | length')
@@ -77,6 +102,10 @@ jobs:
           fi
           if [ -n "$run" ]; then
             echo "promoting the crates of main's run $run"
+            if [ "$missing" = true ]; then
+              echo "::warning::GitHub found no machine for darwin-arm64 in run $run: run \`cargo xtask ci\` on macOS arm64 before approving."
+              echo "GitHub found no machine for **darwin-arm64** in run $run. Before approving the release, run \`cargo xtask ci\` on the tagged commit, on macOS arm64." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "no tested crates of this commit: the pipeline runs here"
           fi
