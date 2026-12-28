@@ -275,7 +275,7 @@ service when bridges are fetched. It looks up no other name outside Tor.
 
 | `bridge::Lookup` | Use it |
 |---|---|
-| `Lookup::system()` | By default |
+| `Lookup::system()` | By default. The session remembers the addresses it last gave, for when a later lookup fails |
 | `Lookup::by(resolver)` | In a program with a name server of its own choosing, or one that answers the system's lookups itself, such as a VPN, whose resolver must not ask the system's |
 | `Lookup::refused()` | If the user wants no such lookup |
 

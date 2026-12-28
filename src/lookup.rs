@@ -1,10 +1,11 @@
 //! Who looks up a name that reaching the Tor network takes.
 
+use std::collections::VecDeque;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The application's resolver, at work.
 type Answering = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>>;
@@ -29,22 +30,82 @@ type Answering = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Sen
 pub struct Lookup(How);
 
 /// How a [`Lookup`] is made.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) enum How {
-    #[default]
-    System,
+    System(Remembered),
     By(Resolver),
     Refused,
+}
+
+impl Default for How {
+    fn default() -> Self {
+        Self::System(Remembered::default())
+    }
+}
+
+/// The addresses the system's resolver last gave for the servers a session
+/// looks up, for when it fails: a server can still be reached then, and the
+/// system's resolver may work again only once Tor does.
+///
+/// It is in memory alone. A clone is the same memory.
+#[derive(Clone, Default)]
+pub(crate) struct Remembered(Arc<Mutex<VecDeque<Server>>>);
+
+/// A server, by its name and port, and its addresses.
+struct Server {
+    name: String,
+    port: u16,
+    at: Vec<SocketAddr>,
+}
+
+/// How many servers are remembered: one for each bridge a session takes, and
+/// as many again for those it is given instead. The one found longest ago is
+/// forgotten first.
+const MOST_REMEMBERED: usize = 2 * crate::reach::MOST_BRIDGES;
+
+impl Remembered {
+    /// Remembers that `name` was found `at` these addresses, in place of
+    /// those it was found at before.
+    pub(crate) fn note(&self, name: &str, port: u16, at: Vec<SocketAddr>) {
+        let mut servers = crate::locked(&self.0);
+        servers.retain(|server| !server.is(name, port));
+        while servers.len() >= MOST_REMEMBERED {
+            servers.pop_front();
+        }
+        servers.push_back(Server {
+            name: name.to_owned(),
+            port,
+            at,
+        });
+    }
+
+    /// Returns where `name` was last found.
+    pub(crate) fn last(&self, name: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        crate::locked(&self.0)
+            .iter()
+            .find(|server| server.is(name, port))
+            .map(|server| server.at.clone())
+    }
+}
+
+impl Server {
+    fn is(&self, name: &str, port: u16) -> bool {
+        self.port == port && self.name.eq_ignore_ascii_case(name)
+    }
 }
 
 impl Lookup {
     /// The system's resolver is asked. This is the default.
     ///
+    /// The session remembers the addresses it last gave for a server, in
+    /// memory alone. It uses them if a later lookup of that server fails, or
+    /// has no answer within two seconds.
+    ///
     /// It asks by its own ways, which
     /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) does not
     /// set up.
     pub fn system() -> Self {
-        Self(How::System)
+        Self(How::default())
     }
 
     /// `resolver` is asked, and never the system's: if it fails, so does the
@@ -121,6 +182,15 @@ impl Lookup {
         !matches!(self.0, How::Refused)
     }
 
+    /// Returns the same choice for a session of its own, which remembers
+    /// nothing of another's.
+    pub(crate) fn for_a_session(&self) -> Self {
+        Self(match &self.0 {
+            How::System(_) => How::default(),
+            other => other.clone(),
+        })
+    }
+
     /// Returns how the lookup is made, for the one place that makes it.
     pub(crate) fn how(&self) -> &How {
         &self.0
@@ -130,7 +200,7 @@ impl Lookup {
 impl std::fmt::Debug for Lookup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
-            How::System => "Lookup::system",
+            How::System(_) => "Lookup::system",
             How::By(_) => "Lookup::by",
             How::Refused => "Lookup::refused",
         })
@@ -182,6 +252,41 @@ impl Drop for Dropped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_found_longest_ago_is_forgotten_first() {
+        let remembered = Remembered::default();
+        let at = |last: u8| vec![SocketAddr::from(([8, 8, 8, last], 443))];
+        for server in 0..MOST_REMEMBERED {
+            remembered.note(&format!("{server}.example.net"), 443, at(1));
+        }
+        remembered.note("0.EXAMPLE.net", 443, at(2));
+        remembered.note("another.example.net", 443, at(3));
+        assert_eq!(crate::locked(&remembered.0).len(), MOST_REMEMBERED);
+        assert_eq!(remembered.last("0.example.net", 443), Some(at(2)));
+        assert_eq!(remembered.last("0.example.net", 80), None);
+        assert_eq!(remembered.last("1.example.net", 443), None);
+        assert_eq!(remembered.last("another.example.net", 443), Some(at(3)));
+    }
+
+    #[test]
+    fn a_session_remembers_nothing_of_another() {
+        let given = Lookup::system();
+        let [one, other] = [given.for_a_session(), given.for_a_session()];
+        let remembered = |lookup: &Lookup| match lookup.how() {
+            How::System(remembered) => remembered.clone(),
+            _ => panic!("not the system's"),
+        };
+        let at = vec![SocketAddr::from(([8, 8, 8, 8], 443))];
+        remembered(&one).note("a.example.net", 443, at.clone());
+        assert_eq!(
+            remembered(&one.clone()).last("a.example.net", 443),
+            Some(at)
+        );
+        for lookup in [&given, &other] {
+            assert_eq!(remembered(lookup).last("a.example.net", 443), None);
+        }
+    }
 
     #[tokio::test]
     async fn a_panic_as_the_answer_is_dropped_is_not_let_through() {

@@ -14,6 +14,16 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Changed
+
+- A session remembers, in memory alone, the addresses the system's resolver
+  last gave for a bridge's server and for the service that gives bridges. If
+  a later lookup fails, or has no answer within two seconds, they are used, so
+  a bridge found by its server's name can be reached again while the system's
+  resolver does not work. Nothing is remembered with `Lookup::by`.
+
 ## [0.2.6] - 2026-12-28
 
 ### Added

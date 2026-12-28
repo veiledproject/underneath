@@ -1321,6 +1321,7 @@ impl Session {
     /// client starts.
     pub fn new(mut config: Config) -> std::io::Result<Self> {
         config.check()?;
+        config.bridge_lookup = config.bridge_lookup.for_a_session();
         // The keys move into the maps the session changes, which hold the
         // only copy: a key removed or replaced leaves no copy behind.
         let client_keys = std::mem::take(&mut config.client_keys);
@@ -5198,7 +5199,7 @@ mod tests {
         assert!(
             !matches!(
                 session.shared.config.bridge_lookup.how(),
-                crate::lookup::How::System
+                crate::lookup::How::System(_)
             ),
             "it could leave the machine"
         );

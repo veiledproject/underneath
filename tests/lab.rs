@@ -203,6 +203,42 @@ async fn webtunnel_named(description: &Path, destination: &str) {
     assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
 }
 
+/// Keeps the system from looking any name up, until it is dropped: only the
+/// hosts file answers.
+struct NoResolver(Vec<u8>);
+
+impl NoResolver {
+    const SOURCES: &str = "/etc/nsswitch.conf";
+
+    fn begin() -> Self {
+        let before = std::fs::read(Self::SOURCES).expect("the system's sources of names");
+        std::fs::write(Self::SOURCES, "hosts: files\n").expect("the hosts file alone");
+        Self(before)
+    }
+}
+
+impl Drop for NoResolver {
+    fn drop(&mut self) {
+        let _ = std::fs::write(Self::SOURCES, &self.0);
+    }
+}
+
+/// Reaches the same bridge once more after the system's resolver has stopped
+/// answering, where it was found before. Another session, which never found
+/// it, does not.
+async fn webtunnel_remembered(description: &Path, destination: &str) {
+    let given = bridge(description, "bridge-webtunnel-named");
+    let config = on_network(description).bridge(given.clone());
+    let session = Session::new(config.clone()).expect("a session");
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+    let _none = NoResolver::begin();
+    let other = Session::new(config).expect("a session");
+    assert_eq!(failing(&other, given.line()).await, Stage::Connection);
+    session.check_bridge(&given).await.expect("a bridge");
+    session.reconnect().await.expect("a new connection");
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+}
+
 /// Reaches the same bridge, and the service that gives bridges, by a resolver
 /// of the application's, which hears of no other name, in strict mode.
 async fn webtunnel_resolved(description: &Path, destination: &str) {
@@ -891,6 +927,7 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "webtunnel-named" => webtunnel_named(description, &destination).await,
+        "webtunnel-remembered" => webtunnel_remembered(description, &destination).await,
         "webtunnel-resolved" => webtunnel_resolved(description, &destination).await,
         "meek" => {
             let given = bridge(description, "bridge-meek");
@@ -1868,6 +1905,15 @@ fn a_webtunnel_bridge_is_reached_by_the_transport_built_in() {
 fn only_the_name_of_a_bridges_server_is_looked_up_outside_tor() {
     let web = HashSet::from([network::webtunnel_bridge()]);
     proved_to_look_up("webtunnel-named", &web, &[NO_NAME, network::WEB_NAME]);
+}
+
+/// A session finds a bridge's server where it was, once the system's resolver
+/// no longer answers.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_bridges_server_is_remembered_for_when_its_lookup_fails() {
+    let web = HashSet::from([network::webtunnel_bridge()]);
+    proved_to_look_up("webtunnel-remembered", &web, &[network::WEB_NAME]);
 }
 
 /// With a resolver of the application's, the system's is asked nothing: the

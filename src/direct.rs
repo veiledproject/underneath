@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
-use crate::lookup::{How, Lookup};
+use crate::lookup::{How, Lookup, Remembered};
 
 /// A connection to a relay in progress.
 pub(crate) type RelayConnecting<'a> =
@@ -70,6 +70,11 @@ pub(crate) type Finding<'a> =
 /// How long the name of a bridge's server is looked up.
 const FINDING: Duration = Duration::from_secs(8);
 
+/// How long the system's resolver is waited for where the server's addresses
+/// are remembered from before. Arti waits about ten seconds for the whole
+/// connection, so most of them are left for it.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 /// How many addresses of a bridge's server are tried.
 const MOST_FOUND: usize = 4;
 
@@ -91,7 +96,12 @@ pub(crate) async fn bridge_server(
     port: u16,
 ) -> std::io::Result<Vec<SocketAddr>> {
     let found: Vec<SocketAddr> = match lookup.how() {
-        How::System => by_the_system(server, port).await?,
+        How::System(remembered) => {
+            let name = server.trim_end_matches('.').to_owned();
+            let looking = by_the_system(name.clone(), port);
+            let looking = async move { to_connect_to(looking.await?, private_network) };
+            return or_remembered(looking, remembered, name, port).await;
+        }
         How::By(resolver) => {
             let name = server.trim_end_matches('.').to_owned();
             let answering = resolver.ask_application(name);
@@ -123,16 +133,46 @@ async fn within_reason<T>(looking: impl Future<Output = std::io::Result<T>>) -> 
 }
 
 /// Looks up `server` with the system's resolver.
-async fn by_the_system(server: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+async fn by_the_system(server: String, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     // With a final dot, so that the resolver asks for this name alone and
     // none made of it and a domain of the local network's.
-    let name = format!("{}.", server.trim_end_matches('.'));
+    let name = format!("{server}.");
     #[expect(
         clippy::disallowed_methods,
         reason = "the lookup of a bridge's own server, without which Tor is not reached"
     )]
     let looking = tokio::net::lookup_host((name, port));
     Ok(within_reason(looking).await?.collect())
+}
+
+/// Returns what `looking` finds for the server `name`, and remembers it. If it
+/// fails, or takes longer than [`PATIENCE`], returns where the server was found
+/// before, if it was.
+///
+/// The lookup goes on by itself when it is no longer waited for: a resolver
+/// that is always slow would otherwise never tell that the server has moved.
+async fn or_remembered(
+    looking: impl Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + 'static,
+    remembered: &Remembered,
+    name: String,
+    port: u16,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let before = remembered.last(&name, port);
+    let noted = remembered.clone();
+    let mut looking = crate::runtime::own()?.spawn(async move {
+        let found = looking.await?;
+        noted.note(&name, port, found.clone());
+        Ok(found)
+    });
+    let ended =
+        |joined: Result<_, tokio::task::JoinError>| joined.map_err(std::io::Error::other)?;
+    let Some(before) = before else {
+        return ended(looking.await);
+    };
+    let waited =
+        crate::runtime::on_own(async { tokio::time::timeout(PATIENCE, &mut looking).await })
+            .await?;
+    Ok(waited.map_or(Ok(before.clone()), ended).unwrap_or(before))
 }
 
 /// Returns the addresses among `found` that a bridge's server is tried at.
@@ -2321,6 +2361,46 @@ mod tests {
         fn asked(&self) -> usize {
             self.asked.load(Ordering::Relaxed)
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_is_found_where_it_was_when_its_lookup_fails() {
+        let remembered = Remembered::default();
+        let at = |last: u8| vec![SocketAddr::from(([8, 8, 8, last], 443))];
+        let find = async |looking: std::io::Result<Vec<SocketAddr>>| {
+            let name = "bridge.example.net".to_owned();
+            or_remembered(async { looking }, &remembered, name, 443).await
+        };
+        let fails = || Err(std::io::ErrorKind::HostUnreachable.into());
+        // Nothing is made up for a server never found.
+        let error = find(fails()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::HostUnreachable);
+        assert_eq!(find(Ok(at(1))).await.unwrap(), at(1));
+        assert_eq!(find(fails()).await.unwrap(), at(1));
+        // An answer that comes in time is what counts.
+        assert_eq!(find(Ok(at(2))).await.unwrap(), at(2));
+        assert_eq!(find(fails()).await.unwrap(), at(2));
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_is_not_waited_for_and_still_heard() {
+        let remembered = Remembered::default();
+        let at = |last: u8| vec![SocketAddr::from(([8, 8, 8, last], 443))];
+        let name = "bridge.example.net";
+        remembered.note(name, 443, at(1));
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let looking = async { answered.await.map_err(std::io::Error::other) };
+        let found = or_remembered(looking, &remembered, name.to_owned(), 443).await;
+        assert_eq!(found.unwrap(), at(1));
+        answer.send(at(2)).unwrap();
+        let heard = async {
+            while remembered.last(name, 443) != Some(at(2)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), heard)
+            .await
+            .expect("the answer that came late");
     }
 
     impl Inbound for Refusing {

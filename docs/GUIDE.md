@@ -1129,6 +1129,17 @@ Only these names are looked up in this way, whichever is chosen:
 | `bridges.torproject.org`, the service that gives bridges | When it is asked openly | The request has its address: `Request::at` |
 | A name the application connects to or looks up | **Never.** It goes to an exit relay, through Tor | |
 
+A session remembers the addresses the system's resolver last gave, in memory
+alone, for when the resolver stops working while the server can still be
+reached:
+
+| | `Lookup::system()` | `Lookup::by(resolver)` |
+|---|---|---|
+| Asked | Each time the server is connected to | Each time |
+| If the lookup fails | The addresses last found in this session are used, if there are any | The lookup fails |
+| If it is slow | They are used after two seconds. The lookup goes on, and what it finds is used the next time | It has its eight seconds |
+| Remembered | Until the session ends, or a lookup finds others | Nothing: a resolver that wants a cache keeps its own |
+
 What a resolver of the application's returns is held to the same as the
 system's answer:
 
