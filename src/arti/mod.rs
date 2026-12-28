@@ -2,6 +2,7 @@
 //! nothing of Arti leaves it: no type, error, configuration or log line.
 
 mod again;
+mod around;
 mod built_in;
 mod circuits;
 mod early;
@@ -301,14 +302,14 @@ pub(crate) struct Tor {
     relays: relays::Relays,
     /// How many times the circuits were renewed: streams from before and
     /// after a renewal never share a circuit.
-    renewed: AtomicU64,
+    renewed: Arc<AtomicU64>,
     /// Whether the session put the client to sleep and nothing has woken
     /// it since, as far as the session knows.
     asleep: Arc<AtomicBool>,
     /// The circuits of each isolation key, and those built ahead.
     circuits: circuits::Circuits<Exits>,
     /// The circuits kept for later streams.
-    kept: Mutex<Kept<Leave>>,
+    kept: Arc<Mutex<Kept<Leave>>>,
     /// The attempts to connect to onion services that wait for an answer.
     attempts: Mutex<again::Attempts>,
     /// The folder of client keys that an onion address kept from being
@@ -365,7 +366,10 @@ impl Tor {
         guards::forget_moved(&dir.join(crate::state::ARTI_STATE), ways.bridges);
         let by_relays = ways.bridges.is_empty();
         // Both fail on this machine, not on the network, and say so.
-        let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
+        let configured = configured(dir, ways);
+        let (configured, config) = configured
+            .and_then(|made| Some((made.clone(), made.build().ok()?)))
+            .ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
         let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
         let relays = relays::Relays::new(relays, Arc::clone(&counts));
         // From here on, whatever ends this call ends the client with it,
@@ -443,9 +447,9 @@ impl Tor {
             client,
             runtime: ending,
             relays,
-            renewed: AtomicU64::new(0),
+            renewed: Arc::default(),
             asleep,
-            kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
         };
@@ -456,6 +460,9 @@ impl Tor {
             return Err(Error::new(ErrorKind::Obsolete));
         }
         // As Tor's clients do, a few are built before anything asks.
+        if by_relays {
+            tor.goes_round(configured);
+        }
         let _ = tor
             .unless_ended(async {
                 tor.circuits.expect();
@@ -463,6 +470,28 @@ impl Tor {
             })
             .await;
         Ok(tor)
+    }
+
+    /// Has the client, which `config` configured, go round a relay when the
+    /// way by it is in doubt. With bridges there may be no other way.
+    fn goes_round(&self, config: TorClientConfigBuilder) {
+        let client = Arc::downgrade(&self.client);
+        let circuits = self.circuits.downgrade();
+        let (kept, renewed) = (Arc::clone(&self.kept), Arc::clone(&self.renewed));
+        self.relays
+            .go_round_by(Box::new(move |relays: &[SocketAddr]| {
+                let goes = around::go(&client, &config, relays);
+                // Every circuit so far enters by one of the relays.
+                if goes
+                    && !relays.is_empty()
+                    && let Some(circuits) = circuits()
+                {
+                    renewed.fetch_add(1, Ordering::SeqCst);
+                    locked(&kept).clear();
+                    circuits.leave_all();
+                }
+                goes
+            }));
     }
 
     /// Returns a client that is never started, in `dir`, for the tests.
@@ -500,9 +529,9 @@ impl Tor {
             client,
             runtime: runtime::Ending(held),
             relays,
-            renewed: AtomicU64::new(0),
+            renewed: Arc::default(),
             asleep,
-            kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
+            kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
         }
@@ -1542,7 +1571,13 @@ pub(crate) fn fallback_relays() -> Vec<SocketAddr> {
 
 /// Returns Arti's configuration, with its state and cache in `dir` and its
 /// key store in memory, or `None` if Arti rejects it.
+#[cfg(test)]
 fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
+    configured(dir, ways)?.build().ok()
+}
+
+/// Returns what makes the configuration of [`config`].
+fn configured(dir: &Path, ways: Ways<'_>) -> Option<TorClientConfigBuilder> {
     let mut builder = TorClientConfigBuilder::from_directories(
         dir.join(crate::state::STATE),
         dir.join(crate::state::CACHE),
@@ -1609,7 +1644,7 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
     if let Some(authorities) = ways.network {
         private_network(&mut builder, authorities)?;
     }
-    builder.build().ok()
+    Some(builder)
 }
 
 /// How many relays Arti prefers to enter by, in order.

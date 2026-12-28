@@ -84,9 +84,11 @@ pub(crate) type Handle = std::os::fd::RawFd;
 pub(crate) type Handle = usize;
 
 /// What the system answered for a TCP connection: its status, how many bytes
-/// it says it wrote, how many the fields below take, how much sent is not
-/// acknowledged, a count that grows as anything arrives, and the round trip in
-/// microseconds.
+/// it says it wrote, how many the fields below take, how much is not
+/// acknowledged, a count that grows as anything arrives, the round trip in
+/// microseconds, how many times something was sent again, and how long the
+/// system now waits before the next time, in microseconds, zero if it does not
+/// say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Connection {
     pub(crate) status: i32,
@@ -95,6 +97,8 @@ pub(crate) struct Connection {
     pub(crate) unacknowledged: u64,
     pub(crate) arrived: u64,
     pub(crate) round_trip: u64,
+    pub(crate) resent: u64,
+    pub(crate) resent_after: u64,
 }
 
 /// The calls the crate makes, each answering as the system did, unchecked.
@@ -123,6 +127,9 @@ pub(crate) trait Calls {
     fn own_user(&self) -> TokenUser;
     /// Asks for the state of the TCP connection `socket`.
     fn connection(&self, socket: Handle) -> Connection;
+    /// Has the system wait at most `milliseconds` before it sends anything
+    /// again on the TCP connection `socket`, and returns its status.
+    fn limit_resending(&self, socket: Handle, milliseconds: i32) -> i32;
 }
 
 /// The system's own calls. On a system without one, the call answers with
@@ -444,19 +451,33 @@ impl Calls for System {
         #[cfg(target_os = "linux")]
         const ASKED: i32 = libc::TCP_INFO;
 
-        // Where the fields begin in what the system writes. `ARRIVED` is the
-        // last one.
+        // Where the fields begin in what the system writes. The last one of
+        // all is `UNSENT` on Linux and `RESENT` on Apple's systems.
         #[cfg(target_os = "linux")]
         const UNACKNOWLEDGED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_unacked);
+        #[cfg(target_os = "linux")]
+        const RESENT: usize = std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans);
+        #[cfg(target_os = "linux")]
+        const RESENT_AFTER: usize = std::mem::offset_of!(libc::tcp_info, tcpi_rto);
+        // What the system could not send yet: a firewall of the machine that
+        // drops what it sends leaves it here, and none unacknowledged.
+        #[cfg(target_os = "linux")]
+        const UNSENT: usize = std::mem::offset_of!(libc::tcp_info, tcpi_notsent_bytes);
         #[cfg(target_os = "linux")]
         const ARRIVED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_segs_in);
         #[cfg(target_os = "linux")]
         const ROUND_TRIP: usize = std::mem::offset_of!(libc::tcp_info, tcpi_rtt);
-        // `tcpi_snd_sbbytes`, `tcpi_rxpackets` and `tcpi_srtt` of `<netinet/tcp.h>`. The
+        // `tcpi_snd_sbbytes`, `tcpi_rxpackets`, `tcpi_srtt`,
+        // `tcpi_txretransmitpackets` and `tcpi_rto` of `<netinet/tcp.h>`. The
         // structure in `libc` has a whole integer for each of its one-bit
-        // fields, so the offsets there are not the system's.
+        // fields, so the offsets there are not the system's. The first counts
+        // what is not sent yet too.
         #[cfg(target_vendor = "apple")]
         const UNACKNOWLEDGED: usize = 32;
+        #[cfg(target_vendor = "apple")]
+        const RESENT: usize = 104;
+        #[cfg(target_vendor = "apple")]
+        const RESENT_AFTER: usize = 12;
         #[cfg(target_vendor = "apple")]
         const ARRIVED: usize = 80;
         #[cfg(target_vendor = "apple")]
@@ -491,27 +512,46 @@ impl Calls for System {
                 &raw mut size,
             )
         };
-        let (Some((unacknowledged, _)), Some((round_trip, _)), Some((arrived, after))) = (
-            about
-                .get(UNACKNOWLEDGED..)
-                .and_then(<[u8]>::split_first_chunk),
-            about.get(ROUND_TRIP..).and_then(<[u8]>::split_first_chunk),
-            about.get(ARRIVED..).and_then(<[u8]>::split_first_chunk),
-        ) else {
+        let small = |at: usize| {
+            let field = about.get(at..)?.first_chunk()?;
+            Some(u64::from(u32::from_ne_bytes(*field)))
+        };
+        #[cfg(target_vendor = "apple")]
+        let large = |at: usize| {
+            let field = about.get(at..)?.first_chunk()?;
+            Some(u64::from_ne_bytes(*field))
+        };
+        #[cfg(target_os = "linux")]
+        let (large, unsent, needed) = (small, small(UNSENT), UNSENT.saturating_add(4));
+        #[cfg(target_vendor = "apple")]
+        let (unsent, needed) = (Some(0), RESENT.saturating_add(8));
+        let (
+            Some(unacknowledged),
+            Some(unsent),
+            Some(arrived),
+            Some(round_trip),
+            Some(resent),
+            Some(resent_after),
+        ) = (
+            small(UNACKNOWLEDGED),
+            unsent,
+            large(ARRIVED),
+            small(ROUND_TRIP),
+            large(RESENT),
+            small(RESENT_AFTER),
+        )
+        else {
             return failed;
         };
-        let needed = about.len().saturating_sub(after.len());
-        #[cfg(target_os = "linux")]
-        let arrived = u64::from(u32::from_ne_bytes(*arrived));
-        #[cfg(target_vendor = "apple")]
-        let arrived = u64::from_ne_bytes(*arrived);
         Connection {
             status,
             written: u64::from(size),
             needed: u64::try_from(needed).unwrap_or(u64::MAX),
-            unacknowledged: u64::from(u32::from_ne_bytes(*unacknowledged)),
+            unacknowledged: unacknowledged.saturating_add(unsent),
             arrived,
-            round_trip: u64::from(u32::from_ne_bytes(*round_trip)).saturating_mul(MICROSECONDS),
+            round_trip: round_trip.saturating_mul(MICROSECONDS),
+            resent,
+            resent_after: resent_after.saturating_mul(MICROSECONDS),
         }
     }
 
@@ -565,6 +605,9 @@ impl Calls for System {
             unacknowledged: u64::from(about.BytesInFlight),
             arrived: about.BytesIn.wrapping_add(u64::from(about.DupAcksIn)),
             round_trip: u64::from(about.RttUs),
+            resent: u64::from(about.TimeoutEpisodes),
+            // This version of the structure does not say.
+            resent_after: 0,
         }
     }
 
@@ -574,6 +617,34 @@ impl Calls for System {
             status: ABSENT,
             ..Connection::default()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn limit_resending(&self, socket: Handle, milliseconds: i32) -> i32 {
+        // `TCP_RTO_MAX_MS` of `<linux/tcp.h>`, since Linux 6.15, which `libc`
+        // does not have. An older system refuses it.
+        const LIMIT: i32 = 44;
+        let Ok(size) = u32::try_from(size_of_val(&milliseconds)) else {
+            return ABSENT;
+        };
+        #[expect(unsafe_code, reason = "setsockopt(2), from a value of the crate's own")]
+        // SAFETY: `milliseconds` is readable for `size` bytes and outlives the
+        // call, which keeps no pointer to it. A `socket` that is not one fails
+        // the call.
+        unsafe {
+            libc::setsockopt(
+                socket,
+                libc::IPPROTO_TCP,
+                LIMIT,
+                (&raw const milliseconds).cast(),
+                size,
+            )
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn limit_resending(&self, _socket: Handle, _milliseconds: i32) -> i32 {
+        ABSENT
     }
 }
 

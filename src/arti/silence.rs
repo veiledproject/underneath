@@ -6,9 +6,9 @@
 //! The client writes often enough for that, since Tor pads a connection that
 //! has been quiet for a few seconds.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,9 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
-use underneath_system::tcp::{Awaiting, Connection, connection};
+use underneath_system::tcp::{Awaiting, Connection, Resending, connection, limit_resending};
 
-use super::entries::Entries;
+use super::entries::{Entries, Linked};
 use crate::direct::ConnectRelay;
 use crate::metrics::Counts;
 
@@ -31,9 +31,12 @@ pub(super) struct Link {
     connect: Arc<dyn ConnectRelay>,
     counts: Arc<Counts>,
     silence: Silence,
+    resends: Resends,
     /// Finds out about the connection while it is silent, and is done once
     /// the connection is to be given up.
     doubt: Option<JoinHandle<()>>,
+    /// Has the connection counted as open.
+    _linked: Linked,
 }
 
 impl Link {
@@ -50,13 +53,18 @@ impl Link {
         // of each write and the pause after it are part of the disguise. It
         // fails only for a connection that has ended.
         let _ = stream.set_nodelay(true);
+        // The pause before the system sends again doubles each time, so after
+        // an outage the connection could take as long again to go on.
+        let _ = limit_resending(&stream, LONGEST_PAUSE);
         Self {
             stream,
             relay,
+            _linked: entries.link(relay),
             entries,
             connect,
             counts,
             silence: Silence::default(),
+            resends: Resends::default(),
             doubt: None,
         }
     }
@@ -64,7 +72,10 @@ impl Link {
     /// Fails once the connection is to be given up, and has the task woken
     /// when it is.
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        while let Some(change) = self.silence.poll(cx, &self.stream, &self.counts) {
+        while let Some(change) = self
+            .silence
+            .poll(cx, &self.stream, &self.counts, &self.resends)
+        {
             if let Some(doubt) = self.doubt.take() {
                 doubt.abort();
             }
@@ -73,8 +84,13 @@ impl Link {
             } else {
                 let (entries, relay) = (self.entries.clone(), self.relay);
                 let connect = Arc::clone(&self.connect);
+                let silent = Silent {
+                    lasted: SILENT,
+                    from: self.stream.local_addr().map(|from| from.ip()).ok(),
+                    resends: self.resends.clone(),
+                };
                 self.doubt = Some(tokio::spawn(async move {
-                    entries.doubt(relay, SILENT, connect).await;
+                    entries.doubt(relay, silent, connect).await;
                 }));
             }
         }
@@ -147,10 +163,68 @@ impl AsyncWrite for Link {
 /// How often a connection that awaits an acknowledgement is looked at.
 const LOOK: Duration = Duration::from_secs(1);
 
+/// How late something may be noticed for that.
+pub(super) const SEEN_IN: Duration = LOOK;
+
 /// How long nothing may arrive while an acknowledgement is awaited. The
 /// system has sent the data again several times by then, on all but the
 /// slowest paths.
 const SILENT: Duration = Duration::from_secs(4);
+
+/// The longest pause before the system sends again, where it lets one be set.
+/// It still tries for a minute, which is as long as a silent connection is
+/// kept.
+const LONGEST_PAUSE: Duration = Duration::from_secs(6);
+
+/// A connection that went silent, as [`Entries::doubt`] takes it.
+#[derive(Default)]
+pub(super) struct Silent {
+    /// How long it has been silent.
+    pub(super) lasted: Duration,
+    /// The address of this machine it is from, if the system says.
+    pub(super) from: Option<IpAddr>,
+    pub(super) resends: Resends,
+}
+
+/// When the system last sent again what a connection's other end did not
+/// acknowledge, kept up to date while something is awaited.
+#[derive(Clone, Default)]
+pub(super) struct Resends(Arc<Mutex<Option<Resent>>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Resent {
+    /// How many times it has.
+    times: u64,
+    /// When the last time was seen.
+    pub(super) at: Instant,
+    /// How long after that the next one comes.
+    after: Duration,
+}
+
+impl Resent {
+    /// Returns when the system sends again next.
+    pub(super) fn next(&self) -> Instant {
+        self.at + self.after
+    }
+}
+
+impl Resends {
+    /// Returns the last time, or `None` where the system does not say.
+    pub(super) fn last(&self) -> Option<Resent> {
+        *crate::locked(&self.0)
+    }
+
+    pub(super) fn note(&self, told: Option<Resending>) {
+        let mut last = crate::locked(&self.0);
+        *last = told.map(|Resending { times, after, .. }| Resent {
+            times,
+            at: last
+                .filter(|last| last.times == times)
+                .map_or_else(Instant::now, |last| last.at),
+            after,
+        });
+    }
+}
 
 /// How a connection has changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,13 +261,16 @@ impl Silence {
         cx: &mut Context<'_>,
         stream: &TcpStream,
         counts: &Counts,
+        resends: &Resends,
     ) -> Option<Change> {
         self.poll_with(cx, || {
             let Connection {
                 awaiting,
                 round_trip,
+                resending,
                 ..
             } = connection(stream)?;
+            resends.note(resending);
             if let Some(round_trip) = round_trip {
                 counts.round_trip(round_trip);
             }

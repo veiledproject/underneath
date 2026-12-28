@@ -10,9 +10,10 @@ code, so that Underneath itself can forbid it: whether a folder's file
 system keeps its files in memory, the flags that keep opening a file from
 following a link or waiting, the identifier the system gives the
 machine, the index of a network interface, whether the other end of a
-TCP connection has yet to acknowledge something and how far away it is,
-and on Windows which accounts may open a named pipe and which account has
-connected to one.
+TCP connection has yet to acknowledge something, how far away it is and
+when the system sends again, a limit on how long the system waits to do
+that, and on Windows which accounts may open a named pipe and which
+account has connected to one.
 
 Every call treats both sides as untrusted. Its inputs are checked before the
 call, its answer is written only into fixed buffers of the crate's own, and its

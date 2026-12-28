@@ -1944,7 +1944,7 @@ async fn silent_relay(description: &Path) {
 /// Has the network carry nothing for a few seconds, without a word: a stream
 /// goes on after it, and new ones are served.
 async fn silent_network(description: &Path) {
-    const LASTS: Duration = Duration::from_secs(20);
+    const LASTS: Duration = Duration::from_secs(40);
     let (session, ways, _) = started_and_cut(description, |_| ()).await;
     let mut held = held_stream(&session).await;
     network::silence(description, &network::relays());
@@ -1966,7 +1966,7 @@ async fn silent_network(description: &Path) {
     );
     eprintln!("figure: every stream served in {took:?}");
     assert!(echoed, "the open stream ended");
-    assert!(took < LASTS + Duration::from_secs(15), "served in {took:?}");
+    assert!(took < LASTS + Duration::from_secs(5), "served in {took:?}");
     // The session looks every so often whether it is offline.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let told: Vec<(Duration, Event)> = {
@@ -2088,16 +2088,22 @@ async fn many(session: &Session) -> Duration {
             while said_at(&net, DESTINATION).await.is_err() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            began.elapsed()
         });
     }
+    let mut first = None;
     let all = async {
         while let Some(served) = streams.join_next().await {
-            served.expect("served");
+            first.get_or_insert(served.expect("served"));
         }
     };
     tokio::time::timeout(PATIENCE, all)
         .await
         .expect("every stream served");
+    eprintln!(
+        "figure: the first stream served after {:?}",
+        first.expect("one")
+    );
     began.elapsed()
 }
 

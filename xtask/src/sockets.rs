@@ -343,12 +343,14 @@ const ALLOWED: &[Allowed] = &[
             "libc::TCP_CONNECTION_INFO",
             "libc::socklen_t",
             "libc::getsockopt",
+            "libc::setsockopt",
             "libc::IPPROTO_TCP",
         ],
         why: "asks what file system a folder is on, reads the machine's hardware UUID, and \
               finds an interface's index in the list of interfaces on Apple's systems and \
               the BSDs, where it opens no socket, and asks what the system knows of a \
-              connection it is given; none reaches the network",
+              connection it is given, and limits how long it waits to send again there; none \
+              reaches the network",
     },
     Allowed {
         file: "src/state/identity.rs",

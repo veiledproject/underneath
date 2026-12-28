@@ -367,6 +367,12 @@ const RUNTIME_NAMED: &[(&str, &str, &str)] = &[
          by a provider that has nothing",
     ),
     (
+        "src/arti/around.rs",
+        "Runtime",
+        "is generic over the client's runtime, to give the client a configuration; it calls \
+         nothing of it",
+    ),
+    (
         "src/arti/runtime.rs",
         "PreferredRuntime",
         "holds the application's runtime for its tasks, timers and blocking threads, and \

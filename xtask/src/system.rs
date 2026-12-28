@@ -53,6 +53,7 @@ const REVIEWED: &[(&str, &[&str])] = &[
             "libc::TCP_CONNECTION_INFO",
             "libc::socklen_t",
             "libc::getsockopt",
+            "libc::setsockopt",
             "libc::IPPROTO_TCP",
             "windows_sys::Win32::Networking::WinSock::SIO_TCP_INFO",
             "windows_sys::Win32::Networking::WinSock::TCP_INFO_v0",
@@ -92,10 +93,11 @@ const REVIEWED: &[(&str, &[&str])] = &[
 /// from checked text, setting it and freeing it, the client's process id,
 /// opening and closing that process, this process's own pseudo-handle,
 /// and opening, reading and closing a process's token; and for a TCP
-/// connection, `getsockopt` or `WSAIoctl` and the read of what each filled.
+/// connection, `getsockopt` or `WSAIoctl` and the read of what each filled,
+/// and on Linux `setsockopt`.
 /// Every other file holds none.
 const UNSAFE_BLOCKS: &[(&str, usize)] = &[
-    (CALLS, 20),
+    (CALLS, 21),
     (INTERFACE, 0),
     (PIPE, 0),
     (TCP, 0),

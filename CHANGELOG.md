@@ -57,6 +57,11 @@ follows Underneath's pin, as the guide's Building section says.
   connection is kept for up to a minute, so open streams outlast a short
   outage. This also holds for bridges, except behind a transport's own
   program. It needs Linux, macOS, iOS or Windows.
+- After an outage of ten seconds or more, new streams are served within about a
+  second of the network's return. The relay can take as long as the outage
+  lasted to send again on an open connection, so new streams enter by another
+  relay for a minute, while the open ones have up to a minute to go on where
+  they are. With bridges, new streams wait for the connection instead.
 - `Event::Offline` is reported within about twenty seconds of the network
   going silent, and `Event::Online` within about a second of its return. They
   took up to forty and ten seconds, and a silent network was not noticed until

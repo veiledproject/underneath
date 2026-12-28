@@ -171,6 +171,8 @@ struct Shared<B: Build> {
     /// Woken when a circuit is there to be taken, or a caller that others
     /// wait for has gone.
     changed: Notify,
+    /// Woken when what is being built is to be abandoned.
+    abandoned: Notify,
 }
 
 struct State<C> {
@@ -288,6 +290,7 @@ impl<B: Build> Circuits<B> {
                 looked_after: false,
             }),
             changed: Notify::new(),
+            abandoned: Notify::new(),
         }))
     }
 
@@ -508,6 +511,17 @@ impl<B: Build> Circuits<B> {
         locked(&self.0.state).held.clear();
     }
 
+    /// Lets go of every circuit, the spares and those being built too. A caller
+    /// that waits for one of those has another built.
+    pub(super) fn leave_all(&self) {
+        {
+            let mut state = locked(&self.0.state);
+            state.held.clear();
+            state.spares.clear();
+        }
+        self.0.abandoned.notify_waiters();
+    }
+
     /// Returns what a caller does next, and notes that it seeks a circuit if
     /// it is the first to for `apart`.
     fn next(&self, apart: &Apart, ports: &[TargetPort], but: &[B::Circuit]) -> Next<B::Circuit> {
@@ -707,7 +721,8 @@ impl<B: Build> Circuits<B> {
     }
 
     /// Begins to build a circuit that allows `ports`, or the common ones if
-    /// there are none, as for a lookup, unless too many are being built. It becomes a spare, whether or not anyone still waits.
+    /// there are none, as for a lookup, unless too many are being built. It
+    /// becomes a spare, whether or not anyone still waits.
     fn build(
         &self,
         ports: Vec<TargetPort>,
@@ -724,7 +739,22 @@ impl<B: Build> Circuits<B> {
         Some(tokio::spawn(async move {
             let began = Instant::now();
             let long_lived = shared.build.is_long_lived(&ports);
-            let built = shared.build.build(ports).await;
+            let built = {
+                let mut abandoned = pin!(shared.abandoned.notified());
+                abandoned.as_mut().enable();
+                let mut building = pin!(shared.build.build(ports));
+                std::future::poll_fn(|cx| {
+                    if abandoned.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    building.as_mut().poll(cx).map(Some)
+                })
+                .await
+            };
+            // The caller finds that there is none, and has another built.
+            let Some(built) = built else {
+                return Ok(());
+            };
             let took = began.elapsed();
             shared.counts.circuit(built.is_ok().then_some(took));
             drop(shared);
@@ -1052,6 +1082,27 @@ mod tests {
 
     async fn settled() {
         tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+
+    /// Those that wait have others built at once, not after the ones they have
+    /// been waiting for.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_being_built_is_abandoned_with_the_rest() {
+        let hopeless = [(600_000, false); 3];
+        let (circuits, numbers) = circuits(&hopeless);
+        let waiting = tokio::spawn({
+            let circuits = Circuits(Arc::clone(&circuits.0));
+            async move { circuits.get(&apart("a"), web(), &[]).await }
+        });
+        settled().await;
+        assert!(!waiting.is_finished());
+        // The rest are as good as those that came to nothing.
+        numbers.begun.fetch_max(hopeless.len(), Ordering::SeqCst);
+        locked(&numbers.ports).resize(hopeless.len(), Vec::new());
+        let began = Instant::now();
+        circuits.leave_all();
+        assert!(waiting.await.unwrap().unwrap() >= hopeless.len());
+        assert_eq!(began.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

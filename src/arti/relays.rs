@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::built_in::Carried;
-use super::entries::{Enter, Entries, Turn};
+use super::entries::{Enter, Entries, GoRound, Turn};
 use super::silence::Link;
 use super::trial::{Progress, Watched};
 use crate::bridge::Stage;
@@ -163,6 +163,11 @@ impl Relays {
     /// Limits how many new relays are connected to from here on.
     pub(crate) fn limit(&self) {
         self.entries.limit();
+    }
+
+    /// Has `go_round` called when a relay is to be gone round, and later.
+    pub(super) fn go_round_by(&self, go_round: Box<dyn GoRound>) {
+        self.entries.go_round_by(go_round);
     }
 
     /// Waits until a stream may ask Arti for a circuit.

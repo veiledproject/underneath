@@ -198,7 +198,14 @@ impl Calls for Fuzzing {
             unacknowledged: self.wide() as u64,
             arrived: self.next(),
             round_trip: self.wide() as u64,
+            resent: self.next(),
+            resent_after: self.wide() as u64,
         }
+    }
+
+    fn limit_resending(&self, _socket: Handle, milliseconds: i32) -> i32 {
+        assert!((1000..=120_000).contains(&milliseconds));
+        self.status() as i32
     }
 }
 
@@ -405,7 +412,12 @@ fn a_system_that_fails_every_call_gives_nothing() {
                 unacknowledged: 1,
                 arrived: 7,
                 round_trip: 9,
+                resent: 1,
+                resent_after: 9,
             }
+        }
+        fn limit_resending(&self, _: Handle, _: i32) -> i32 {
+            -1
         }
     }
     assert_eq!(
@@ -417,6 +429,8 @@ fn a_system_that_fails_every_call_gives_nothing() {
     assert!(!crate::pipe::admit_only_with(&Failing, 4, &["S-1-5-18"]));
     assert_eq!(crate::pipe::sid_of(&Failing.own_user()), None);
     assert_eq!(crate::tcp::connection_with(&Failing, 3), None);
+    let second = std::time::Duration::from_secs(1);
+    assert!(!crate::tcp::limit_resending_with(&Failing, 3, second));
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
 }
@@ -542,6 +556,26 @@ fn a_connection_is_told_only_from_a_whole_answer() {
                 told.round_trip
                     .is_none_or(|taken| !taken.is_zero() && taken.as_secs() <= 300)
             );
+            assert!(
+                told.resending
+                    .is_none_or(|told| !told.after.is_zero() && told.after.as_secs() <= 300)
+            );
         }
     }
+}
+
+/// The stand-in checks each value that reaches the system.
+#[test]
+fn a_pause_is_limited_only_within_bounds() {
+    use std::time::Duration;
+    let system = Fuzzing::new(11);
+    for milliseconds in [0, 1, 999, 120_001, u64::from(u32::MAX), u64::MAX] {
+        let pause = Duration::from_millis(milliseconds);
+        assert!(!crate::tcp::limit_resending_with(&system, 3, pause));
+    }
+    let limited = |milliseconds| {
+        let pause = Duration::from_millis(milliseconds);
+        (0..ROUNDS).any(|_| crate::tcp::limit_resending_with(&system, 3, pause))
+    };
+    assert!(limited(1000) && limited(120_000));
 }

@@ -1675,8 +1675,20 @@ runs for a second, with nothing extra to call:
   | What answers | What happens |
   |--------------|--------------|
   | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute |
-  | This relay | The connection has as long to go on as it was silent, ten seconds at most, and is replaced if it does not |
+  | This relay, after less than ten seconds | The connection is kept until the system has sent again and three seconds more, or replaced at once if the system would not send within ten seconds. Where the system does not say when it sends, the connection has as long as it was silent |
+  | This relay, after an outage of ten seconds or more | New streams enter by a relay the client had no connection to, for a minute. The connection has up to a minute to go on, and the streams open on it with it |
+  | This relay, but this machine's address has changed | The connection is replaced, since nothing reaches it any more |
   | None | The network is gone: the connection is kept for up to a minute, and open streams go on if it comes back |
+
+  A connection is slow to go on after an outage because both ends wait longer
+  each time before they send again. Underneath limits that wait to six seconds
+  on this end, on Linux 6.15 and later, and cannot limit the relay's. Any relay
+  the client was connected to may be holding back so, without a sign of it, so
+  new streams go round all of those, up to five. The one entered by instead is
+  the next that the client prefers, and learns this machine's address as every
+  entry relay does. With bridges, there may be no
+  other way in, so new streams wait, and the connection is replaced if it does
+  not go on within about ten seconds.
 
   A session that has lost its connection so, and has nothing to open, tries
   the relays used before again every ten seconds, so that it can say when it

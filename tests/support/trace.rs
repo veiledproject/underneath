@@ -73,10 +73,13 @@ impl tracing::Subscriber for Printed {
                 let _ = write!(self.0, " {}={value:?}", field.name());
             }
         }
+        static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let began = BEGAN.get_or_init(std::time::Instant::now);
         let mut line = Line(String::new());
         event.record(&mut line);
         eprintln!(
-            "{} {}:{}",
+            "{:.3} {} {}:{}",
+            began.elapsed().as_secs_f64(),
             event.metadata().level(),
             event.metadata().target(),
             line.0
