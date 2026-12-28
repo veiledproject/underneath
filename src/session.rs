@@ -4794,7 +4794,8 @@ mod tests {
         // refuses.
         #[cfg(feature = "webtunnel")]
         {
-            let program = crate::bridge::Transport::new("/usr/bin/other", ["webtunnel"]).unwrap();
+            let program =
+                crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["webtunnel"]).unwrap();
             let config = Config::new("underneath-test-taken").transport(program);
             let session = Session::new(config).unwrap();
             let takes = |url: &str| {
@@ -5441,7 +5442,7 @@ mod tests {
         // A program's bridge is the program's to connect to, at the address
         // the client reaches the program at.
         let line = format!("other {}", plain.line());
-        let transport = crate::bridge::Transport::new("/usr/bin/other", ["other"]).unwrap();
+        let transport = crate::bridge::Transport::new(crate::bridge::A_PROGRAM, ["other"]).unwrap();
         let config = Config::new("underneath-test-only")
             .bridge(line.parse().unwrap())
             .transport(transport);
