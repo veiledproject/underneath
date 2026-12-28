@@ -904,9 +904,10 @@ const CALLING: &[Calling] = &[
     },
     Calling {
         file: "tests/lab.rs",
-        calls: &[(".accept", 0), (".peek", 0)],
-        why: "the crate's own listener on an onion address, and a peek on the crate's own \
-              stream through an exit, in the lab's scenarios",
+        calls: &[(".accept", 0), (".bind", 0), (".peek", 0)],
+        why: "the crate's own listener on an onion address, a peek on the crate's own \
+              stream through an exit, and the crate's socket for a relay, bound to the \
+              address the lab gives the client, in its scenarios",
     },
 ];
 

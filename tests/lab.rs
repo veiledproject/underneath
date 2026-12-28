@@ -18,6 +18,11 @@
 //! bridges may also connect to a port of the bridge where nothing listens. Each scenario keeps its
 //! state, and may leave nothing more.
 //!
+//! Every push runs the scenarios that show that nothing leaks and that each
+//! feature works. Those that go by the clock are in the modules `recovery` and
+//! `measure`, which run only when they are asked for, so that what a push waits
+//! for stays short.
+//!
 //! The scenarios need the lab's container, which `cargo xtask lab` builds
 //! before running them; they are ignored by default. One case the lab
 //! cannot cover is a network that requires a protocol the build lacks,
@@ -1000,7 +1005,9 @@ async fn run(name: &str, description: &Path) {
         "outage" => outage(description).await,
         "silent-relay" => silent_relay(description).await,
         "silent-network" => silent_network(description).await,
+        "moved" => moved(description).await,
         "far" => far(description).await,
+        "latency" => latency(description).await,
         "bad-exits" => bad_exits(description).await,
         other => panic!("no scenario {other}"),
     }
@@ -1941,6 +1948,39 @@ async fn silent_relay(description: &Path) {
     assert!(took < Duration::from_secs(25), "served in {took:?}");
 }
 
+/// Has the machine move to another address while a stream is open: new streams
+/// are served in seconds.
+async fn moved(description: &Path) {
+    network::move_to(description, 0);
+    let home = std::sync::Arc::new(std::sync::Mutex::new(network::HOMES[0]));
+    let at = std::sync::Arc::clone(&home);
+    let config = on_network(description)
+        .on_relay_socket(move |socket, _| socket.bind((*at.lock().expect("a home"), 0).into()));
+    let session = Session::new(config).expect("a session");
+    let mut held = held_stream(&session).await;
+    let echoing = async {
+        while echoes(&mut held).await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(3), echoing).await;
+    assert!(ended.is_err(), "the stream ended before the move");
+
+    network::move_to(description, 1);
+    *home.lock().expect("a home") = network::HOMES[1];
+    let began = Instant::now();
+    let (ended, took) = tokio::join!(
+        async {
+            let ended = tokio::time::timeout(PATIENCE, async { while echoes(&mut held).await {} });
+            ended.await.expect("the stream ended");
+            began.elapsed()
+        },
+        many(&session)
+    );
+    eprintln!("figure: a stream ended after {ended:?}, every new one served in {took:?}");
+    assert!(took < Duration::from_secs(5), "served in {took:?}");
+}
+
 /// Has the network carry nothing for a few seconds, without a word: a stream
 /// goes on after it, and new ones are served.
 async fn silent_network(description: &Path) {
@@ -2014,6 +2054,81 @@ async fn far(description: &Path) {
         "{round_trip:?}"
     );
     assert!(failed <= 2, "{failed} failed");
+}
+
+/// Measures how long a small exchange takes over long links: on a stream
+/// opened for it, with the data sent early or not, and beside a large transfer
+/// on the same path and on another.
+async fn latency(description: &Path) {
+    let (session, _, _) = started_and_cut(description, |_| ()).await;
+    network::slow(description, "delay 25ms 5ms rate 20mbit");
+    session.reconnect().await.expect("reconnected");
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let net = session.net().isolated("page");
+    let mut held = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+    let (mut confirmed, mut early) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        let began = Instant::now();
+        let mut stream = TcpStream::connect(&net, echo).await.expect("a stream");
+        exchange(&mut stream).await;
+        confirmed.push(began.elapsed());
+        let began = Instant::now();
+        let mut stream = TcpStream::connect_early(&net, echo).await.expect("one");
+        exchange(&mut stream).await;
+        early.push(began.elapsed());
+    }
+    let (confirmed, early) = (median(confirmed), median(early));
+    eprintln!("figure: a first answer after {confirmed:?}, and {early:?} with early data");
+
+    let alone = median(exchanges(&mut held).await);
+    let mut beside = Vec::new();
+    for key in ["page", "download"] {
+        let net = session.net().isolated(key);
+        let large = patiently(&session, "the echo", || TcpStream::connect(&net, echo)).await;
+        let (mut reader, mut writer) = large.into_split();
+        let writing = tokio::spawn(async move {
+            let data = vec![7; 16 * 1024];
+            while writer.write_all(&data).await.is_ok() {}
+        });
+        let reading = tokio::spawn(async move {
+            let mut data = vec![0; 16 * 1024];
+            while reader.read(&mut data).await.is_ok_and(|read| read > 0) {}
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        beside.push(median(exchanges(&mut held).await));
+        writing.abort();
+        reading.abort();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    eprintln!(
+        "figure: an exchange takes {alone:?} alone, {:?} beside a transfer on its path, {:?} \
+         beside one on another",
+        beside[0], beside[1]
+    );
+    assert!(early < confirmed);
+}
+
+/// Sends a byte and waits for it to come back.
+async fn exchange(stream: &mut TcpStream) {
+    stream.write_all(b"x").await.expect("sent");
+    stream.read_exact(&mut [0]).await.expect("an answer");
+}
+
+/// Returns how long each of a number of exchanges on `held` takes.
+async fn exchanges(held: &mut TcpStream) -> Vec<Duration> {
+    let mut took = Vec::new();
+    for _ in 0..20 {
+        let began = Instant::now();
+        exchange(held).await;
+        took.push(began.elapsed());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    took
+}
+
+fn median(mut took: Vec<Duration>) -> Duration {
+    took.sort_unstable();
+    took[took.len() / 2]
 }
 
 /// Opens isolated streams, each once, while some exit relays do not reach the
@@ -2477,45 +2592,69 @@ fn a_reconnect_replaces_the_connections_to_relays_it_can_reach_again() {
     proved("reconnect", &network::relays(), &keeping_its_state());
 }
 
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn a_client_whose_relays_fail_enters_by_few_others() {
-    proved("entry-relays", &network::relays(), &keeping_its_state());
-}
-
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn streams_go_on_soon_after_an_outage() {
-    proved("outage", &network::relays(), &keeping_its_state());
-}
-
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn isolated_streams_open_soon_over_long_links() {
-    proved("far", &network::relays(), &keeping_its_state());
-}
-
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn streams_go_round_exits_that_fail_them() {
-    proved("bad-exits", &network::relays(), &keeping_its_state());
-}
-
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn a_silent_relay_is_left_in_seconds() {
-    proved("silent-relay", &network::relays(), &keeping_its_state());
-}
-
-#[test]
-#[ignore = "needs the lab's container: cargo xtask lab"]
-fn an_open_stream_outlasts_a_silent_network() {
-    proved("silent-network", &network::relays(), &keeping_its_state());
-}
-
 #[cfg(feature = "proof-of-work")]
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn an_onion_service_that_asks_for_proof_of_work_is_reached() {
     proved("proof-of-work", &network::relays(), &keeping_its_state());
+}
+
+/// How soon streams go on when a relay or the network fails, by the clock.
+/// `cargo xtask lab recovery` runs these.
+mod recovery {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn a_client_whose_relays_fail_enters_by_few_others() {
+        proved("entry-relays", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn streams_go_on_soon_after_an_outage() {
+        proved("outage", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn streams_go_round_exits_that_fail_them() {
+        proved("bad-exits", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn a_silent_relay_is_left_in_seconds() {
+        proved("silent-relay", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn streams_go_on_soon_after_a_move_to_another_address() {
+        proved("moved", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn an_open_stream_outlasts_a_silent_network() {
+        proved("silent-network", &network::relays(), &keeping_its_state());
+    }
+}
+
+/// Figures to compare one version of the crate with another by.
+/// `cargo xtask lab measure` runs these.
+mod measure {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn isolated_streams_open_soon_over_long_links() {
+        proved("far", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn early_data_brings_the_first_answer_sooner() {
+        proved("latency", &network::relays(), &keeping_its_state());
+    }
 }

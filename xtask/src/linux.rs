@@ -307,8 +307,17 @@ fn mingw_image(workspace: &Path) -> &'static Image {
 /// its loopback interface, which needs the `NET_ADMIN` capability, and the
 /// trace needs `SYS_PTRACE`. The lab builds the crate with proof of work,
 /// which its onion services require.
-pub(crate) fn lab(workspace: &Path, only: Option<&str>) -> Result<(), String> {
-    names_a_scenario(workspace, "tests/lab.rs", only)?;
+///
+/// Each of `asked` is a suite or a part of a scenario's name; with none, the
+/// suite [`CORE`] runs.
+pub(crate) fn lab(workspace: &Path, asked: &[String]) -> Result<(), String> {
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let asked = if asked.is_empty() { vec![CORE] } else { asked };
+    for only in &asked {
+        if !is_suite(only) {
+            names_a_scenario(workspace, "tests/lab.rs", Some(only))?;
+        }
+    }
     prepare_image(workspace, &UNDERNEATH, "lab")?;
     let mut test = vec![
         "run".to_owned(),
@@ -344,8 +353,39 @@ pub(crate) fn lab(workspace: &Path, only: Option<&str>) -> Result<(), String> {
         ]
         .map(str::to_owned),
     );
-    test.extend(only.map(str::to_owned));
-    docker(&test)
+    for only in asked {
+        let mut test = test.clone();
+        test.extend(chosen(only));
+        docker(&test)?;
+    }
+    Ok(())
+}
+
+/// The lab's suite that every push runs: that nothing leaks and that each
+/// feature works.
+const CORE: &str = "core";
+
+/// Its other suites, each a module of `tests/lab.rs`, which run only when they
+/// are asked for.
+const OPTIONAL: [&str; 2] = ["recovery", "measure"];
+
+fn is_suite(name: &str) -> bool {
+    name == CORE || OPTIONAL.contains(&name)
+}
+
+/// Returns the arguments that have the test binary run `only`, a suite or a
+/// part of a name.
+fn chosen(only: &str) -> Vec<String> {
+    if only == CORE {
+        let skipped = OPTIONAL.iter();
+        skipped
+            .flat_map(|suite| ["--skip".to_owned(), format!("{suite}::")])
+            .collect()
+    } else if is_suite(only) {
+        vec![format!("{only}::")]
+    } else {
+        vec![only.to_owned()]
+    }
 }
 
 /// `cargo xtask linux`: every offline test of the workspace, with every
@@ -441,6 +481,8 @@ pub(crate) fn emulated(workspace: &Path, only: Option<&str>) -> Result<(), Strin
                 "underneath",
                 "--package",
                 "underneath-transports",
+                "--package",
+                "underneath-system",
                 "--features",
                 "underneath/static-sqlite",
                 "--locked",
@@ -692,10 +734,24 @@ fn docker(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EMULATION_GAPS, SMALL_BUILD, UNDERNEATH, inside_image_with, names_a_test, small_build,
-        traced_tests,
+        CORE, EMULATION_GAPS, OPTIONAL, SMALL_BUILD, UNDERNEATH, chosen, inside_image_with,
+        names_a_test, small_build, traced_tests,
     };
     use std::path::Path;
+
+    #[test]
+    fn the_optional_suites_are_modules_of_the_lab_and_core_leaves_them_out() {
+        let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/lab.rs");
+        let text = std::fs::read_to_string(lab).expect("the lab");
+        let core = chosen(CORE);
+        for suite in OPTIONAL {
+            assert!(text.contains(&format!("\nmod {suite} {{\n")), "{suite}");
+            assert_eq!(chosen(suite), [format!("{suite}::")]);
+            assert!(core.contains(&format!("{suite}::")));
+        }
+        assert_eq!(core.len(), 2 * OPTIONAL.len());
+        assert_eq!(chosen("exits"), ["exits"]);
+    }
 
     #[test]
     fn only_the_tests_that_trace_a_scenario_are_named() {

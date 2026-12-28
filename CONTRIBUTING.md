@@ -37,7 +37,7 @@ cargo xtask ci
 
 A change is ready when this passes. It runs, in order:
 
-1. `cargo fmt --check`;
+1. `cargo fmt --check`, and `arti-boundary`, below;
 2. clippy on every target, with every warning denied, for the test
    profile and for the release profile;
 3. the tests of the workspace;
@@ -48,7 +48,7 @@ A change is ready when this passes. It runs, in order:
 6. clippy with the optional features, and the library's tests and
    `tests/host_runtime.rs` with them;
 7. clippy for Windows, if its target is installed;
-8. `arti-boundary` and `standalone`, below;
+8. `standalone`, below;
 9. a check that the programs in `checks/standalone` and the examples
    name no tokio, and that the programs do not depend on it;
 10. a check that the mirror below was reviewed against the tokio in
@@ -67,6 +67,7 @@ installed, and it fetches the advisory database.
 
 | Command | What it does | Needs |
 |---------|--------------|-------|
+| `cargo xtask quick [name]` | Checks a change while it is being written: `arti-boundary`, formatting, clippy and the unit tests of every crate, and prints only what fails. With a name, it runs only the unit tests whose paths contain it, such as `arti::silence`. | |
 | `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. `cargo xtask ci platform` runs only what can differ from one system to another: clippy, the documentation, the tests, with and without the optional features, and the interface catalogue; `cargo xtask ci shared` runs the rest, whose result is the same on every system. It does not run `mingw`, `linux`, `musl`, `emulated`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
 | `cargo xtask arti-boundary` | Checks every Rust file in the workspace, under any `cfg`: Arti is used only in the crate's private `arti` module, which exposes none of Arti's items through a re-export or a type alias, and names Arti's runtime traits and types only in the listed files; every function outside it that returns `impl` or `dyn` is listed; sockets are opened only in the `direct` module, and named elsewhere only as the reviewed list in `xtask/src/sockets.rs` allows; no socket is created from another socket or from its file descriptor by a trait conversion outside that module; every call to a banned name outside it is on the reviewed list, by file, spelling and count; programs are run only from the reviewed files; the environment is read, by the crate and its companion crates, only as the reviewed list in `xtask/src/environment.rs` allows, and never for a proxy, resolver or key-log variable; the lint against direct connections is silenced nowhere else, but on the module that holds tokio's or the standard library's side of a comparison test, and weakened by no manifest, cargo configuration, flag or macro; there is no other clippy configuration, and `clippy.toml` contains exactly the bans listed in `xtask/src/arti_boundary.rs`; `#![forbid(unsafe_code)]` is in the crate root; `underneath-system`, the one crate that may use unsafe code, names the system's declarations only as the reviewed list in `xtask/src/system.rs` allows, by file and full path, holds exactly the reviewed number of `unsafe` blocks and nothing else unsafe, writes no declaration of its own, inline assembly or unchecked operation, and keeps unsafe code denied with the lints that ask each block for a `SAFETY` comment and one operation; no code is under a `cfg` of clippy, rustfmt, miri, `debug_assertions` or `overflow_checks`; there is no `#[path]` except a test's path to its own support folder, and no `include!`; no socket crate is a direct dependency, none is renamed, and nothing is patched or replaced. | |
 | `cargo xtask standalone` | Checks that the crate stands on its own: no document or comment presents it as a version of another library; its manifest takes nothing from the workspace, by path or from a repository, except its companion crates `underneath-macros`, `underneath-system` and `underneath-transports`, which it must take by their paths and at exactly its own version, and requires exactly the release of each Arti crate that the lock file holds; each companion crate's manifest takes nothing from the workspace at all; the parts of arti-client that the crate copies or relies on are unchanged in the arti-client being built, by a digest of each (a change to the crate's own copy is for review, not for this check); its build without optional features contains no copyleft crate except the one listed, `option-ext`; and the four container images, of `container/`, `xtask/mingw/`, `xtask/musl/` and `xtask/emulated/`, name the Rust release the repository is built with, pinned by a digest in the right form (the image itself is not fetched to compare). | |
@@ -76,22 +77,38 @@ installed, and it fetches the advisory database.
 | `cargo xtask mingw` | Lints and builds the workspace for Windows with MinGW-w64 in a container, and runs the tests under Wine where Docker runs on x86_64 itself. Where Docker emulates x86_64, as under Rosetta, the tests are built but not run, because Rosetta cannot run the threads Wine starts; elsewhere they are built only. Wine is not Windows: the Windows job on GitHub is the real check. | Docker |
 | `cargo xtask proof [name]` | Traces the crate's network activity through the live Tor network, in its container, and fails on anything that leaves outside Tor, on anything it cannot parse, and on anything a run leaves behind. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker, the network |
 | `cargo xtask musl` | Runs every offline test of the workspace, with every feature and SQLite compiled in, on Linux with musl in an Alpine container with no network, on the machine's own architecture. | Docker |
-| `cargo xtask emulated [target]` | Builds the tests of the crate and of `underneath-transports`, with SQLite compiled in, for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. It skips the tests listed in `xtask/src/linux.rs`, each by its full path and for a gap of QEMU's user mode, and a unit test of xtask fails when one of them no longer names a test. s390x is big-endian. Emulation is several times slower; GitHub runs it on every push and pull request, and once a week. | Docker |
+| `cargo xtask emulated [target]` | Builds the tests of the crate, of `underneath-transports` and of `underneath-system`, with SQLite compiled in, for Linux on armv7, ppc64le and s390x with Debian's cross compilers, and runs them under QEMU inside a container with no network, so the machine needs no emulator of its own; with a target, only that one. It skips the tests listed in `xtask/src/linux.rs`, each by its full path and for a gap of QEMU's user mode, and a unit test of xtask fails when one of them no longer names a test. s390x is big-endian. Emulation is several times slower; GitHub runs it on every push to `main`, and once a week. | Docker |
 | `cargo xtask linux` | Runs every offline test of the workspace, with every feature but `static-sqlite`, on Linux in the crate's container, which has no network access, so what is Linux's own (abstract Unix names, Multipath TCP, binding to a device) runs on any machine. | Docker |
 | `cargo xtask package [--keep <folder>]` | Packages the four crates in one call, as `cargo publish` does, unpacks them in a temporary folder, and runs the unpacked crate's unit tests, documentation examples and documentation build against the unpacked companions, then a small program that depends on it. A file the package leaves out, or a dependency Cargo rewrites as it packages, fails here rather than on crates.io. With `--keep`, it puts the `.crate` files and their `SHA256SUMS` in the folder. | |
 | `cargo xtask package-match <folder>` | Packages the crates again and fails unless each is byte for byte the `.crate` file in the folder that its `SHA256SUMS` lists: the same commit, lock file and toolchain give the same bytes. The release runs it before publishing. | |
 | `cargo xtask release-check <tag>` | Fails unless the tag can be released: `v` and the crate's version, `underneath-macros`, `underneath-system` and `underneath-transports` at the same version and each required at exactly it, no manifest keeping its crate from being published, and a changelog entry for the version with its date. | |
 | `cargo xtask release-notes <version>` | Prints the changelog's entry for the version, for the release's notes. | |
-| `cargo xtask lab [name]` | Runs the crate on a private Tor network of C Tor in its container, which has no network access, and traces each scenario as the proof does: a stream through an exit, a name looked up by the exit, the exit options keeping the exits they promise and a stream through an exit shut down, ended, peeked at and split, a kept state started from, discarded once shown broken and left alone when unread, a bridge alone, obfs4 with the transport built in and no program started, obfs4 with obfs4proxy as the only program started, webtunnel with the transport built in, by its web server's address with no lookup, by its name, the only one the system is asked for, and by where it was found before, once the system looks no name up, meek with the transport built in, bridges fetched on demand, once every other way has failed and through meek, a bridge behind dnstt, one through snowflake's own client and a volunteer, bridges tried with and without a program that fail at the stage where each is wrong, onion services with their defences and proof of work and listened on again once their listener is gone, an address whose clients are replaced while a client holds a stream open, one kept from being published and published again, a session that reconnects to its relays, one whose relays fail, one whose network is gone for a while, one whose relay goes silent and one whose network does, with how few relays each goes to and how soon its streams go on, isolated streams over long links that lose packets and through exits that fail them, data sent early on a stream, clients told apart by their circuits, names looked up by a resolver of the application's, and sessions that fall back from a bridge to the relays, rule the relays out, and change their way while they run, when told to and by themselves. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker |
+| `cargo xtask lab [suite or name]...` | Runs the crate on a private Tor network of C Tor in its container, which has no network access, and traces each scenario as the proof does: a stream through an exit, a name looked up by the exit, the exit options keeping the exits they promise and a stream through an exit shut down, ended, peeked at and split, a kept state started from, discarded once shown broken and left alone when unread, a bridge alone, obfs4 with the transport built in and no program started, obfs4 with obfs4proxy as the only program started, webtunnel with the transport built in, by its web server's address with no lookup, by its name, the only one the system is asked for, and by where it was found before, once the system looks no name up, meek with the transport built in, bridges fetched on demand, once every other way has failed and through meek, a bridge behind dnstt, one through snowflake's own client and a volunteer, bridges tried with and without a program that fail at the stage where each is wrong, onion services with their defences and proof of work and listened on again once their listener is gone, an address whose clients are replaced while a client holds a stream open, one kept from being published and published again, a session that reconnects to its relays, one whose relays fail, one whose network is gone for a while, one whose relay goes silent and one whose network does, with how few relays each goes to and how soon its streams go on, isolated streams over long links that lose packets and through exits that fail them, data sent early on a stream, clients told apart by their circuits, names looked up by a resolver of the application's, and sessions that fall back from a bridge to the relays, rule the relays out, and change their way while they run, when told to and by themselves. With nothing named it runs the suite `core`; "The lab's suites" below lists them. With a name, it runs only the scenarios whose names contain it, and fails if none does. | Docker |
 
-Run `cargo xtask proof` and `cargo xtask lab` after any change to how the
-crate connects, listens or resolves, and after any change to the
-dependencies.
+While you work, `cargo xtask quick` and the one scenario your change
+concerns are enough: `cargo xtask lab silent_relay`. Before you open a pull
+request that changes how the crate connects, listens or resolves, or its
+dependencies, run `cargo xtask proof` and `cargo xtask lab` once.
 
 With `UNDERNEATH_PROOF_TRACE` or `UNDERNEATH_LAB_TRACE` set, a scenario
 of the proof or the lab prints the Tor client's log, from the debug
 level up, and a failing scenario shows it:
 `UNDERNEATH_LAB_TRACE=1 cargo xtask lab exits`.
+
+**The lab's suites.** A push and a release wait for `core` alone, so it
+stays short:
+
+| Suite | Holds | Runs |
+|-------|-------|------|
+| `core` | That nothing leaks and that each feature works | On every push and pull request, once, on Linux |
+| `recovery` | How soon streams go on after a relay or the network fails | Weekly and by hand on GitHub; run it after a change to how the crate builds circuits, chooses relays or watches connections |
+| `measure` | Figures to compare one version with another by | By hand only |
+
+Put a new scenario in `core` only if it shows a promise of the crate that
+no faster test can show. One that goes by the clock belongs in `recovery`
+or `measure`, which are modules of `tests/lab.rs`. The lab is not run on
+each platform: what differs between systems is tested by
+`cargo xtask ci platform`.
 
 **Containers.** `proof`, `lab`, `linux`, `mingw`, `musl` and `emulated`
 mount the checkout read-only at `/src`, so nothing a container runs,
@@ -144,10 +161,17 @@ rather than taken as `-latest`; `cargo xtask ci shared` once, on Linux;
 lab; `cargo xtask emulated` for each of its targets; and
 `cargo xtask package --keep`, which packages the four crates as
 `cargo publish` does, rehearses them, and keeps the `.crate` files and
-their SHA-256 as the run's artifact `crates`. `ci.yml` runs it on every
-push to a branch, every pull request and once a week, and on demand from
-the Actions tab; the release runs it only when `main` has no tested run
-of the tagged commit. The dependencies' builds are cached by the lock
+their SHA-256 as the run's artifact `crates`. What runs depends on the
+event:
+
+| Event | Runs |
+|-------|------|
+| A pull request, or a push to a branch | `ci platform` on `linux-x64-gnu`, `darwin-arm64` and `win32-x64-msvc`, `ci shared`, and the lab's suite `core` |
+| A push to `main` | Every job, with the lab's suite `core` |
+| Once a week, and on demand from the Actions tab | Every job, with the lab's suites `core` and `recovery` |
+| A release | Nothing again, if `main` has a tested run of the tagged commit; otherwise what a push to `main` runs |
+
+The dependencies' builds are cached by the lock
 file and the toolchain, and only runs on `main` save, so a branch or pull
 request reads the cache and never evicts it; a release reads none. The
 container checks keep their downloads and builds in the folder that

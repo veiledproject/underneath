@@ -482,6 +482,12 @@ pub(crate) fn relays() -> HashSet<SocketAddr> {
 const SILENT: &str = "silent";
 const DONE: &str = "silenced";
 
+/// The addresses a client that binds one may have, one at a time.
+pub(crate) const HOMES: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(198, 18, 200, 1),
+    Ipv4Addr::new(198, 18, 200, 2),
+];
+
 /// Drops every packet between a client and the addresses in the file named
 /// first, once it is there, and no others; then moves it to the second name.
 ///
@@ -496,6 +502,11 @@ while sleep 0.1; do
     read -r first others <"$1"
     if [ "$first" = all ]; then
         tc qdisc add dev lo root netem limit 100000 $others || exit 1
+    elif [ "$first" = at ]; then
+        for home in $others; do
+            ip address del "$home/32" dev lo 2>/dev/null
+        done
+        ip address add "${others%% *}/32" dev lo || exit 1
     elif [ -n "$first" ]; then
         tc qdisc add dev lo root handle 1: prio \
             priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
@@ -536,6 +547,13 @@ pub(crate) fn keep_apart(description: &Path, relays: &[SocketAddr]) {
 /// Has it treat every packet as `netem` says, in the words of tc-netem(8).
 pub(crate) fn slow(description: &Path, netem: &str) {
     shape(description, &format!("all {netem}\n"));
+}
+
+/// Has the machine lose the address of [`HOMES`] it has, if any, and gives it
+/// the one numbered `number`, as when it moves to another network.
+pub(crate) fn move_to(description: &Path, number: usize) {
+    let (home, other) = (HOMES[number], HOMES[1 - number]);
+    shape(description, &format!("at {home} {other}\n"));
 }
 
 fn shape(description: &Path, lines: &str) {

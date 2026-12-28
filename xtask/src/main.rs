@@ -24,6 +24,9 @@ const USAGE: &str = "\
 Usage: cargo xtask <task>
 
 Tasks:
+  quick [name]    Check a change while it is being written: the boundaries of
+                  arti-boundary, formatting, clippy and the unit tests, printing only what fails; with a name, only the unit
+                  tests whose paths hold it
   ci [part]       Run every check a change must pass: formatting, clippy for the
                   profile that is tested and the one that ships, the tests, with
                   and without the optional features, a build with the oldest
@@ -109,7 +112,8 @@ Tasks:
                   SQLite built in, on Linux with musl in Alpine, on the machine's own
                   architecture (needs Docker; no network once its image is built)
   emulated [target]
-                  Build the tests of the crate and of underneath-transports for
+                  Build the tests of the crate, underneath-transports and
+                  underneath-system for
                   Linux on armv7, ppc64le and s390x with Debian's cross compilers,
                   and run them under QEMU in a container, so the machine needs no
                   emulator; with a target, only that one (needs Docker; no network
@@ -117,10 +121,13 @@ Tasks:
   proof [name]    Trace the crate's network through the live Tor network, and fail on
                   any leak outside Tor (needs Docker and the network); with a name,
                   only the scenarios whose names hold it
-  lab [name]      Run the crate on a private Tor network of its own, in its container:
-                  bridges and how they are found, obfs4, webtunnel, meek, onion services
-                  with their defences and proof of work, each traced for leaks (needs Docker; no network once
-                  its image is built); with a name, only the scenarios whose names hold it
+  lab [suite|name]...
+                  Run the crate on a private Tor network of its own, in its container,
+                  each scenario traced for leaks (needs Docker; no network once its
+                  image is built). The suites: core, which runs when none is named and
+                  on every push; recovery, how soon streams go on after a failure; and
+                  measure, figures to compare versions by. With a name, only the
+                  scenarios whose names hold it
 ";
 
 enum Step {
@@ -151,6 +158,7 @@ enum Scope {
 /// The checks that `cargo xtask ci` runs, in order, each with its scope.
 const CI_STEPS: &[(Scope, Step)] = &[
     (Scope::Shared, Step::Cargo(&["fmt", "--all", "--check"])),
+    (Scope::Shared, Step::ArtiBoundary),
     (
         Scope::Platform,
         Step::Cargo(&[
@@ -257,7 +265,6 @@ const CI_STEPS: &[(Scope, Step)] = &[
         ]),
     ),
     (Scope::Shared, Step::Windows),
-    (Scope::Shared, Step::ArtiBoundary),
     (Scope::Shared, Step::Standalone),
     (Scope::Shared, Step::NoTokio),
     (Scope::Shared, Step::MirrorReviewed),
@@ -271,6 +278,7 @@ const CI_STEPS: &[(Scope, Step)] = &[
 
 fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
+        Some("quick") => quick(std::env::args().nth(2).as_deref()),
         Some("ci") => ci(std::env::args().nth(2).as_deref()),
         Some("network-audit") => network_audit::run(
             &workspace(),
@@ -285,7 +293,7 @@ fn main() -> ExitCode {
             std::env::args().nth(3).as_deref(),
         ),
         Some("mingw") => linux::mingw(&workspace()),
-        Some("lab") => linux::lab(&workspace(), std::env::args().nth(2).as_deref()),
+        Some("lab") => linux::lab(&workspace(), &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("linux") => linux::linux_tests(&workspace()),
         Some("musl") => linux::musl(&workspace()),
         Some("emulated") => linux::emulated(&workspace(), std::env::args().nth(2).as_deref()),
@@ -551,6 +559,55 @@ fn oldest_rust_builds(workspace: &Path) -> Result<(), String> {
         .args(sqlite_where_none_is_installed())
         .current_dir(workspace)
         .env("CARGO_TARGET_DIR", &target))
+}
+
+/// `cargo xtask quick`: what to run while writing a change. It prints nothing
+/// of a step that passes but the counts of its tests.
+fn quick(name: Option<&str>) -> Result<(), String> {
+    const FEATURES: &str = "underneath/private-network,underneath/proof-of-work";
+    let mut tests = vec!["test", "--quiet", "--workspace", "--lib", "--bins"];
+    tests.extend(["--locked", "--features", FEATURES]);
+    tests.extend(name);
+    let clippy = [
+        "clippy",
+        "--quiet",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--features",
+        FEATURES,
+        "--",
+        "--deny",
+        "warnings",
+    ];
+    // Quick to run, and slow to learn from `ci`.
+    arti_boundary::run(&workspace())?;
+    for step in [&["fmt", "--check"][..], &clippy, &tests] {
+        let output = cargo()
+            .args(step)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cargo {}: {error}", step[0]))?;
+        let said = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            println!("{said}{}", String::from_utf8_lossy(&output.stderr));
+            return Err(format!("cargo {} failed", step[0]));
+        }
+        let passed = said.lines().filter_map(passed).sum::<usize>();
+        if step[0] == "test" && passed == 0 {
+            return Err("no unit test has that name".to_owned());
+        }
+        if step[0] == "test" {
+            println!("{passed} unit tests passed");
+        }
+    }
+    Ok(())
+}
+
+/// Returns how many tests passed, by the line in which a test binary says so.
+fn passed(line: &str) -> Option<usize> {
+    let counts = line.strip_prefix("test result: ok. ")?;
+    counts.split(' ').next()?.parse().ok()
 }
 
 /// `cargo xtask ci [platform|shared]`: the steps of `scope`, or all of
