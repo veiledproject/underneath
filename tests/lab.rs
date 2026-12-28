@@ -1065,6 +1065,12 @@ async fn onion(description: &Path, defences: Defences) {
     .await;
     assert_eq!(answer, "again\n");
     served.abort();
+    // They are counted apart from streams through an exit relay.
+    let metrics = session.metrics();
+    assert!(metrics.onion_streams_opened >= 2, "{metrics:?}");
+    assert!(metrics.onion_stream_open_time.is_some(), "{metrics:?}");
+    assert_eq!(metrics.streams_opened, 0, "{metrics:?}");
+    assert_eq!(metrics.stream_open_time, None, "{metrics:?}");
 }
 
 /// Listens on an onion address that reports its clients' circuits, and

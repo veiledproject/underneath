@@ -20,8 +20,8 @@ follows Underneath's pin, as the guide's Building section says.
 
 - `Session::metrics` says how a session's connections fare, for an application
   that shows it: a `Metrics` with a `Condition`, the paths ready and built, how
-  long paths and connections take, how far away the first relay is, and the
-  bytes moved. Nothing is sent to measure, and no figure names a server or a
+  long paths and connections take, those to onion services apart from the
+  others, how far away the first relay is, and the bytes moved. Nothing is sent to measure, and no figure names a server or a
   relay. The guide's new section "Metrics" describes each.
 
 ### Changed

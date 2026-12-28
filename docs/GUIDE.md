@@ -1753,9 +1753,12 @@ if let Some(round_trip) = metrics.relay_round_trip {
 | `circuits_building` | Paths being built | Now |
 | `circuits_built`, `circuits_failed` | Paths that were built, and that could not be | Total |
 | `circuit_build_time` | How long a path takes to build | Median of the last 32 |
-| `streams_opened`, `streams_failed` | Connections through Tor that opened, and that failed to, onion services included. Not lookups, nor a call the application stopped waiting for | Total |
+| `streams_opened`, `streams_failed` | Connections through an exit relay that opened, and that failed to. Not lookups, nor a call the application stopped waiting for | Total |
 | `streams_retried` | How often another exit relay was tried, for a connection or a lookup | Total |
 | `stream_open_time` | How long a connection takes to open, from the call to the answer. Not one opened early | Median of the last 32 |
+| `onion_streams_opened`, `onion_streams_failed` | The same of connections to onion services | Total |
+| `onion_streams_retried` | How often an onion service was asked again, having not answered for twenty seconds | Total |
+| `onion_stream_open_time` | How long a connection to an onion service takes to open, mostly longer than another | Median of the last 32 |
 | `bytes_received`, `bytes_sent` | What came from relays and went to them, with all that Tor itself sends | Total |
 
 A total counts from the start of the session and never falls, also when the Tor
@@ -1763,7 +1766,8 @@ client is started again: for a rate, take the difference of two readings. A
 time is `None` until there is something to go by. `relay_round_trip` is also
 `None` while no relay is connected, and stays `None` where the system does not say, as on Android and the BSDs, and behind a
 transport's own program. The circuit figures are of paths to exit relays, not
-of those to onion services.
+of those to onion services: an application that uses onion services alone sees
+next to none.
 
 | `Condition` | What it means |
 |---|---|

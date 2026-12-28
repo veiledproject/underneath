@@ -100,7 +100,8 @@ impl Attempts {
 
 /// Connects with `open`, which is given the number of the attempt, and
 /// again beside it each time [`UNANSWERED`] passes, up to [`ATTEMPTS`]
-/// attempts. Returns the first connection made.
+/// attempts. Returns the first connection made, and calls `asked_again` as
+/// each further attempt begins.
 ///
 /// Fails when the first of its attempts does. An attempt made beside it
 /// that fails is let go, so this never fails sooner than one attempt would.
@@ -108,6 +109,7 @@ pub(super) async fn answered<T, E, F>(
     attempts: &Mutex<Attempts>,
     toward: &(String, HsId),
     open: impl Fn(u32) -> F,
+    asked_again: impl Fn(),
 ) -> Result<T, E>
 where
     F: Future<Output = Result<T, E>>,
@@ -131,6 +133,7 @@ where
         if running.iter().all(|(other, _)| *other != number) {
             running.push((number, Box::pin(open(number))));
             made += 1;
+            asked_again();
         }
     }
 }
@@ -173,14 +176,14 @@ mod tests {
         attempt: impl Fn(u32) -> (u64, Result<u32, u32>),
     ) -> (Result<u32, u32>, u64) {
         let began = Instant::now();
-        let result = answered(attempts, &toward("key"), |number| {
+        let open = |number| {
             let (seconds, result) = attempt(number);
             async move {
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
                 result
             }
-        })
-        .await;
+        };
+        let result = answered(attempts, &toward("key"), open, || {}).await;
         (result, began.elapsed().as_secs())
     }
 
@@ -237,6 +240,20 @@ mod tests {
         };
         assert_eq!(connected(&attempts, never).await, (Err(0), 490));
         assert_eq!(*locked(&made), [0, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_attempt_but_the_first_is_told() {
+        let (attempts, told) = (Mutex::default(), std::cell::Cell::new(0));
+        let open = |number: u32| async move {
+            // The third answers.
+            let seconds = if number == 2 { 1 } else { 490 };
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            Ok::<_, ()>(number)
+        };
+        let tell = || told.set(told.get() + 1);
+        let answer = answered(&attempts, &toward("key"), open, tell).await;
+        assert_eq!((answer, told.get()), (Ok(2), 2));
     }
 
     #[tokio::test(start_paused = true)]

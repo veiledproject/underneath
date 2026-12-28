@@ -57,20 +57,32 @@ pub struct Metrics {
     /// How long a circuit to an exit relay takes to build: the median of the
     /// last ones. `None` before there was one.
     pub circuit_build_time: Option<Duration>,
-    /// How many connections through Tor were opened, to onion services too.
-    /// One from [`TcpStream::connect_early`](crate::net::TcpStream::connect_early)
+    /// How many connections through an exit relay were opened. One from
+    /// [`TcpStream::connect_early`](crate::net::TcpStream::connect_early)
     /// counts once it is returned, whatever becomes of it. Lookups are not
     /// counted.
     pub streams_opened: u64,
-    /// How many connections through Tor failed to open, without those the
-    /// application stopped waiting for.
+    /// How many connections through an exit relay failed to open, without those
+    /// the application stopped waiting for.
     pub streams_failed: u64,
     /// How many times a connection or a lookup was tried again through another
     /// exit relay, because one failed it or did not answer.
     pub streams_retried: u64,
-    /// How long a connection through Tor takes to open: the median of the last
-    /// ones, without those opened early. `None` before there was one.
+    /// How long a connection through an exit relay takes to open: the median of
+    /// the last ones, without those opened early. `None` before there was one.
     pub stream_open_time: Option<Duration>,
+    /// How many connections to onion services were opened.
+    pub onion_streams_opened: u64,
+    /// How many connections to onion services failed to open, without those the
+    /// application stopped waiting for.
+    pub onion_streams_failed: u64,
+    /// How many times an onion service was asked again beside the first
+    /// attempt, because it had not answered.
+    pub onion_streams_retried: u64,
+    /// How long a connection to an onion service takes to open: the median of
+    /// the last ones. It is mostly longer than through an exit relay. `None`
+    /// before there was one.
+    pub onion_stream_open_time: Option<Duration>,
     /// How many bytes came from relays, all that Tor itself sends included.
     pub bytes_received: u64,
     /// How many bytes went to relays, all that Tor itself sends included.
@@ -125,20 +137,38 @@ impl Times {
     }
 }
 
+/// How a stream is counted, by where it leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    /// Through an exit relay, and whether it is returned before it is
+    /// confirmed.
+    Exit { early: bool },
+    /// To an onion service.
+    Onion,
+}
+
+/// The streams of one kind.
+#[derive(Debug, Default)]
+struct Streams {
+    opened: AtomicU64,
+    failed: AtomicU64,
+    retried: AtomicU64,
+    opening: Mutex<Times>,
+}
+
 /// What a session counts over all its clients.
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
     circuits_built: AtomicU64,
     circuits_failed: AtomicU64,
-    streams_opened: AtomicU64,
-    streams_failed: AtomicU64,
-    streams_retried: AtomicU64,
+    /// Apart, since an onion service takes several times as long to reach.
+    exits: Streams,
+    onions: Streams,
     received: AtomicU64,
     sent: AtomicU64,
     /// In microseconds; zero before it is known.
     round_trip: AtomicU64,
     building: Mutex<Times>,
-    opening: Mutex<Times>,
 }
 
 /// What a client has at one moment.
@@ -171,14 +201,20 @@ impl Counts {
         locked(&self.building).median()
     }
 
-    /// Returns how long the last streams took to open, mostly.
+    /// Returns how long the last streams through an exit relay took to open,
+    /// mostly.
     pub(crate) fn open_time(&self) -> Option<Duration> {
-        locked(&self.opening).median()
+        locked(&self.exits.opening).median()
     }
 
     /// Notes that a stream or a lookup is tried on another circuit.
     pub(crate) fn retried(&self) {
-        add(&self.streams_retried, 1);
+        add(&self.exits.retried, 1);
+    }
+
+    /// Notes that an onion service is asked again beside the first attempt.
+    pub(crate) fn asked_again(&self) {
+        add(&self.onions.retried, 1);
     }
 
     pub(crate) fn received(&self, bytes: usize) {
@@ -195,21 +231,25 @@ impl Counts {
         self.round_trip.store(micros, Ordering::Relaxed);
     }
 
-    /// Counts the stream that `opening` opens, and its time unless it is
-    /// `early`. One that its caller gives up on is not counted.
+    /// Counts the stream that `opening` opens as its `kind`, and its time
+    /// unless it is early. One that its caller gives up on is not counted.
     pub(crate) async fn stream<T, E>(
         &self,
-        early: bool,
+        kind: StreamKind,
         opening: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
+        let streams = match kind {
+            StreamKind::Exit { .. } => &self.exits,
+            StreamKind::Onion => &self.onions,
+        };
         let began = tokio::time::Instant::now();
         let opened = opening.await;
         if opened.is_err() {
-            add(&self.streams_failed, 1);
+            add(&streams.failed, 1);
         } else {
-            add(&self.streams_opened, 1);
-            if !early {
-                locked(&self.opening).add(began.elapsed());
+            add(&streams.opened, 1);
+            if kind != (StreamKind::Exit { early: true }) {
+                locked(&streams.opening).add(began.elapsed());
             }
         }
         opened
@@ -230,10 +270,14 @@ impl Counts {
             circuits_built: count(&self.circuits_built),
             circuits_failed: count(&self.circuits_failed),
             circuit_build_time: self.build_time(),
-            streams_opened: count(&self.streams_opened),
-            streams_failed: count(&self.streams_failed),
-            streams_retried: count(&self.streams_retried),
+            streams_opened: count(&self.exits.opened),
+            streams_failed: count(&self.exits.failed),
+            streams_retried: count(&self.exits.retried),
             stream_open_time: self.open_time(),
+            onion_streams_opened: count(&self.onions.opened),
+            onion_streams_failed: count(&self.onions.failed),
+            onion_streams_retried: count(&self.onions.retried),
+            onion_stream_open_time: locked(&self.onions.opening).median(),
             bytes_received: count(&self.received),
             bytes_sent: count(&self.sent),
         }
@@ -244,6 +288,34 @@ impl Counts {
 mod tests {
     use super::*;
 
+    const EXIT: StreamKind = StreamKind::Exit { early: false };
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_to_onion_services_are_counted_apart() {
+        let counts = Counts::default();
+        for (kind, seconds) in [(EXIT, 1), (StreamKind::Onion, 9), (StreamKind::Onion, 9)] {
+            let opening = async {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok::<_, ()>(())
+            };
+            counts.stream(kind, opening).await.unwrap();
+        }
+        counts
+            .stream(StreamKind::Onion, async { Err::<(), _>(()) })
+            .await
+            .unwrap_err();
+        counts.asked_again();
+        let metrics = counts.read(Condition::Online, Holding::default());
+        assert_eq!((metrics.streams_opened, metrics.streams_failed), (1, 0));
+        assert_eq!(metrics.streams_retried, 0);
+        assert_eq!(metrics.stream_open_time, Some(Duration::from_secs(1)));
+        assert_eq!(counts.open_time(), Some(Duration::from_secs(1)));
+        assert_eq!(metrics.onion_streams_opened, 2);
+        assert_eq!(metrics.onion_streams_failed, 1);
+        assert_eq!(metrics.onion_streams_retried, 1);
+        assert_eq!(metrics.onion_stream_open_time, Some(Duration::from_secs(9)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn streams_are_counted_and_timed_unless_early() {
         let counts = Counts::default();
@@ -252,17 +324,17 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
                 Ok::<_, ()>(())
             };
-            counts.stream(false, opening).await.unwrap();
+            counts.stream(EXIT, opening).await.unwrap();
         }
         counts
-            .stream(true, async { Ok::<_, ()>(()) })
+            .stream(StreamKind::Exit { early: true }, async { Ok::<_, ()>(()) })
             .await
             .unwrap();
         counts
-            .stream(false, async { Err::<(), _>(()) })
+            .stream(EXIT, async { Err::<(), _>(()) })
             .await
             .unwrap_err();
-        let given_up = counts.stream(false, std::future::pending::<Result<(), ()>>());
+        let given_up = counts.stream(EXIT, std::future::pending::<Result<(), ()>>());
         let _ = tokio::time::timeout(Duration::from_secs(9), given_up).await;
         let metrics = counts.read(Condition::Online, Holding::default());
         assert_eq!((metrics.streams_opened, metrics.streams_failed), (4, 1));

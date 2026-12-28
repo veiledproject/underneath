@@ -53,7 +53,7 @@ use crate::client::{IpVersion, Opens};
 use crate::direct::ConnectRelay;
 use crate::error::{Error, ErrorKind};
 use crate::locked;
-use crate::metrics::{Counts, Holding};
+use crate::metrics::{Counts, Holding, StreamKind};
 use crate::onion::ClientKey;
 use crate::stream::{Opening, Stream};
 
@@ -818,15 +818,17 @@ impl Tor {
         let service = service_of(host).ok_or_else(|| Error::new(ErrorKind::InvalidOnion))?;
         let toward = (isolation.to_owned(), service);
         self.enter(&self.apart(isolation), &[]).await?;
-        self.unless_ended(again::answered(&self.attempts, &toward, |attempt| {
+        let open = |attempt| {
             let mut apart = self.apart(isolation);
             apart.attempt = attempt;
             let mut prefs = StreamPrefs::new();
             prefs.set_isolation(apart);
             prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
             self.open_onion(target.clone(), prefs)
-        }))
-        .await
+        };
+        let asked_again = || self.circuits.counts().asked_again();
+        let answered = again::answered(&self.attempts, &toward, open, asked_again);
+        self.unless_ended(answered).await
     }
 
     /// Connects to port `port` of `host` through Tor, on the circuit of
@@ -2081,7 +2083,8 @@ impl Exit {
     /// refuses the port or the address; [`ErrorKind::TimedOut`] past the
     /// limit; and what else the exit relay answers.
     pub(crate) async fn connect(&self, address: SocketAddr) -> Result<Stream, Error> {
-        self.1.stream(false, self.open(address)).await
+        let exit = StreamKind::Exit { early: false };
+        self.1.stream(exit, self.open(address)).await
     }
 
     async fn open(&self, address: SocketAddr) -> Result<Stream, Error> {

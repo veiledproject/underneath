@@ -298,6 +298,11 @@ impl<B: Build> Circuits<B> {
         })
     }
 
+    /// Returns where the session counts.
+    pub(super) fn counts(&self) -> &Counts {
+        &self.0.counts
+    }
+
     /// Returns how long a stream begun now goes without an answer at most.
     fn unanswered(&self) -> Duration {
         self.0.counts.open_time().map_or(UNANSWERED, |median| {
@@ -931,6 +936,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+    use crate::metrics::StreamKind;
 
     /// Builds circuits that are numbers, each in the time it is given.
     #[derive(Default)]
@@ -1289,7 +1295,17 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(took)).await;
                     Ok::<_, ()>(())
                 };
-                circuits.0.counts.stream(false, opening).await.unwrap();
+                let exit = StreamKind::Exit { early: false };
+                circuits.0.counts.stream(exit, opening).await.unwrap();
+            }
+            // An onion service that takes long says nothing of exit relays.
+            for _ in 0..32 {
+                let opening = async {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    Ok::<_, ()>(())
+                };
+                let onion = circuits.0.counts.stream(StreamKind::Onion, opening);
+                onion.await.unwrap();
             }
             let within = circuits.unanswered().as_millis().abs_diff(waited);
             assert!(within < 20, "{within} ms from {waited}");

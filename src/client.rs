@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::arti::Tor;
 use crate::error::Error;
+use crate::metrics::StreamKind;
 use crate::stream::Stream;
 
 /// The addresses a lookup asks for.
@@ -100,6 +101,22 @@ pub(crate) struct Client {
     pub(crate) counts: std::sync::Arc<crate::metrics::Counts>,
 }
 
+/// Returns how a stream through an exit relay that `opens` so is counted.
+fn through_exit(opens: Opens) -> StreamKind {
+    StreamKind::Exit {
+        early: opens == Opens::Early,
+    }
+}
+
+/// Returns how a stream to `host` that `opens` so is counted.
+fn kind_of(host: &str, opens: Opens) -> StreamKind {
+    if crate::net::names_onion(host) {
+        StreamKind::Onion
+    } else {
+        through_exit(opens)
+    }
+}
+
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client").finish_non_exhaustive()
@@ -160,7 +177,7 @@ impl Client {
         opens: Opens,
     ) -> Result<Stream, Error> {
         let opening = Box::pin(self.tor.connect(isolation, address, opens));
-        self.counts.stream(opens == Opens::Early, opening).await
+        self.counts.stream(through_exit(opens), opening).await
     }
 
     /// Connects to port `port` of `host` through Tor, by name, on the
@@ -184,7 +201,7 @@ impl Client {
         opens: Opens,
     ) -> Result<Stream, Error> {
         let opening = Box::pin(self.tor.connect_host(isolation, host, port, version, opens));
-        self.counts.stream(opens == Opens::Early, opening).await
+        self.counts.stream(kind_of(host, opens), opening).await
     }
 
     /// Connects to `address` through Tor like [`Client::connect`], but on a
@@ -206,7 +223,9 @@ impl Client {
         ports: &[u16],
     ) -> Result<Stream, Error> {
         let opening = Box::pin(self.tor.connect_with_ports(isolation, address, ports));
-        self.counts.stream(false, opening).await
+        self.counts
+            .stream(through_exit(Opens::Confirmed), opening)
+            .await
     }
 
     /// Connects to `address` through Tor on the circuit that
@@ -226,7 +245,7 @@ impl Client {
         opens: Opens,
     ) -> Result<Stream, Error> {
         let opening = Box::pin(self.tor.connect_beside(isolation, address, opens));
-        self.counts.stream(opens == Opens::Early, opening).await
+        self.counts.stream(through_exit(opens), opening).await
     }
 
     /// Connects to `address` through Tor on the circuit kept for
@@ -246,7 +265,7 @@ impl Client {
         opens: Opens,
     ) -> Result<Stream, Error> {
         let opening = Box::pin(self.tor.connect_keeping(isolation, address, opens));
-        self.counts.stream(opens == Opens::Early, opening).await
+        self.counts.stream(through_exit(opens), opening).await
     }
 
     /// Connects to port `port` of `host` through Tor as
@@ -270,7 +289,7 @@ impl Client {
             self.tor
                 .connect_host_keeping(isolation, host, port, version, opens),
         );
-        self.counts.stream(opens == Opens::Early, opening).await
+        self.counts.stream(kind_of(host, opens), opening).await
     }
 
     /// Puts the next streams and lookups on circuits apart from those any
