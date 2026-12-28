@@ -963,7 +963,7 @@ next one of them that works is used. The way is left once none does.
 | A fetched or kept bridge that is tried in a start | 20 seconds, or 40 if its transport is not built in |
 | A request for bridges | 30 seconds for each meek bridge to ask through, and 30 openly |
 | `Session::check_bridge` | 45 seconds |
-| The lookup of a bridge's server | 8 seconds |
+| The lookup of a bridge's server | 8 seconds, or 2 if the system's resolver found it before in the session |
 
 A running session looks every ten seconds whether its connections bring
 anything. One that is idle makes none, and is never taken for one that fails:
@@ -1001,7 +1001,7 @@ What to show the user:
 | `TorUnreachable` | No connection is made, the way is too slow, or none of the bridges the Tor Project gave works | Bridges, or another network |
 | `ClockSkewed` | The machine's clock is too far off | Set the clock |
 | `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
-| `ServerNotFound` | The name of a bridge's server, or of the service that gives bridges, could not be looked up | The resolver, if it is the application's; or the address, with `Bridge::with_addr` or `Request::at` |
+| `ServerNotFound` | The name of a bridge's server, or of the service that gives bridges, could not be looked up, and the session has no address from before | The resolver, if it is the application's; or the address, with `Bridge::with_addr` or `Request::at` |
 
 ### Changing the way while the session runs
 
@@ -1693,6 +1693,7 @@ Underneath:
   | The guards and the vanguards, and a directory reduced to one consensus and the descriptors it lists, with those that a newer consensus the client was still fetching also lists | Yes | |
   | The way that worked last | By an automatic session | |
   | The bridges the Tor Project gave an automatic session | Yes, until `purge`, even if none has worked. `without_fetching` leaves them unused | |
+  | Where the system's resolver found a bridge's server, or the service that gives bridges | No: in memory, until the session ends | |
   | Bridges that `fetch_bridges` returned | No: in memory, for the program's list | Those the user takes, by `Bridge::line`, as a secret |
   | The user's own bridges | No, only a digest of them, beside the way that worked | `Bridge::line`, as a secret |
   | The `Reach` the user chose | No | The choice, for `Config::reach` in each run |
@@ -1840,7 +1841,8 @@ relays as the Tor network: a stream through an exit, a name looked up only by
 the exit, a bridge as the only relay connected to, an obfs4 bridge reached by
 the transport built in and through obfs4proxy, a webtunnel bridge reached by the
 transport built in, by its address and by the name of its server, which is then
-the only name the system is asked for, a meek bridge reached in the same way,
+the only name the system is asked for, and by where that server was found
+before, once the system looks no name up, a meek bridge reached in the same way,
 bridges fetched on demand, by a session whose other ways all fail, and through
 meek, a bridge behind dnstt, whose client runs beside the session, one through
 snowflake's own client and a volunteer, a session that goes from a bridge that

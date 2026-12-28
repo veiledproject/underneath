@@ -283,7 +283,8 @@ pub enum Blockage {
     /// that of a bridge or of the service that gives bridges, and no
     /// connection was begun without it. The resolver that was asked, which
     /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) says, failed
-    /// or had no address that can be used.
+    /// or had no address that can be used, and the session remembers none from
+    /// before.
     ServerNotFound,
 }
 

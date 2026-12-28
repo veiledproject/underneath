@@ -87,7 +87,8 @@ const MOST_FOUND: usize = 4;
 /// `cargo xtask arti-boundary` holds the calls to the files that reach Tor.
 ///
 /// The system's resolver is asked if `lookup` says so, and never in place of
-/// the application's. `private_network` says whether the session is on one,
+/// the application's. Where it fails, the addresses it last gave are returned,
+/// if there are any. `private_network` says whether the session is on one,
 /// whose servers can be in the block for testing networks.
 pub(crate) async fn bridge_server(
     lookup: &Lookup,
