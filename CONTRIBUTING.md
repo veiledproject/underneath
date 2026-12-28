@@ -223,8 +223,9 @@ for it and delete the secret, which the next release would otherwise use.
 
 A version on crates.io can never be replaced. If a check fails before
 publishing, fix it on `main`, delete the tag, and tag again. If publishing
-stopped before `underneath`, release all four at the next patch version,
-since a companion's version is taken. If a published
+stopped after `underneath-transports` alone, run the failed job again: it
+passes over that crate. If it stopped later but before `underneath`, release
+all four at the next patch version, since a companion's version is taken. If a published
 version is broken, yank it with `cargo yank` and release a new patch
 version. After a release, start the next entry in `CHANGELOG.md` under
 `## [Unreleased]`.
