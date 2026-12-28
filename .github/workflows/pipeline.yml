@@ -3,9 +3,17 @@
 # `release.yml` when main has no tested run of the tagged commit to
 # promote. `kind` sets its scope:
 #
-# - `commit`: caches restored, and saved by main alone, so a branch or a
-#   pull request never plants a cache that main then trusts;
-# - `release`: no cache at all, so nothing a branch left can reach crates.io.
+# - `branch`, for a branch or a pull request: one machine of each system, the
+#   shared checks and the lab's core suite, which find nearly everything;
+# - `commit`, for main: every platform and the packages, since a release
+#   publishes what this run tested;
+# - `full`, weekly and by hand: that, and the lab's recovery suite, which goes
+#   by the clock;
+# - `release`: as `commit`, with no cache at all, so nothing a branch left can
+#   reach crates.io.
+#
+# Caches are saved by main alone, so a branch or a pull request never plants
+# one that main then trusts.
 #
 # The phases are jobs, all in parallel, with nothing done twice: what can
 # differ between systems on each of the six runners; what is the same
@@ -21,7 +29,7 @@ on:
   workflow_call:
     inputs:
       kind:
-        description: "commit or release"
+        description: "branch, commit, full or release"
         type: string
         required: true
 
@@ -39,8 +47,8 @@ env:
   # compilation, whose files would only fill the cache.
   CARGO_INCREMENTAL: 0
   # Whether this run restores caches, and whether it saves them.
-  RESTORE: ${{ inputs.kind == 'commit' }}
-  SAVE: ${{ inputs.kind == 'commit' && github.ref == 'refs/heads/main' }}
+  RESTORE: ${{ inputs.kind != 'release' }}
+  SAVE: ${{ inputs.kind != 'release' && github.ref == 'refs/heads/main' }}
 
 # Every step in bash, on Windows too: PowerShell expands no wildcard, and a
 # failing command passes there when a later one in the step succeeds.
@@ -61,13 +69,19 @@ jobs:
       # Each system on x86_64 and arm64: every platform a binding ships for
       # is tested here first.
       matrix:
-        include:
-          - { name: linux-x64-gnu, runner: ubuntu-26.04 }
-          - { name: linux-arm64-gnu, runner: ubuntu-26.04-arm }
-          - { name: darwin-arm64, runner: macos-26 }
-          - { name: darwin-x64, runner: macos-26-intel }
-          - { name: win32-x64-msvc, runner: windows-2025 }
-          - { name: win32-arm64-msvc, runner: windows-11-arm }
+        include: >-
+          ${{ fromJSON(inputs.kind == 'branch' && '[
+            { "name": "linux-x64-gnu", "runner": "ubuntu-26.04" },
+            { "name": "darwin-arm64", "runner": "macos-26" },
+            { "name": "win32-x64-msvc", "runner": "windows-2025" }
+          ]' || '[
+            { "name": "linux-x64-gnu", "runner": "ubuntu-26.04" },
+            { "name": "linux-arm64-gnu", "runner": "ubuntu-26.04-arm" },
+            { "name": "darwin-arm64", "runner": "macos-26" },
+            { "name": "darwin-x64", "runner": "macos-26-intel" },
+            { "name": "win32-x64-msvc", "runner": "windows-2025" },
+            { "name": "win32-arm64-msvc", "runner": "windows-11-arm" }
+          ]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -133,14 +147,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-x64-musl, runner: ubuntu-26.04, check: musl, key: musl }
-          - { name: linux-arm64-musl, runner: ubuntu-26.04-arm, check: musl, key: musl }
-          - { name: win32-x64-gnu, runner: ubuntu-26.04, check: mingw, key: mingw }
-          - { name: "Lab", runner: ubuntu-26.04, check: lab, key: lab }
-          - { name: linux-arm-gnueabihf-emulated, runner: ubuntu-26.04, check: "emulated armv7-unknown-linux-gnueabihf", key: emulated-armv7 }
-          - { name: linux-ppc64-gnu-emulated, runner: ubuntu-26.04, check: "emulated powerpc64le-unknown-linux-gnu", key: emulated-ppc64le }
-          - { name: linux-s390x-gnu-emulated, runner: ubuntu-26.04, check: "emulated s390x-unknown-linux-gnu", key: emulated-s390x }
+        # The lab's recovery suite takes minutes and goes by the clock, so no
+        # push or release waits for it.
+        include: >-
+          ${{ fromJSON(inputs.kind == 'branch' && '[
+            { "name": "Lab", "runner": "ubuntu-26.04", "check": "lab", "key": "lab" }
+          ]' || format('[
+            {{ "name": "linux-x64-musl", "runner": "ubuntu-26.04", "check": "musl", "key": "musl" }},
+            {{ "name": "linux-arm64-musl", "runner": "ubuntu-26.04-arm", "check": "musl", "key": "musl" }},
+            {{ "name": "win32-x64-gnu", "runner": "ubuntu-26.04", "check": "mingw", "key": "mingw" }},
+            {{ "name": "Lab", "runner": "ubuntu-26.04", "check": "{0}", "key": "lab" }},
+            {{ "name": "linux-arm-gnueabihf-emulated", "runner": "ubuntu-26.04", "check": "emulated armv7-unknown-linux-gnueabihf", "key": "emulated-armv7" }},
+            {{ "name": "linux-ppc64-gnu-emulated", "runner": "ubuntu-26.04", "check": "emulated powerpc64le-unknown-linux-gnu", "key": "emulated-ppc64le" }},
+            {{ "name": "linux-s390x-gnu-emulated", "runner": "ubuntu-26.04", "check": "emulated s390x-unknown-linux-gnu", "key": "emulated-s390x" }}
+          ]', inputs.kind == 'full' && 'lab core recovery' || 'lab')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -192,6 +212,7 @@ jobs:
   # tag again gives the same bytes.
   package:
     name: Package
+    if: inputs.kind != 'branch'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:

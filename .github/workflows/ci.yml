@@ -1,5 +1,6 @@
-# Runs the pipeline, every check that needs no network beyond downloads, on
-# every push and pull request, and once a week. Nothing here reaches the Tor
+# Runs the pipeline, the checks that need no network beyond downloads: the
+# main ones on a branch or a pull request, all of them on main, and the slow
+# ones too once a week and by hand. Nothing here reaches the Tor
 # network; the live proof has a workflow of its own. A release promotes main's run
 # of the tagged commit: its crates are the ones published.
 name: ci
@@ -24,7 +25,8 @@ concurrency:
   # A newer run of a branch or pull request cancels an unfinished older one,
   # so that no machine works on a commit that is not the latest. A release
   # of a commit whose run was cancelled runs the pipeline itself.
-  group: ci-${{ github.ref }}
+  # The weekly run has a group of its own, so it does not cancel a push's.
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -34,4 +36,7 @@ jobs:
       contents: read # to check out the repository
     uses: $/.github/workflows/pipeline.yml
     with:
-      kind: commit
+      kind: >-
+        ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full'
+        || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'commit'
+        || 'branch' }}
