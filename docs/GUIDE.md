@@ -567,8 +567,8 @@ is no destination, or that fails in the system, carries the system's or
 the standard library's error, and `Error::of` returns `None`; the example
 below falls back on the `io::Error` for those. For example, a connection
 through Tor can fail with `ErrorKind::TimedOut`, or
-`ErrorKind::ExitRefused` when the exit relay's policy refuses the
-address or port. The errors tell a fault of this client's own path from
+`ErrorKind::ExitRefused` when the policy of the exit relays tried refuses
+the address or port. The errors tell a fault of this client's own path from
 one of the destination: `ErrorKind::NoPath` means this client could not
 build a path through the Tor network, and the destination was never
 asked; `ErrorKind::OnionNotFound` and `ErrorKind::OnionNoAnswer` mean an
@@ -639,7 +639,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   webtunnel, meek and the fetching of bridges logs to the `log` crate's logger instead. Both are
   described under [Limitations](#limitations). Nothing is recorded for the `metrics`
   crate in this build, so a `metrics` recorder the application installs
-  receives nothing of Tor's. When the Tor client starts, the crate
+  receives nothing of Tor's: the figures an application may show come from
+  [`Session::metrics`](#metrics). When the Tor client starts, the crate
   installs rustls's aws-lc-rs provider as the process's cryptography
   provider, which the client's TLS needs, if the application has not
   installed one; a provider the application installed is kept, so an
@@ -765,7 +766,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   of the per-host ones, and never on the circuits the crate keeps for a
   host, whatever the key; a key longer than 255 bytes is held as its
   digest. `net.fresh()` gives every connection and lookup a circuit of
-  its own, at the cost of building one each time.
+  its own, at the cost of building one each time, and of waiting for it when
+  none is ready.
   `net.with_ip_version(IpVersion::V6)` makes its lookups return only IPv6
   addresses, dropping any other answer, and its connections by name go
   to an exit relay that reaches IPv6 and ask it for IPv6 alone. For a name
@@ -1676,10 +1678,38 @@ runs for a second, with nothing extra to call:
   | This relay | The connection has as long to go on as it was silent, ten seconds at most, and is replaced if it does not |
   | None | The network is gone: the connection is kept for up to a minute, and open streams go on if it comes back |
 
+  A session that has lost its connection so, and has nothing to open, tries
+  the relays used before again every ten seconds, so that it can say when it
+  is back. A suspended one does not.
+
   Streams on a connection that ends fail, as they do when any relay goes away.
   Android and the BSDs do not say what is acknowledged in a form Underneath
   reads, and a transport's own program holds its connection itself; there,
   a silent relay is noticed only when the system gives the connection up.
+
+- **A connection waits for no single path.** Each host's connections go on
+  paths of their own, called circuits, and one takes a second or more to
+  build. So the session builds some before they are needed, and goes round
+  those that are slow or fail:
+
+  | What happens | What the session does |
+  |---|---|
+  | A connection needs a circuit | It takes one built ahead, the fastest to build first, and another is built in its place. Two to ten are kept, by how many were used in the last minute, until an hour after the last connection |
+  | A circuit takes half as long again to build as they mostly do | A second is begun beside it. The first to be ready is taken, and the other kept for later |
+  | The exit relay does not answer for three times as long as connections mostly take to open, between two and five seconds | The connection is tried through another exit relay as well, and the first to answer is used |
+  | The exit relay fails, refuses the port, finds no address for the name or cannot reach the server | The connection is tried through another, up to four in all, each begun within ten seconds of the first |
+  | The path itself goes away, as all do when the first relay does | The connection is tried on the next one, which is not counted as one of the four, up to eight in all |
+  | The server refuses the connection | The call fails at once: another exit relay would not change it |
+
+  A circuit that a connection has used is never given to another host's, or
+  to another isolation key's. A server can see more than one connection
+  arrive for one call, of which all but one close at once, as it can with any
+  client that tries several addresses. One from `TcpStream::connect_early` is
+  not tried again, since its data may have been sent, nor is one that has to
+  use the exit relay of another. Connections to onion services take circuits
+  of their own.
+
+- **How it fares can be read**, as [Metrics](#metrics) describes.
 
 - **Loss of an onion address is reported.** `Event::Unreachable` reports
   that an address being listened on cannot be published, at once, or that
@@ -1688,6 +1718,70 @@ runs for a second, with nothing extra to call:
   since the last descriptor still stands. `Event::Reachable` reports
   when it is reachable again. Both go to the observer of the handle that
   first listened on it and to the session's.
+
+### Metrics
+
+`Session::metrics` returns a `Metrics`: how the session's connections fare at
+that moment, for an application that shows it. It never waits and starts
+nothing, so it can be read every second. The figures come from the traffic
+that passes anyway; nothing is sent to measure.
+
+```rust,no_run
+# fn show(session: &underneath::Session) {
+use underneath::Condition;
+
+let metrics = session.metrics();
+let state = match metrics.condition {
+    Condition::Online => "connected",
+    Condition::Starting => "connecting",
+    Condition::Stalled | Condition::Offline => "connection lost, trying again",
+    _ => "not connected",
+};
+println!("{state}: {} bytes received", metrics.bytes_received);
+if let Some(round_trip) = metrics.relay_round_trip {
+    println!("the first relay is {} ms away", round_trip.as_millis());
+}
+# }
+```
+
+| Field | What it says | Kind |
+|---|---|---|
+| `condition` | What the way into the Tor network is like, as below | Now |
+| `relay_connections` | How many connections to relays are open. One is usual | Now |
+| `relay_round_trip` | How long data takes to the first relay and back, as the system measures it | Last known |
+| `circuits_ready` | Paths built and not used yet | Now |
+| `circuits_building` | Paths being built | Now |
+| `circuits_built`, `circuits_failed` | Paths that were built, and that could not be | Total |
+| `circuit_build_time` | How long a path takes to build | Median of the last 32 |
+| `streams_opened`, `streams_failed` | Connections through Tor that opened, and that failed to, onion services included. Not lookups, nor a call the application stopped waiting for | Total |
+| `streams_retried` | How often another exit relay was tried, for a connection or a lookup | Total |
+| `stream_open_time` | How long a connection takes to open, from the call to the answer. Not one opened early | Median of the last 32 |
+| `bytes_received`, `bytes_sent` | What came from relays and went to them, with all that Tor itself sends | Total |
+
+A total counts from the start of the session and never falls, also when the Tor
+client is started again: for a rate, take the difference of two readings. A
+time is `None` until there is something to go by. `relay_round_trip` is also
+`None` while no relay is connected, and stays `None` where the system does not say, as on Android and the BSDs, and behind a
+transport's own program. The circuit figures are of paths to exit relays, not
+of those to onion services.
+
+| `Condition` | What it means |
+|---|---|
+| `NotStarted` | The session has not started, or has stopped |
+| `Starting` | It is connecting to the Tor network |
+| `Online` | It carries traffic, as far as it knows |
+| `Stalled` | The relay went silent, and the session is finding out whether it or the network is gone. New connections wait, for a few seconds mostly |
+| `Offline` | It cannot carry traffic, and keeps trying |
+| `Suspended` | `Session::suspend` put it to sleep |
+
+To be told of a change as it comes, use the events:
+`Condition` has no event of its own for `Stalled`, which mostly passes before
+a user would notice.
+
+No figure names a server, a relay or an exit relay. Kept over time, they
+still show when the application was used and how much it moved, so treat what
+you store or send of them as you would a log. For the time and the bytes of
+one connection, measure in the application, which holds it.
 
 ## Forensic footprint
 
@@ -1885,9 +1979,11 @@ and fail at each stage, onion services with their defences and with proof of
 work, an onion address whose clients are replaced while a client holds a stream
 open, and one kept from being published and published again while a client holds
 a stream open, exits chosen by the options of a handle, data sent early on a
-stream, clients told apart by their circuits, a kept state started from, a
-session that reconnects, and one that changes its way while it runs, when told
-to and by itself. It needs only Docker, and no network once its image is built
+stream, clients told apart by their circuits, isolated streams over long links
+that lose packets and through exits that fail them, streams whose relays fail
+or go silent, or whose network does, a kept state started from, a session that
+reconnects, and one that changes its way while it runs, when told to and by
+itself. It needs only Docker, and no network once its image is built
 and its dependencies are fetched. It cannot test a network that requires what
 the build lacks, since C Tor's authorities require only what C Tor is built to
 provide.

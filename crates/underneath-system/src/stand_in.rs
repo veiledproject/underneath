@@ -197,6 +197,7 @@ impl Calls for Fuzzing {
             needed: self.wide() as u64,
             unacknowledged: self.wide() as u64,
             arrived: self.next(),
+            round_trip: self.wide() as u64,
         }
     }
 }
@@ -403,6 +404,7 @@ fn a_system_that_fails_every_call_gives_nothing() {
                 needed: 8,
                 unacknowledged: 1,
                 arrived: 7,
+                round_trip: 9,
             }
         }
     }
@@ -414,7 +416,7 @@ fn a_system_that_fails_every_call_gives_nothing() {
     assert_eq!(crate::interface::from_alias(&Failing, "Ethernet"), None);
     assert!(!crate::pipe::admit_only_with(&Failing, 4, &["S-1-5-18"]));
     assert_eq!(crate::pipe::sid_of(&Failing.own_user()), None);
-    assert_eq!(crate::tcp::awaiting_with(&Failing, 3), None);
+    assert_eq!(crate::tcp::connection_with(&Failing, 3), None);
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
 }
@@ -527,14 +529,18 @@ fn a_connection_is_told_only_from_a_whole_answer() {
     for _ in 0..ROUNDS {
         let again = Fuzzing::new(0);
         again.state.set(system.state.get());
-        let told = crate::tcp::awaiting_with(&system, 3);
+        let told = crate::tcp::connection_with(&system, 3);
         let answer = again.connection(3);
         let whole = answer.status == 0 && answer.written >= answer.needed;
         assert_eq!(told.is_some(), whole);
         if let Some(told) = told {
             assert_eq!(
-                told == crate::tcp::Awaiting::Nothing,
+                told.awaiting == crate::tcp::Awaiting::Nothing,
                 answer.unacknowledged == 0
+            );
+            assert!(
+                told.round_trip
+                    .is_none_or(|taken| !taken.is_zero() && taken.as_secs() <= 300)
             );
         }
     }

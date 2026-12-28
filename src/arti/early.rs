@@ -34,6 +34,8 @@ pub(super) struct Early<S, C> {
     /// Whether Arti has seen the confirmation.
     confirmed: C,
     opening: Arc<Opening>,
+    /// Called if it fails for a reason that may be its circuit's.
+    failed: Option<Box<dyn FnOnce() + Send + Sync>>,
     limit: Pin<Box<Sleep>>,
     /// What was read to learn the outcome, for the next reads:
     /// `held[taken..]`.
@@ -51,11 +53,18 @@ where
     /// Wraps `stream`, whose connection has to be confirmed within `limit`,
     /// and tells `opening` the outcome. Called with a runtime entered, which
     /// keeps the time.
-    pub(super) fn new(stream: S, confirmed: C, limit: Duration, opening: Arc<Opening>) -> Self {
+    pub(super) fn new(
+        stream: S,
+        confirmed: C,
+        limit: Duration,
+        opening: Arc<Opening>,
+        failed: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
         Self {
             stream: Some(stream),
             confirmed,
             opening,
+            failed: Some(Box::new(failed)),
             limit: Box::pin(tokio::time::sleep(limit)),
             held: Vec::new(),
             taken: 0,
@@ -72,11 +81,25 @@ where
         }
     }
 
+    /// Records that the connection was made.
+    fn confirm(&mut self) {
+        self.opening.settle(Ok(()));
+        self.failed = None;
+    }
+
     /// Records that the connection failed, ends the stream, and returns the
     /// failure.
     fn fail(&mut self, kind: ErrorKind) -> io::Error {
         self.opening.settle(Err(kind));
         self.stream = None;
+        // What the destination itself answers is no fault of the circuit's.
+        let answered = matches!(
+            kind,
+            ErrorKind::ConnectionRefused | ErrorKind::NameNotFound | ErrorKind::Reset
+        );
+        if let Some(failed) = self.failed.take().filter(|_| !answered) {
+            failed();
+        }
         Error::new(kind).into()
     }
 
@@ -93,12 +116,12 @@ where
             // connection that was open, so the confirmation came just
             // before it.
             Poll::Ready(Ok(())) => {
-                self.opening.settle(Ok(()));
+                self.confirm();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(self.fail(kind_of(&error)))),
             Poll::Pending if (self.confirmed)() => {
-                self.opening.settle(Ok(()));
+                self.confirm();
                 Poll::Pending
             }
             Poll::Pending => {
@@ -355,6 +378,7 @@ mod tests {
             move || seen.lock().unwrap().connected,
             LIMIT,
             Arc::clone(&opening),
+            || {},
         ));
         stream.opens_by(opening);
         (stream, relay)

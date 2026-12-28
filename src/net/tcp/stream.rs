@@ -113,6 +113,12 @@ impl TcpStream {
     /// host share circuits, and streams to different hosts never do; on a
     /// handle with one, the key's streams share its circuits.
     ///
+    /// Through Tor, an exit relay that fails the connection or does not answer
+    /// is gone round: the connection is tried through others, up to four in
+    /// all. The destination may then see more than one connection, of which
+    /// all but the one returned close at once. If the destination refuses, no
+    /// other is tried.
+    ///
     /// # Errors
     ///
     /// Returns the error from the last address tried.

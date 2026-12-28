@@ -85,7 +85,8 @@ pub(crate) type Handle = usize;
 
 /// What the system answered for a TCP connection: its status, how many bytes
 /// it says it wrote, how many the fields below take, how much sent is not
-/// acknowledged, and a count that grows as anything arrives.
+/// acknowledged, a count that grows as anything arrives, and the round trip in
+/// microseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Connection {
     pub(crate) status: i32,
@@ -93,6 +94,7 @@ pub(crate) struct Connection {
     pub(crate) needed: u64,
     pub(crate) unacknowledged: u64,
     pub(crate) arrived: u64,
+    pub(crate) round_trip: u64,
 }
 
 /// The calls the crate makes, each answering as the system did, unchecked.
@@ -442,19 +444,28 @@ impl Calls for System {
         #[cfg(target_os = "linux")]
         const ASKED: i32 = libc::TCP_INFO;
 
-        // Where the two fields begin in what the system writes. The second is
-        // the later one.
+        // Where the fields begin in what the system writes. `ARRIVED` is the
+        // last one.
         #[cfg(target_os = "linux")]
         const UNACKNOWLEDGED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_unacked);
         #[cfg(target_os = "linux")]
         const ARRIVED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_segs_in);
-        // `tcpi_snd_sbbytes` and `tcpi_rxpackets` of `<netinet/tcp.h>`. The
+        #[cfg(target_os = "linux")]
+        const ROUND_TRIP: usize = std::mem::offset_of!(libc::tcp_info, tcpi_rtt);
+        // `tcpi_snd_sbbytes`, `tcpi_rxpackets` and `tcpi_srtt` of `<netinet/tcp.h>`. The
         // structure in `libc` has a whole integer for each of its one-bit
         // fields, so the offsets there are not the system's.
         #[cfg(target_vendor = "apple")]
         const UNACKNOWLEDGED: usize = 32;
         #[cfg(target_vendor = "apple")]
         const ARRIVED: usize = 80;
+        #[cfg(target_vendor = "apple")]
+        const ROUND_TRIP: usize = 44;
+        // Linux gives it in microseconds, and Apple's systems in milliseconds.
+        #[cfg(target_os = "linux")]
+        const MICROSECONDS: u64 = 1;
+        #[cfg(target_vendor = "apple")]
+        const MICROSECONDS: u64 = 1000;
 
         // Larger than the structure of any system.
         const SIZE: libc::socklen_t = 512;
@@ -480,10 +491,11 @@ impl Calls for System {
                 &raw mut size,
             )
         };
-        let (Some((unacknowledged, _)), Some((arrived, after))) = (
+        let (Some((unacknowledged, _)), Some((round_trip, _)), Some((arrived, after))) = (
             about
                 .get(UNACKNOWLEDGED..)
                 .and_then(<[u8]>::split_first_chunk),
+            about.get(ROUND_TRIP..).and_then(<[u8]>::split_first_chunk),
             about.get(ARRIVED..).and_then(<[u8]>::split_first_chunk),
         ) else {
             return failed;
@@ -499,6 +511,7 @@ impl Calls for System {
             needed: u64::try_from(needed).unwrap_or(u64::MAX),
             unacknowledged: u64::from(u32::from_ne_bytes(*unacknowledged)),
             arrived,
+            round_trip: u64::from(u32::from_ne_bytes(*round_trip)).saturating_mul(MICROSECONDS),
         }
     }
 
@@ -551,6 +564,7 @@ impl Calls for System {
             needed: u64::from(size),
             unacknowledged: u64::from(about.BytesInFlight),
             arrived: about.BytesIn.wrapping_add(u64::from(about.DupAcksIn)),
+            round_trip: u64::from(about.RttUs),
         }
     }
 

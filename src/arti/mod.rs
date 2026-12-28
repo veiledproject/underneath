@@ -3,6 +3,7 @@
 
 mod again;
 mod built_in;
+mod circuits;
 mod early;
 mod ending;
 mod entries;
@@ -37,6 +38,7 @@ use tor_llcrypto::pk::curve25519::StaticSecret;
 use tor_netdir::DirEvent;
 use tor_netdir::Timeliness;
 use tor_netdoc::doc::netstatus::ProtoStatuses;
+use tor_netdoc::types::policy::PortPolicy;
 use tor_proto::client::stream::{IpVersionPreference, StreamParameters};
 use tor_rtcompat::{CompoundRuntime, PreferredRuntime};
 
@@ -51,6 +53,7 @@ use crate::client::{IpVersion, Opens};
 use crate::direct::ConnectRelay;
 use crate::error::{Error, ErrorKind};
 use crate::locked;
+use crate::metrics::{Counts, Holding};
 use crate::onion::ClientKey;
 use crate::stream::{Opening, Stream};
 
@@ -135,7 +138,7 @@ impl FolderHeld {
 /// Streams with the same value may share a circuit, and streams with
 /// different values never do. Arti is given it with each stream, so
 /// nothing is kept for a key but the circuits built for it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Apart {
     /// How many times the session's circuits had been renewed.
     renewed: u64,
@@ -300,9 +303,11 @@ pub(crate) struct Tor {
     renewed: AtomicU64,
     /// Whether the session put the client to sleep and nothing has woken
     /// it since, as far as the session knows.
-    asleep: AtomicBool,
+    asleep: Arc<AtomicBool>,
+    /// The circuits of each isolation key, and those built ahead.
+    circuits: circuits::Circuits<Exits>,
     /// The circuits kept for later streams.
-    kept: Mutex<Kept<Arc<ClientDataTunnel>>>,
+    kept: Mutex<Kept<Leave>>,
     /// The attempts to connect to onion services that wait for an answer.
     attempts: Mutex<again::Attempts>,
     /// The folder of client keys that an onion address kept from being
@@ -347,7 +352,7 @@ impl Tor {
     /// disk; they are added and removed after the client has started.
     pub(crate) async fn start(
         dir: &Path,
-        relays: Arc<dyn ConnectRelay>,
+        (relays, counts): (Arc<dyn ConnectRelay>, Arc<Counts>),
         ways: Ways<'_>,
         begun: &(dyn Fn(Ender) + Sync),
         gauge: &Gauge,
@@ -361,7 +366,7 @@ impl Tor {
         // Both fail on this machine, not on the network, and say so.
         let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
         let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
-        let relays = relays::Relays::new(relays);
+        let relays = relays::Relays::new(relays, Arc::clone(&counts));
         // From here on, whatever ends this call ends the client with it,
         // whether a failure or the caller giving up, as at its own time
         // limit. Only a client that started is handed on, with its ending.
@@ -422,12 +427,23 @@ impl Tor {
         if by_relays {
             relays.limit();
         }
+        let asleep = Arc::new(AtomicBool::new(false));
         let tor = Self {
+            circuits: circuits::Circuits::new(
+                Exits {
+                    launch: launch_by(&client, &counts),
+                    runtime: held.clone(),
+                    relays: relays.clone(),
+                    asleep: Arc::clone(&asleep),
+                    begun: AtomicU64::new(0),
+                },
+                counts,
+            ),
             client,
             runtime: ending,
             relays,
             renewed: AtomicU64::new(0),
-            asleep: AtomicBool::new(false),
+            asleep,
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
             attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
@@ -438,6 +454,13 @@ impl Tor {
         if tor.required_and_lacking().is_some() {
             return Err(Error::new(ErrorKind::Obsolete));
         }
+        // As Tor's clients do, a few are built before anything asks.
+        let _ = tor
+            .unless_ended(async {
+                tor.circuits.expect();
+                Ok(())
+            })
+            .await;
         Ok(tor)
     }
 
@@ -452,7 +475,7 @@ impl Tor {
             }
         }
         let held = runtime::Held::new().unwrap();
-        let relays = relays::Relays::new(Arc::new(NoRelays));
+        let relays = relays::Relays::new(Arc::new(NoRelays), Arc::default());
         let client = {
             let _entered = held.enter();
             TorClient::with_runtime(runtime_of(&held, relays.clone()))
@@ -461,12 +484,23 @@ impl Tor {
                 .create_unbootstrapped()
                 .unwrap()
         };
+        let asleep = Arc::new(AtomicBool::new(false));
         Self {
+            circuits: circuits::Circuits::new(
+                Exits {
+                    launch: launch_by(&client, &Arc::default()),
+                    runtime: held.clone(),
+                    relays: relays.clone(),
+                    asleep: Arc::clone(&asleep),
+                    begun: AtomicU64::new(0),
+                },
+                Arc::default(),
+            ),
             client,
             runtime: runtime::Ending(held),
             relays,
             renewed: AtomicU64::new(0),
-            asleep: AtomicBool::new(false),
+            asleep,
             kept: Mutex::new(Kept::new(KEPT_CIRCUITS)),
             attempts: Mutex::default(),
             admitted: dir.join(ADMITTED),
@@ -560,6 +594,14 @@ impl Tor {
         self.relays.unanswered()
     }
 
+    /// Tries the relays again if none answered, once in a while: with no
+    /// stream to open, nothing else would find out that one does.
+    pub(crate) fn look_again(&self) {
+        if !self.is_asleep() {
+            self.relays.look_again();
+        }
+    }
+
     /// Returns the connections to relays begun in vain, if there were any
     /// since something last came.
     pub(crate) fn vain(&self) -> Option<Vain> {
@@ -642,22 +684,24 @@ impl Tor {
 
     /// Looks `host` up through Tor, by an exit relay, on the circuit of
     /// `isolation`.
-    pub(crate) async fn resolve(
-        &self,
-        isolation: &str,
-        host: &str,
-        version: IpVersion,
-    ) -> Result<Vec<IpAddr>, Error> {
-        let mut prefs = self.prefs(isolation);
-        version.limit(&mut prefs);
-        self.enter(self.apart(isolation), &[]).await?;
-        self.unless_ended(async {
-            self.client
-                .resolve_with_prefs(host, &prefs)
-                .await
-                .map_err(|error| failure(error.kind()))
-        })
-        .await
+    pub(crate) async fn resolve(&self, isolation: &str, host: &str) -> Result<Vec<IpAddr>, Error> {
+        // Its port is never used.
+        let target = TorAddr::from((host, 1)).map_err(|error| failure(error.kind()))?;
+        let mut addresses = match target.as_ip_address() {
+            Some(address) => vec![*address],
+            None => {
+                self.on_circuit(isolation, &[], |exit| async move {
+                    within_limit(exit.tunnel.resolve(host)).await
+                })
+                .await?
+            }
+        };
+        // An exit relay has no say about this machine or its network.
+        addresses.retain(|address| !refuses_reverse_lookup(*address));
+        if addresses.is_empty() {
+            return Err(Error::new(ErrorKind::NameNotFound));
+        }
+        Ok(addresses)
     }
 
     /// Looks up the names of `address` through Tor, by an exit relay, on the
@@ -667,13 +711,35 @@ impl Tor {
         isolation: &str,
         address: IpAddr,
     ) -> Result<Vec<String>, Error> {
-        let prefs = self.prefs(isolation);
-        self.enter(self.apart(isolation), &[]).await?;
+        if refuses_reverse_lookup(address) {
+            return Err(Error::new(ErrorKind::NameNotFound));
+        }
+        self.on_circuit(isolation, &[], |exit| async move {
+            within_limit(exit.tunnel.resolve_ptr(address)).await
+        })
+        .await
+    }
+
+    /// Does `attempt`, a stream or a lookup, on a circuit of `isolation` whose
+    /// exit relay allows `ports`, and on another if that one fails it, as
+    /// [`circuits::Circuits::on_one`] describes.
+    async fn on_circuit<T, F>(
+        &self,
+        isolation: &str,
+        ports: &[TargetPort],
+        attempt: impl Fn(Leave) -> F,
+    ) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, circuits::Failure>>,
+    {
+        let apart = self.apart(isolation);
+        self.enter(&apart, ports).await?;
+        self.wake();
         self.unless_ended(async {
-            self.client
-                .resolve_ptr_with_prefs(address, &prefs)
+            self.circuits
+                .on_one(&apart, ports, || self.enter(&apart, ports), &attempt)
                 .await
-                .map_err(|error| failure(error.kind()))
+                .map_err(|failure| failure.error)
         })
         .await
     }
@@ -686,42 +752,53 @@ impl Tor {
         address: SocketAddr,
         opens: Opens,
     ) -> Result<Stream, Error> {
-        let target = TorAddr::dangerously_from(address)
-            .map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
-        let mut prefs = self.prefs(isolation);
-        // Arti picks an exit relay that supports IPv6 only when asked to.
-        if address.is_ipv6() {
-            prefs.ipv6_only();
-        } else {
-            prefs.ipv4_only();
-        }
-        let port = target_port(address.is_ipv6(), address.port());
-        self.enter(self.apart(isolation), &[port]).await?;
-        self.open(target, prefs, true, opens).await
+        // Refuses what no stream leads to, such as port 0.
+        TorAddr::dangerously_from(address).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
+        self.open(isolation, &Leading::Address(address), opens)
+            .await
     }
 
-    /// Opens a stream to `target` as `prefs` say, unless the client ends
-    /// first. A stream through an exit relay keeps its circuit, for
-    /// [`Exit::connect`], and is returned as `opens` says. Arti returns one
-    /// to an onion service only once it is confirmed, whatever `prefs` say,
-    /// so `opens` is then [`Opens::Confirmed`].
+    /// Opens a stream to `leading` through an exit relay, on a circuit of
+    /// `isolation`, and returns it as `opens` says. The stream keeps its
+    /// circuit, for [`Exit::connect`].
+    ///
+    /// One returned early has no second try, since the application may have
+    /// written by the time it fails. The circuit that failed it is let go, so
+    /// that the application's own next try takes another.
     async fn open(
         &self,
-        target: TorAddr,
-        mut prefs: StreamPrefs,
-        through_exit: bool,
+        isolation: &str,
+        leading: &Leading<'_>,
         opens: Opens,
     ) -> Result<Stream, Error> {
-        if opens == Opens::Early {
-            prefs.optimistic();
-        }
+        let apart = self.apart(isolation);
+        self.on_circuit(isolation, &[leading.port()], |exit| {
+            let (circuits, apart) = (self.circuits.downgrade(), apart.clone());
+            async move {
+                let lost = Arc::clone(&exit.tunnel);
+                let failed = move || {
+                    if let Some(circuits) = circuits() {
+                        circuits.leave(&apart, |other| Arc::ptr_eq(&other.tunnel, &lost));
+                    }
+                };
+                begin(&exit, leading, opens, failed)
+                    .await
+                    .map_err(circuits::Failure::from)
+            }
+        })
+        .await
+    }
+
+    /// Opens a stream to an onion service, as `prefs` say, unless the client
+    /// ends first. Arti returns it once it is confirmed.
+    async fn open_onion(&self, target: TorAddr, prefs: StreamPrefs) -> Result<Stream, Error> {
         self.unless_ended(async {
             let stream = self
                 .client
                 .connect_with_prefs(target, &prefs)
                 .await
                 .map_err(|error| failure(error.kind()))?;
-            wrapped(stream, through_exit, opens)
+            wrapped(stream, None, Opens::Confirmed, || {})
         })
         .await
     }
@@ -740,14 +817,14 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
         let service = service_of(host).ok_or_else(|| Error::new(ErrorKind::InvalidOnion))?;
         let toward = (isolation.to_owned(), service);
-        self.enter(self.apart(isolation), &[]).await?;
+        self.enter(&self.apart(isolation), &[]).await?;
         self.unless_ended(again::answered(&self.attempts, &toward, |attempt| {
             let mut apart = self.apart(isolation);
             apart.attempt = attempt;
             let mut prefs = StreamPrefs::new();
             prefs.set_isolation(apart);
             prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
-            self.open(target.clone(), prefs, false, Opens::Confirmed)
+            self.open_onion(target.clone(), prefs)
         }))
         .await
     }
@@ -770,11 +847,12 @@ impl Tor {
         }
         let target =
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
-        let mut prefs = self.prefs(isolation);
-        version.limit(&mut prefs);
-        let port = target_port(version == IpVersion::V6, port);
-        self.enter(self.apart(isolation), &[port]).await?;
-        self.open(target, prefs, true, opens).await
+        // An address written as a name is one.
+        let leading = match target.as_ip_address() {
+            Some(ip) => Leading::Address(SocketAddr::new(*ip, port)),
+            None => Leading::Name(host, port, version),
+        };
+        self.open(isolation, &leading, opens).await
     }
 
     /// Connects to `address` through Tor, on a circuit of `isolation` whose
@@ -817,10 +895,8 @@ impl Tor {
         self.wake();
         let key = (isolation.to_owned(), Toward::Address(address.ip()));
         let kept = self.kept_tunnels().get(&key, Instant::now());
-        if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed())
-            && let Ok(stream) = self
-                .begin(&tunnel, &Leading::Address(address), opens)
-                .await?
+        if let Some(exit) = kept.filter(|exit| !exit.tunnel.is_closed())
+            && let Ok(stream) = self.begin(&exit, &Leading::Address(address), opens).await?
         {
             self.kept_tunnels().used(&key, Instant::now());
             return Ok(stream);
@@ -898,11 +974,7 @@ impl Tor {
         {
             return stream;
         }
-        let mut prefs = self.prefs(isolation);
-        version.limit(&mut prefs);
-        let port = target_port(version == IpVersion::V6, port);
-        self.enter(self.apart(isolation), &[port]).await?;
-        self.open(target, prefs, true, opens).await
+        self.open(isolation, &leading, opens).await
     }
 
     /// Opens a stream to `leading` on the circuit kept for `isolation` and
@@ -926,8 +998,8 @@ impl Tor {
         self.wake();
         let key = (isolation.to_owned(), toward);
         let kept = self.kept_tunnels().get(&key, Instant::now());
-        if let Some(tunnel) = kept.filter(|tunnel| !tunnel.is_closed()) {
-            return Ok(match self.begin(&tunnel, leading, opens).await? {
+        if let Some(exit) = kept.filter(|exit| !exit.tunnel.is_closed()) {
+            return Ok(match self.begin(&exit, leading, opens).await? {
                 Ok(stream) => {
                     self.kept_tunnels().used(&key, Instant::now());
                     Some(Ok(stream))
@@ -957,98 +1029,65 @@ impl Tor {
     ) -> Result<Option<Result<Stream, Error>>, Error> {
         self.wake();
         let renewed = self.renewed.load(Ordering::SeqCst);
-        let Some(tunnel) = self.tunnel_for(isolation, ports).await else {
-            return Ok(None);
-        };
-        Ok(
-            match self.begin(&tunnel, leading, Opens::Confirmed).await? {
-                Ok(stream) => {
-                    let mut kept = self.kept_tunnels();
-                    // A circuit chosen before the circuits were renewed is not
-                    // kept for the streams after. The count is read under the
-                    // lock that the renewal clears the kept circuits under.
-                    if self.renewed.load(Ordering::SeqCst) == renewed {
-                        kept.keep(
-                            (isolation.to_owned(), toward),
-                            tunnel,
-                            Instant::now(),
-                            |kept| kept.is_closed(),
-                        );
-                    }
-                    Some(Ok(stream))
+        let opened = self.on_circuit(isolation, ports, |exit| async move {
+            begin(&exit, leading, Opens::Confirmed, || {})
+                .await
+                .map(|stream| (stream, exit))
+                .map_err(circuits::Failure::from)
+        });
+        Ok(match opened.await {
+            Ok((stream, exit)) => {
+                let mut kept = self.kept_tunnels();
+                // A circuit chosen before the circuits were renewed is not
+                // kept for the streams after. The count is read under the
+                // lock that the renewal clears the kept circuits under.
+                if self.renewed.load(Ordering::SeqCst) == renewed {
+                    kept.keep(
+                        (isolation.to_owned(), toward),
+                        exit,
+                        Instant::now(),
+                        |kept| kept.tunnel.is_closed(),
+                    );
                 }
-                // The destination itself refused, so it would on another
-                // circuit too.
-                Err(Some(ArtiKind::RemoteConnectionRefused)) => {
-                    Some(Err(Error::new(ErrorKind::ConnectionRefused)))
-                }
-                Err(_) => None,
-            },
-        )
-    }
-
-    /// Returns a circuit whose exit relay allows every one of `ports`,
-    /// isolated like `isolation`'s circuits: built for it now or earlier.
-    /// Returns `None` if Arti cannot provide one.
-    async fn tunnel_for(
-        &self,
-        isolation: &str,
-        ports: &[TargetPort],
-    ) -> Option<Arc<ClientDataTunnel>> {
-        let apart = self.apart(isolation);
-        self.enter(apart.clone(), ports).await.ok()?;
-        self.launched(apart, ports).await
+                Some(Ok(stream))
+            }
+            // The destination itself refused, so it would on another circuit
+            // too, and no other circuit is to be had for its port alone.
+            Err(error) if ports.len() == 1 || error.kind() == ErrorKind::ConnectionRefused => {
+                Some(Err(error))
+            }
+            Err(_) => None,
+        })
     }
 
     /// Waits until a stream may ask for a circuit. While no relay is known to
     /// work, one that goes ahead of the others first builds a circuit of
     /// `apart` to `ports`, which shows that the relay does.
-    async fn enter(&self, apart: Apart, ports: &[TargetPort]) -> Result<(), Error> {
+    async fn enter(&self, apart: &Apart, ports: &[TargetPort]) -> Result<(), Error> {
         let entering = async {
             let entered = self.relays.enter().await;
             entered.map_err(|error| Error::io(ErrorKind::TorUnreachable, error))
         };
         if let entries::Enter::First(scout) = self.unless_ended(entering).await? {
             self.wake();
-            if self.launched(apart, ports).await.is_some() {
+            // One that is not to be had fails the stream, which asks again.
+            let built = self.unless_ended(self.circuits.get(apart, ports, &[]));
+            if built.await.is_ok() {
                 scout.found();
             }
         }
         Ok(())
     }
 
-    /// Returns a circuit of `apart` that allows `ports`, built if there is
-    /// none.
-    async fn launched(&self, apart: Apart, ports: &[TargetPort]) -> Option<Arc<ClientDataTunnel>> {
-        let isolation = StreamIsolation::builder()
-            .stream_isolation(Box::new(apart))
-            .build()
-            .ok()?;
-        let netdir = self.client.dirmgr().ok()?.netdir(Timeliness::Timely).ok()?;
-        let circuits = self.client.circmgr().ok()?;
-        // A client that ends in the meantime provides none; the stream then
-        // fails as any stream does on a client that has ended.
-        self.unless_ended(async {
-            Ok(circuits
-                .get_or_launch_exit(netdir.as_ref().into(), ports, isolation)
-                .await
-                .ok())
-        })
-        .await
-        .ok()
-        .flatten()
-        .map(Arc::new)
-    }
-
-    /// Opens a stream to `leading` on `tunnel`, as [`begin`] does, unless
+    /// Opens a stream to `leading` on the circuit `exit`, as [`begin`] does, unless
     /// the client ends first, which is the outer failure.
     async fn begin(
         &self,
-        tunnel: &ClientDataTunnel,
+        exit: &Leave,
         leading: &Leading<'_>,
         opens: Opens,
     ) -> Result<Result<Stream, Option<ArtiKind>>, Error> {
-        self.unless_ended(async { Ok(begin(tunnel, leading, opens).await) })
+        self.unless_ended(async { Ok(begin(exit, leading, opens, || {}).await) })
             .await
     }
 
@@ -1092,7 +1131,23 @@ impl Tor {
     pub(crate) fn renew_circuits(&self) {
         self.renewed.fetch_add(1, Ordering::SeqCst);
         self.kept_tunnels().clear();
+        self.circuits.renew();
         locked(&self.attempts).clear();
+    }
+
+    /// Returns what the client has now.
+    pub(crate) fn holding(&self) -> Holding {
+        let (circuits_ready, circuits_building) = self.circuits.count();
+        Holding {
+            relay_connections: self.relays.count(),
+            circuits_ready,
+            circuits_building,
+        }
+    }
+
+    /// Returns whether the way into the Tor network is in doubt.
+    pub(crate) fn is_stalled(&self) -> bool {
+        self.relays.stalled()
     }
 
     /// Has Arti connect to its relays anew: cuts the connection to each
@@ -1119,7 +1174,7 @@ impl Tor {
         .await
     }
 
-    fn kept_tunnels(&self) -> MutexGuard<'_, Kept<Arc<ClientDataTunnel>>> {
+    fn kept_tunnels(&self) -> MutexGuard<'_, Kept<Leave>> {
         locked(&self.kept)
     }
 
@@ -1131,12 +1186,181 @@ impl Tor {
             attempt: 0,
         }
     }
+}
 
-    fn prefs(&self, isolation: &str) -> StreamPrefs {
-        let mut prefs = StreamPrefs::new();
-        prefs.set_isolation(self.apart(isolation));
-        prefs
+/// Builds the circuits that leave Tor through an exit relay.
+struct Exits {
+    /// Has Arti build a circuit that allows the ports, isolated as it says.
+    launch: Box<dyn Fn(Vec<TargetPort>, StreamIsolation) -> Launching + Send + Sync>,
+    runtime: runtime::Held,
+    relays: relays::Relays,
+    asleep: Arc<AtomicBool>,
+    /// How many were begun, which tells each from the others.
+    begun: AtomicU64,
+}
+
+/// A circuit being built.
+struct Launching(Pin<Box<dyn Future<Output = Result<Leave, ArtiKind>> + Send>>);
+
+/// Returns how `client` builds a circuit.
+fn launch_by<R: tor_rtcompat::Runtime>(
+    client: &Arc<TorClient<R>>,
+    counts: &Arc<Counts>,
+) -> Box<dyn Fn(Vec<TargetPort>, StreamIsolation) -> Launching + Send + Sync> {
+    let (client, counts) = (Arc::clone(client), Arc::clone(counts));
+    Box::new(move |ports, isolation| {
+        let (client, counts) = (Arc::clone(&client), Arc::clone(&counts));
+        Launching(Box::pin(async move {
+            let directory = client.dirmgr().map_err(|error| error.kind())?;
+            let circuits = client.circmgr().map_err(|error| error.kind())?;
+            let netdir = directory
+                .netdir(Timeliness::Timely)
+                .map_err(|error| error.kind())?;
+            let tunnel = circuits
+                .get_or_launch_exit(netdir.as_ref().into(), &ports, isolation)
+                .await
+                .map_err(|error| error.kind())?;
+            Ok(Leave {
+                tunnel: Arc::new(tunnel),
+                chosen_for: ports.into(),
+                allows: Arc::default(),
+                directory,
+                counts,
+            })
+        }))
+    })
+}
+
+/// A circuit through an exit relay.
+#[derive(Clone)]
+struct Leave {
+    tunnel: Arc<ClientDataTunnel>,
+    /// The ports its exit relay was chosen for.
+    chosen_for: Arc<[TargetPort]>,
+    /// What its exit relay allows over IPv4 and over IPv6. Arti says which
+    /// relay that is once a stream is open.
+    allows: Arc<std::sync::OnceLock<[Arc<PortPolicy>; 2]>>,
+    directory: Arc<dyn tor_dirmgr::DirProvider>,
+    /// Where the session counts its streams.
+    counts: Arc<Counts>,
+}
+
+impl Leave {
+    /// Notes what the exit relay allows, from a stream that `ctrl` is of.
+    fn learn(&self, ctrl: &tor_proto::client::stream::ClientDataStreamCtrl) {
+        use tor_proto::client::stream::ClientStreamCtrl as _;
+        if self.allows.get().is_some() {
+            return;
+        }
+        let exit = ctrl
+            .tunnel()
+            .and_then(|tunnel| tunnel.last_hop_info().ok().flatten());
+        if let Some(exit) = exit
+            && let Ok(netdir) = self.directory.netdir(Timeliness::Timely)
+            && let Some(relay) = netdir.by_ids(&exit)
+        {
+            let relay = relay.low_level_details();
+            let _ = self.allows.set([relay.ipv4_policy(), relay.ipv6_policy()]);
+        }
     }
+}
+
+/// The ports whose streams tend to last, for which Tor builds circuits of
+/// relays that stay up: those of Tor's `LongLivedPorts`.
+const LONG_LIVED: [u16; 12] = [
+    21, 22, 706, 1863, 5050, 5190, 5222, 5223, 6523, 6667, 6697, 8300,
+];
+
+impl circuits::Build for Exits {
+    type Circuit = Leave;
+
+    async fn build(&self, ports: Vec<TargetPort>) -> Result<Leave, Error> {
+        // Each is isolated from all others, and then given to one key.
+        let number = self.begun.fetch_add(1, Ordering::SeqCst);
+        let apart = Apart {
+            renewed: 0,
+            key: format!("s\0{number}").into(),
+            attempt: 0,
+        };
+        let isolation = StreamIsolation::builder()
+            .stream_isolation(Box::new(apart))
+            .build()
+            .map_err(|_| Error::new(ErrorKind::Failed))?;
+        let launching = (self.launch)(ports, isolation);
+        self.runtime
+            .unless_stopped(async { launching.0.await.map_err(failure) })
+            .await
+    }
+
+    fn is_same(one: &Leave, other: &Leave) -> bool {
+        Arc::ptr_eq(&one.tunnel, &other.tunnel)
+    }
+
+    fn is_open(&self, exit: &Leave) -> bool {
+        !exit.tunnel.is_closed()
+    }
+
+    fn allows(&self, exit: &Leave, ports: &[TargetPort]) -> bool {
+        ports.iter().all(|port| {
+            let allows = exit.allows.get().map(|[v4, v6]| {
+                let policy = if port.ipv6 { v6 } else { v4 };
+                policy.allows_port(port.port)
+            });
+            allows.unwrap_or(false) || exit.chosen_for.contains(port)
+        })
+    }
+
+    fn is_long_lived(&self, ports: &[TargetPort]) -> bool {
+        ports.iter().any(|port| LONG_LIVED.contains(&port.port))
+    }
+
+    fn is_asleep(&self) -> bool {
+        self.asleep.load(Ordering::SeqCst) || !self.relays.work()
+    }
+
+    fn is_in_doubt(&self) -> bool {
+        self.relays.stalled()
+    }
+}
+
+/// Returns what a lookup on a circuit gives, within Arti's limit for one.
+async fn within_limit<T>(
+    lookup: impl Future<Output = tor_circmgr::Result<T>>,
+) -> Result<T, circuits::Failure> {
+    let kind = match tokio::time::timeout(STREAM_TIMEOUT, lookup).await {
+        Ok(Ok(found)) => return Ok(found),
+        Ok(Err(error)) => Some(error.kind()),
+        Err(_) => None,
+    };
+    Err(circuits::Failure::from(kind))
+}
+
+impl From<Option<ArtiKind>> for circuits::Failure {
+    /// Takes the kind that Arti gives, or none if there was no answer in time.
+    /// Another exit relay may do better where Tor's own clients try another.
+    fn from(kind: Option<ArtiKind>) -> Self {
+        let fault = match kind {
+            Some(ArtiKind::CircuitCollapse) => circuits::Fault::Lost,
+            Some(kind) if !is_of_the_circuit(kind) => circuits::Fault::Destination,
+            _ => circuits::Fault::Exit,
+        };
+        let error = kind.map_or_else(|| Error::new(ErrorKind::TimedOut), failure);
+        Self { error, fault }
+    }
+}
+
+/// Returns whether a stream that failed so may do better on another circuit.
+fn is_of_the_circuit(kind: ArtiKind) -> bool {
+    matches!(
+        kind,
+        ArtiKind::RemoteStreamError
+            | ArtiKind::RemoteHostResolutionFailed
+            | ArtiKind::RemoteNetworkFailed
+            | ArtiKind::RelayTooBusy
+            | ArtiKind::ExitPolicyRejected
+            | ArtiKind::ExitTimeout
+            | ArtiKind::TorProtocolViolation
+    )
 }
 
 /// Returns the runtime Arti is given, on `held`: its tasks and timers are
@@ -1341,6 +1565,8 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
         .keystore()
         .primary()
         .kind(ExplicitOrAuto::Explicit(ArtiKeystoreKind::Ephemeral));
+    // The circuits built ahead are the crate's own, in `circuits.rs`.
+    builder.preemptive_circuits().disable_at_threshold(0);
     // Arti enters by the first of its preferred relays that works, and by any
     // other relay for one circuit at a time only. With as many again as the
     // network asks for, a client whose first ones fail goes on at full speed
@@ -1696,7 +1922,7 @@ pub(crate) async fn through(
         client,
         bridge.addr(),
         connect,
-        entries::Entries::default(),
+        Default::default(),
         Arc::default(),
     )
     .await
@@ -1721,21 +1947,17 @@ enum Leading<'a> {
     Name(&'a str, u16, IpVersion),
 }
 
-impl IpVersion {
-    /// Limits `prefs` to this version: the exit relay chosen must reach
-    /// it, and is asked for it alone.
-    fn limit(self, prefs: &mut StreamPrefs) {
+impl Leading<'_> {
+    /// Returns the port that the circuit's exit relay must allow.
+    fn port(&self) -> TargetPort {
         match self {
-            Self::Any => {}
-            Self::V4 => {
-                prefs.ipv4_only();
-            }
-            Self::V6 => {
-                prefs.ipv6_only();
-            }
+            Self::Address(address) => target_port(address.is_ipv6(), address.port()),
+            Self::Name(_, port, version) => target_port(*version == IpVersion::V6, *port),
         }
     }
+}
 
+impl IpVersion {
     /// Returns the preference a stream's `BEGIN` states for this version,
     /// or none for any.
     fn preference(self) -> Option<IpVersionPreference> {
@@ -1756,13 +1978,15 @@ fn target_port(ipv6: bool, port: u16) -> TargetPort {
     }
 }
 
-/// Opens a stream to `leading` on `tunnel` as Arti opens one, within its
+/// Opens a stream to `leading` on the circuit `exit` as Arti opens one, within its
 /// time limit, and returns it as `opens` says. A failure carries its kind,
-/// if Arti reports one.
+/// if Arti reports one. `failed` is called if the circuit fails one that was
+/// returned early.
 async fn begin(
-    tunnel: &ClientDataTunnel,
+    exit: &Leave,
     leading: &Leading<'_>,
     opens: Opens,
+    failed: impl FnOnce() + Send + Sync + 'static,
 ) -> Result<Stream, Option<ArtiKind>> {
     let (host, port) = match leading {
         Leading::Address(address) => {
@@ -1786,24 +2010,31 @@ async fn begin(
         parameters.ip_version(preference);
     }
     parameters.optimistic(opens == Opens::Early);
-    let opening = tunnel.begin_stream(&host, port, Some(parameters));
+    let opening = exit.tunnel.begin_stream(&host, port, Some(parameters));
     match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-        Ok(Ok(stream)) => wrapped(stream, true, opens).map_err(|_| None),
+        Ok(Ok(stream)) => {
+            if let Some(ctrl) = stream.client_stream_ctrl() {
+                exit.learn(ctrl);
+            }
+            wrapped(stream, Some(&exit.counts), opens, failed).map_err(|_| None)
+        }
         Ok(Err(error)) => Err(Some(error.kind())),
         Err(_) => Err(None),
     }
 }
 
-/// Wraps Arti's `stream` as the crate's, keeping its circuit if it
-/// leaves `through_exit` relay. One that Arti `opens` early learns whether
-/// its connection is made.
+/// Wraps Arti's `stream` as the crate's, keeping its circuit if it leaves
+/// through an exit relay, with where the session `counts` its streams. One that Arti `opens` early learns whether
+/// its connection is made, and calls `failed` if it is not for a reason of its
+/// circuit's.
 ///
 /// Fails only if Arti gives no way to tell, which it always does with the
 /// features the crate is built with.
 fn wrapped(
     stream: tor_proto::client::stream::DataStream,
-    through_exit: bool,
+    counts: Option<&Arc<Counts>>,
     opens: Opens,
+    failed: impl FnOnce() + Send + Sync + 'static,
 ) -> Result<Stream, Error> {
     let ctrl = stream.client_stream_ctrl().map(Arc::clone);
     let wrapped = match opens {
@@ -1816,13 +2047,14 @@ fn wrapped(
                 move || ctrl.is_connected(),
                 STREAM_TIMEOUT,
                 Arc::clone(&opening),
+                failed,
             ));
             wrapped.opens_by(opening);
             wrapped
         }
     };
-    if let Some(ctrl) = ctrl.filter(|_| through_exit) {
-        wrapped.left_through(Exit(Mutex::new(ctrl)));
+    if let (Some(ctrl), Some(counts)) = (ctrl, counts) {
+        wrapped.left_through(Exit(Mutex::new(ctrl), Arc::clone(counts)));
     }
     Ok(wrapped)
 }
@@ -1832,7 +2064,10 @@ fn wrapped(
 ///
 /// Behind a lock, which a panic poisons, so the stream that holds it stays
 /// unwind-safe as the crate's I/O types promise.
-pub(crate) struct Exit(Mutex<Arc<tor_proto::client::stream::ClientDataStreamCtrl>>);
+pub(crate) struct Exit(
+    Mutex<Arc<tor_proto::client::stream::ClientDataStreamCtrl>>,
+    Arc<Counts>,
+);
 
 impl Exit {
     /// Opens a stream to `address` on this circuit, through the same exit
@@ -1846,6 +2081,10 @@ impl Exit {
     /// refuses the port or the address; [`ErrorKind::TimedOut`] past the
     /// limit; and what else the exit relay answers.
     pub(crate) async fn connect(&self, address: SocketAddr) -> Result<Stream, Error> {
+        self.1.stream(false, self.open(address)).await
+    }
+
+    async fn open(&self, address: SocketAddr) -> Result<Stream, Error> {
         use tor_proto::client::stream::ClientStreamCtrl as _;
         if crate::net::zone::zone_of(address) != crate::net::zone::Zone::Tor {
             return Err(Error::new(ErrorKind::InvalidAddress));
@@ -1867,7 +2106,7 @@ impl Exit {
         let host = address.ip().to_string();
         let opening = tunnel.begin_stream(&host, address.port(), Some(parameters));
         match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-            Ok(Ok(stream)) => wrapped(stream, true, Opens::Confirmed),
+            Ok(Ok(stream)) => wrapped(stream, Some(&self.1), Opens::Confirmed, || {}),
             Ok(Err(error)) => Err(failure(error.kind())),
             Err(_) => Err(Error::new(ErrorKind::TimedOut)),
         }
@@ -2000,7 +2239,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(kept.is_none());
+        assert!(kept.is_some_and(|kept| kept.is_err()));
         assert!(!tor.is_asleep());
         // A renewal: the same key's next streams share no circuit with the
         // streams before.
@@ -2067,7 +2306,7 @@ mod tests {
         let gauge = Gauge::default();
         let starting = Tor::start(
             &dir,
-            Arc::new(NoRelays::default()),
+            (Arc::new(NoRelays::default()), Arc::default()),
             Ways::default(),
             &|_| {},
             &gauge,
@@ -2094,7 +2333,7 @@ mod tests {
         let gauge = Gauge::default();
         let mut starting = Box::pin(Tor::start(
             &dir,
-            relays.clone(),
+            (relays.clone(), Arc::default()),
             Ways::default(),
             &took,
             &gauge,
@@ -2142,7 +2381,7 @@ mod tests {
             tokio::spawn(async move {
                 Tor::start(
                     &dir,
-                    relays,
+                    (relays, Arc::default()),
                     Ways::default(),
                     &move |ender| {
                         let _ = begun.send(ender);
@@ -2197,8 +2436,7 @@ mod tests {
             connected.expect("it waits").map(|_| ()).unwrap_err().kind(),
             ErrorKind::Stopped
         );
-        let looked_up =
-            tokio::time::timeout(limit, tor.resolve("a", "example.com", IpVersion::Any)).await;
+        let looked_up = tokio::time::timeout(limit, tor.resolve("a", "example.com")).await;
         assert_eq!(
             looked_up.expect("it waits").unwrap_err().kind(),
             ErrorKind::Stopped
@@ -2374,9 +2612,15 @@ mod tests {
                     bridges: &[bridge],
                     ..Ways::default()
                 };
-                Tor::start(&dir, relays, ways, &|_| {}, &Gauge::default())
-                    .await
-                    .map(drop)
+                Tor::start(
+                    &dir,
+                    (relays, Arc::default()),
+                    ways,
+                    &|_| {},
+                    &Gauge::default(),
+                )
+                .await
+                .map(drop)
             }
         });
         // The shortest request obfs4 makes, of random bytes.

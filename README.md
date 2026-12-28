@@ -148,6 +148,10 @@ server could without Tor; use TLS for anything that should stay private.
   [each transport and what it needs](docs/GUIDE.md#bridges).
 - **Warm starts**: a sealed state lets the next run connect sooner, and is
   kept current while a service runs for months.
+- **Quick to connect and to recover**: paths are built before they are
+  needed, a slow or failing one is gone round, and a relay that goes silent is
+  left in about ten seconds. [Metrics](docs/GUIDE.md#metrics) say how the
+  connections fare.
 - **The exposure gate**: each kind of exposure is reported, can be refused
   on its own, or all of them refused at once in strict mode.
 - **Names the application keeps**: an address book, and the hosts file,

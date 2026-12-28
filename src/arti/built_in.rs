@@ -20,6 +20,7 @@ use super::silence::Link;
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
 use crate::direct::ConnectRelay;
+use crate::metrics::Counts;
 
 /// Returns the address Arti is given for `transport`.
 pub(super) fn address_of(transport: Transport) -> Option<SocketAddr> {
@@ -46,6 +47,7 @@ pub(super) struct Carried {
     transport: Transport,
     connect: Arc<dyn ConnectRelay>,
     entries: Entries,
+    counts: Arc<Counts>,
     /// What Arti has written and is not yet answered.
     asked: Vec<u8>,
     /// The answer Arti has not yet read.
@@ -83,19 +85,25 @@ impl Carried {
     pub(super) fn new(
         transport: Transport,
         connect: Arc<dyn ConnectRelay>,
-        entries: Entries,
+        (entries, counts): (Entries, Arc<Counts>),
         progress: Option<Arc<Progress>>,
     ) -> Self {
         Self {
             transport,
             connect,
             entries,
+            counts,
             asked: Vec::new(),
             answer: Vec::new(),
             parameters: Vec::new(),
             stage: Stage::Greeting,
             progress,
         }
+    }
+
+    /// Returns whether the bridge has been reached.
+    pub(super) fn is_open(&self) -> bool {
+        matches!(self.stage, Stage::Open(_))
     }
 
     /// Reads what Arti waits for: the answer to its request and, once the
@@ -162,11 +170,11 @@ impl Carried {
                     .client(parameters.iter().map(|(key, value)| (&**key, &**value)))
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
-                let entries = self.entries.clone();
+                let watched = (self.entries.clone(), Arc::clone(&self.counts));
                 let at = Arc::new(OnceLock::new());
                 let reached = Arc::clone(&at);
                 self.stage = Stage::Connecting(Connecting {
-                    future: Mutex::new(Box::pin(reach(client, bridge, connect, entries, reached))),
+                    future: Mutex::new(Box::pin(reach(client, bridge, connect, watched, reached))),
                     at,
                 });
             }
@@ -249,14 +257,14 @@ pub(super) async fn reach(
     client: Client,
     bridge: SocketAddr,
     connect: Arc<dyn ConnectRelay>,
-    entries: Entries,
+    (entries, counts): (Entries, Arc<Counts>),
     reached: Arc<OnceLock<SocketAddr>>,
 ) -> std::io::Result<Stream> {
     let server = to_look_up(bridge, &client);
     let connected = move || {
         let (server, connect, reached) =
             (server.clone(), Arc::clone(&connect), Arc::clone(&reached));
-        let entries = entries.clone();
+        let (entries, counts) = (entries.clone(), Arc::clone(&counts));
         async move {
             let (stream, at) = match (reached.get(), server) {
                 (None, Some((host, port))) => {
@@ -277,7 +285,7 @@ pub(super) async fn reach(
                 }
             };
             entries.knows(at);
-            Ok(Link::new(stream, at, entries, connect))
+            Ok(Link::new(stream, at, entries, connect, counts))
         }
     };
     client.carry(connected).await
@@ -482,7 +490,7 @@ mod tests {
         ] {
             let asked = Arc::new(Asked::default());
             let connect = Arc::clone(&asked) as Arc<dyn ConnectRelay>;
-            let mut carried = Carried::new(Transport::Webtunnel, connect, Entries::default(), None);
+            let mut carried = Carried::new(Transport::Webtunnel, connect, Default::default(), None);
             carried.parameters = vec![("url".to_owned(), url.to_owned())];
             carried.stage = Stage::Request;
             let at: SocketAddr = at.parse().unwrap();

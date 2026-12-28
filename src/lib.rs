@@ -227,6 +227,8 @@
 //! - **New paths**: after [`Session::renew_circuits`], no path a stream
 //!   has used is used again, so the next connections go on others, which
 //!   may still pass through the same relays.
+//! - **Metrics**: [`Session::metrics`] says how the connections fare, for an
+//!   application that shows it.
 //! - **New entry relays**: [`Keep::StateWithNewGuards`] starts a run that
 //!   chooses its entry relays (guards) afresh, forgetting those of earlier
 //!   runs; the new choice may pick the same relays, and a session with one
@@ -412,6 +414,7 @@ pub mod local;
 mod lookup;
 #[cfg(test)]
 mod mangle;
+mod metrics;
 pub mod names;
 pub mod net;
 pub mod onion;
@@ -431,6 +434,7 @@ mod working_dir;
 pub use client::IpVersion;
 pub use config::{Config, Keep};
 pub use error::{Error, ErrorKind};
+pub use metrics::{Condition, Metrics};
 pub use net::handle::Net;
 pub use reach::{Automatic, Reach, Way};
 pub use session::{Blockage, Event, Session};

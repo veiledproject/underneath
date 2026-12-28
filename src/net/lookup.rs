@@ -367,7 +367,7 @@ pub(crate) async fn through_tor(net: &Net, name: &str) -> std::io::Result<Vec<Ip
     let client = net.client().await?;
     let isolation = net.isolation.key(|| name.to_ascii_lowercase());
     let addresses = client
-        .resolve(&isolation, name, net.version)
+        .resolve(&isolation, name)
         .await
         .map_err(std::io::Error::from)?;
     Ok(addresses

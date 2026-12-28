@@ -77,8 +77,9 @@ pub enum ErrorKind {
     /// connects to the destination on the program's behalf (the exit relay)
     /// does not allow that address or port.
     ///
-    /// Another exit relay may allow it, as after
-    /// [`Session::renew_circuits`](crate::Session::renew_circuits).
+    /// [`TcpStream::connect`](crate::net::TcpStream::connect) has then tried
+    /// others already, up to four in all. A connection that has to use one
+    /// exit relay, or was returned early, tried only its own.
     ExitRefused,
     /// The connection through Tor took too long: the destination, or the
     /// relay that connects to it, did not answer in time.

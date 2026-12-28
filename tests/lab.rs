@@ -1000,6 +1000,8 @@ async fn run(name: &str, description: &Path) {
         "outage" => outage(description).await,
         "silent-relay" => silent_relay(description).await,
         "silent-network" => silent_network(description).await,
+        "far" => far(description).await,
+        "bad-exits" => bad_exits(description).await,
         other => panic!("no scenario {other}"),
     }
 }
@@ -1974,6 +1976,86 @@ async fn silent_network(description: &Path) {
     ));
 }
 
+/// Opens isolated streams, one after another and many at once, over links that
+/// take as long and lose as much as long ones do.
+async fn far(description: &Path) {
+    let (session, _, _) = started_and_cut(description, |_| ()).await;
+    network::slow(description, "delay 25ms 10ms loss 0.5%");
+    // Whatever was ready was built over fast links.
+    session.reconnect().await.expect("reconnected");
+    let net = session.net();
+    patiently(&session, "the destination", || said_at(&net, DESTINATION)).await;
+    let mut alone = Vec::new();
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let began = Instant::now();
+        let opened = TcpStream::connect(&session.net().fresh(), DESTINATION).await;
+        alone.push((began.elapsed(), opened.is_ok()));
+    }
+    let failed = shown("alone", alone);
+    let together = at_once(&session, 30).await;
+    let failed = failed + shown("together", together);
+    let metrics = session.metrics();
+    eprintln!("figure: {metrics:?}");
+    assert_eq!(metrics.condition, underneath::Condition::Online);
+    assert!(metrics.streams_opened >= 50 && metrics.circuits_built >= 50);
+    assert!(metrics.relay_connections > 0 && metrics.circuits_ready > 0);
+    assert!(metrics.bytes_received > 0 && metrics.bytes_sent > 0);
+    // Two ways of 15 to 35 ms, and the system smooths what it measures.
+    let round_trip = metrics.relay_round_trip.expect("a round trip");
+    assert!(
+        (20..200).contains(&round_trip.as_millis()),
+        "{round_trip:?}"
+    );
+    assert!(failed <= 2, "{failed} failed");
+}
+
+/// Opens isolated streams, each once, while some exit relays do not reach the
+/// destination: others carry nearly all of them.
+async fn bad_exits(description: &Path) {
+    let (session, _, _) = started_and_cut(description, |_| ()).await;
+    let mut relays: Vec<SocketAddr> = network::relays().into_iter().collect();
+    relays.sort_unstable();
+    network::keep_apart(description, &relays[relays.len() - 3..]);
+    let failed = shown("together", at_once(&session, 30).await);
+    assert!(failed <= 2, "{failed} failed");
+}
+
+/// Opens `count` isolated streams at once, each once, and returns how long each
+/// took and whether it opened.
+async fn at_once(session: &Session, count: usize) -> Vec<(Duration, bool)> {
+    let opening: Vec<_> = (0..count)
+        .map(|_| {
+            let net = session.net().fresh();
+            tokio::spawn(async move {
+                let began = Instant::now();
+                let opened = TcpStream::connect(&net, DESTINATION).await;
+                (began.elapsed(), opened.is_ok())
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for opened in opening {
+        all.push(opened.await.expect("opened"));
+    }
+    all
+}
+
+/// Shows how long the streams took, and returns how many failed.
+fn shown(what: &str, streams: Vec<(Duration, bool)>) -> usize {
+    let failed = streams.iter().filter(|(_, opened)| !opened).count();
+    let mut took: Vec<Duration> = streams.into_iter().map(|(took, _)| took).collect();
+    took.sort_unstable();
+    eprintln!(
+        "figure: {what}: median {:?}, 90% {:?}, longest {:?}, {failed} of {} failed",
+        took[took.len() / 2],
+        took[took.len() * 9 / 10],
+        took[took.len() - 1],
+        took.len()
+    );
+    failed
+}
+
 /// Opens a stream to the echo server, on a circuit that works.
 async fn held_stream(session: &Session) -> TcpStream {
     let net = session.net().isolated("held");
@@ -2393,6 +2475,18 @@ fn a_client_whose_relays_fail_enters_by_few_others() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn streams_go_on_soon_after_an_outage() {
     proved("outage", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn isolated_streams_open_soon_over_long_links() {
+    proved("far", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn streams_go_round_exits_that_fail_them() {
+    proved("bad-exits", &network::relays(), &keeping_its_state());
 }
 
 #[test]

@@ -396,6 +396,12 @@ const RUNTIME_NAMED: &[(&str, &str, &str)] = &[
         "implemented for a datagram socket that cannot exist, an enum with no value",
     ),
     (
+        "src/arti/mod.rs",
+        "Runtime",
+        "the bound of `launch_by`, which takes the client whatever its runtime is, \
+         and calls nothing of the runtime's itself",
+    ),
+    (
         "src/arti/listen.rs",
         "Runtime",
         "not the runtime trait: `Problem::Runtime`, the variant of an onion service's \

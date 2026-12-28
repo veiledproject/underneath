@@ -103,7 +103,7 @@ impl Programs {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(refused)?;
         let held = held()?;
-        let relays = relays::Relays::new(connect);
+        let relays = relays::Relays::new(connect, Arc::default());
         let manager = {
             let _entered = held.enter();
             manager(dir, transports, &held, relays).ok_or_else(refused)?

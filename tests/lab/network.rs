@@ -493,13 +493,16 @@ const SILENCER: &str = r#"
 while sleep 0.1; do
     [ -e "$1" ] || continue
     tc qdisc del dev lo root 2>/dev/null
-    if [ -s "$1" ]; then
+    read -r first others <"$1"
+    if [ "$first" = all ]; then
+        tc qdisc add dev lo root netem limit 100000 $others || exit 1
+    elif [ -n "$first" ]; then
         tc qdisc add dev lo root handle 1: prio \
             priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
             tc qdisc add dev lo parent 1:3 netem loss 100% || exit 1
-        while read -r address; do
+        while read -r from to; do
             tc filter add dev lo protocol ip parent 1: prio 1 \
-                u32 match ip src "$address" match ip dst "$address" \
+                u32 match ip src "$from" match ip dst "$to" \
                 flowid 1:3 || exit 1
         done <"$1"
     fi
@@ -507,24 +510,38 @@ while sleep 0.1; do
 done
 "#;
 
-/// Ends what [`silence`] did, if a scenario asked for it.
+/// Ends what [`silence`], [`keep_apart`] or [`slow`] did, if a scenario asked
+/// for it.
 pub(crate) fn hear_all(description: &Path) {
     if description.join(DONE).exists() {
-        silence(description, &HashSet::new());
+        shape(description, "");
     }
 }
 
 /// Has the network described in `description` drop every packet between a
 /// client and `silent`, and no others, and returns once it does.
 pub(crate) fn silence(description: &Path, silent: &HashSet<SocketAddr>) {
+    let lines = silent.iter().map(|relay| format!("{0} {0}\n", relay.ip()));
+    shape(description, &lines.collect::<String>());
+}
+
+/// Has it drop every packet that `relays` send to the destination.
+pub(crate) fn keep_apart(description: &Path, relays: &[SocketAddr]) {
+    let lines = relays
+        .iter()
+        .map(|relay| format!("{} {DESTINATION_IP}\n", relay.ip()));
+    shape(description, &lines.collect::<String>());
+}
+
+/// Has it treat every packet as `netem` says, in the words of tc-netem(8).
+pub(crate) fn slow(description: &Path, netem: &str) {
+    shape(description, &format!("all {netem}\n"));
+}
+
+fn shape(description: &Path, lines: &str) {
     let _ = std::fs::remove_file(description.join(DONE));
-    let mut listed = String::new();
-    for relay in silent {
-        listed.push_str(&relay.ip().to_string());
-        listed.push('\n');
-    }
     let written = description.join("silent.new");
-    std::fs::write(&written, listed).expect("written");
+    std::fs::write(&written, lines).expect("written");
     std::fs::rename(&written, description.join(SILENT)).expect("renamed");
     wait_for(description, || {
         description.join(DONE).exists().then_some(())

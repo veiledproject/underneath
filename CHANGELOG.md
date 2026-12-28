@@ -16,8 +16,25 @@ follows Underneath's pin, as the guide's Building section says.
 
 ## [Unreleased]
 
+### Added
+
+- `Session::metrics` says how a session's connections fare, for an application
+  that shows it: a `Metrics` with a `Condition`, the paths ready and built, how
+  long paths and connections take, how far away the first relay is, and the
+  bytes moved. Nothing is sent to measure, and no figure names a server or a
+  relay. The guide's new section "Metrics" describes each.
+
 ### Changed
 
+- A connection to a host the session has not reached lately mostly begins at
+  once. It takes a circuit built before it was needed, of which two to ten are
+  kept ready, by how many are used. Before, it often waited for one to be
+  built, a second or more.
+- A connection no longer waits for one slow or failing path. When a circuit is
+  late, a second is built beside it. When an exit relay fails, or does not
+  answer within two to five seconds, the connection or lookup is tried through
+  another, up to four begun within ten seconds. An answer that is the server's
+  own, such as a refused connection, still ends the call at once.
 - A client whose relays all fail at once goes to few others. A stream that
   needs a circuit then waits until one of the first three has built one, and
   no more than three new relays are tried, or taken, within a minute, not

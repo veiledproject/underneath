@@ -369,6 +369,8 @@ pub(crate) struct Shared {
     /// Whether the session has stopped, in which case nothing starts the
     /// client again.
     stopped: Arc<AtomicBool>,
+    /// How its connections fare, over all its clients.
+    counts: Arc<crate::metrics::Counts>,
     /// The addresses the application gives for names.
     names: Mutex<crate::names::Names>,
     /// The client authorization keys, by service.
@@ -1250,11 +1252,7 @@ impl ConnectRelay for OwnRelays {
     fn connect(&self, relay: std::net::SocketAddr) -> RelayConnecting<'_> {
         Box::pin(async move {
             self.admit(relay)?;
-            if self
-                .only
-                .as_ref()
-                .is_some_and(|only| only.is_a_program(relay))
-            {
+            if self.is_a_program(relay) {
                 return crate::direct::relay(relay, self.setup.as_ref()).await;
             }
             self.went.begun.fetch_add(1, Ordering::Relaxed);
@@ -1262,6 +1260,11 @@ impl ConnectRelay for OwnRelays {
             self.went.note(&connected);
             connected
         })
+    }
+
+    fn is_a_program(&self, relay: std::net::SocketAddr) -> bool {
+        let only = self.only.as_ref();
+        only.is_some_and(|only| only.is_a_program(relay))
     }
 
     // Not an exposure: like the connection to a relay, it is what reaching
@@ -1338,6 +1341,7 @@ impl Session {
                 obsolete: AtomicBool::new(false),
                 starting: StartLock::default(),
                 stopped: Arc::default(),
+                counts: Arc::default(),
                 names: Mutex::new(config.names.clone()),
                 keys: Mutex::new(
                     client_keys
@@ -1430,6 +1434,37 @@ impl Session {
     /// goes.
     pub fn is_started(&self) -> bool {
         self.shared.started().is_some()
+    }
+
+    /// Returns how the session's connections fare now, for an application that
+    /// shows it.
+    ///
+    /// It is cheap and never waits, so an application may read it every second
+    /// or so. It does not start the session, and nothing is sent to find
+    /// anything out. For what changes rarely, such as going offline, the
+    /// session also [reports events](crate::Config::on_event).
+    pub fn metrics(&self) -> crate::Metrics {
+        use crate::Condition;
+        let shared = &self.shared;
+        let client = shared.started();
+        let condition = match &client {
+            None if shared.may_start().is_err() => Condition::NotStarted,
+            // Between two clients, as while it changes its way.
+            None if shared.offline.load(Ordering::SeqCst) => Condition::Offline,
+            None if shared.left.load(Ordering::SeqCst)
+                || shared.starts.load(Ordering::SeqCst) > 0
+                || shared.changes.load(Ordering::SeqCst) > 0 =>
+            {
+                Condition::Starting
+            }
+            None => Condition::NotStarted,
+            Some(client) if client.tor.is_asleep() => Condition::Suspended,
+            Some(_) if shared.offline.load(Ordering::SeqCst) => Condition::Offline,
+            Some(client) if client.tor.is_stalled() => Condition::Stalled,
+            Some(_) => Condition::Online,
+        };
+        let holding = client.map(|client| client.tor.holding());
+        shared.counts.read(condition, holding.unwrap_or_default())
     }
 
     /// Returns the way by which the session reaches the Tor network,
@@ -3141,7 +3176,8 @@ impl Shared {
         if let Some(client) = self.started() {
             return Ok(client);
         }
-        self.start_with(&mut starting, events).await
+        // Boxed, so that a caller's own future, which holds this one, is small.
+        Box::pin(self.start_with(&mut starting, events)).await
     }
 
     /// Starts the client with `starting`, and puts it in place.
@@ -3370,6 +3406,7 @@ impl Shared {
                         way,
                         bridges,
                         went,
+                        counts: Arc::clone(&self.counts),
                     };
                     return Ok((client, warm));
                 }
@@ -3862,7 +3899,13 @@ impl Shared {
         let gauge = crate::arti::Gauge::default();
         let relays = Arc::new(OwnRelays::by(way, ways.bridges, &self.reach, &self.config));
         let connect = Arc::clone(&relays) as Arc<dyn ConnectRelay>;
-        let mut starting = std::pin::pin!(Tor::start(dir, connect, ways, begun, &gauge));
+        let mut starting = Box::pin(Tor::start(
+            dir,
+            (connect, Arc::clone(&self.counts)),
+            ways,
+            begun,
+            &gauge,
+        ));
         let mut started = None;
         let mut looked = std::time::Instant::now();
         finder.begin();
@@ -4034,6 +4077,7 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
                         .filter(|_| awake < now);
                     let blockage = own.tor.blockage().or(silence.map(|silence| silence.why));
                     let unanswered = own.tor.unanswered().then_some(Blockage::TorUnreachable);
+                    own.tor.look_again();
                     let told = match blockage.or(unanswered) {
                         None => health.online(),
                         // Relays were tried for it, so it is no guess.
@@ -5062,11 +5106,33 @@ mod tests {
             way,
             bridges,
             went: Arc::default(),
+            counts: Arc::default(),
         });
         session
             .shared
             .take_in(&mut Starting::default(), client)
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_metrics_say_how_the_session_fares() {
+        use crate::Condition;
+        let session = Session::new(offline("underneath-test-metrics")).unwrap();
+        let fares = || session.metrics().condition;
+        assert_eq!(fares(), Condition::NotStarted);
+        let dir = folder("metrics");
+        let client = placed(&session, &dir, Way::Relays);
+        assert_eq!(fares(), Condition::Online);
+        session.shared.offline.store(true, Ordering::SeqCst);
+        assert_eq!(fares(), Condition::Offline);
+        client.tor.sleep(true);
+        assert_eq!(fares(), Condition::Suspended);
+        let metrics = session.metrics();
+        assert_eq!((metrics.relay_connections, metrics.streams_opened), (0, 0));
+        session.stop();
+        assert_eq!(fares(), Condition::NotStarted);
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5639,6 +5705,7 @@ mod tests {
             way: Way::Relays,
             bridges: Vec::new(),
             went: Arc::default(),
+            counts: Arc::default(),
         });
         let client = session
             .shared
@@ -5659,6 +5726,7 @@ mod tests {
             way: Way::Relays,
             bridges: Vec::new(),
             went: Arc::default(),
+            counts: Arc::default(),
         });
         let refused = session
             .shared
@@ -5683,6 +5751,7 @@ mod tests {
             way: Way::Relays,
             bridges: Vec::new(),
             went: Arc::default(),
+            counts: Arc::default(),
         });
         let client = session
             .shared

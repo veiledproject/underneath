@@ -16,10 +16,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
-use underneath_system::tcp::{Awaiting, awaiting};
+use underneath_system::tcp::{Awaiting, Connection, connection};
 
 use super::entries::Entries;
 use crate::direct::ConnectRelay;
+use crate::metrics::Counts;
 
 /// A connection to a relay or a bridge that fails once its other end has
 /// gone silent and is of no more use.
@@ -28,6 +29,7 @@ pub(super) struct Link {
     relay: SocketAddr,
     entries: Entries,
     connect: Arc<dyn ConnectRelay>,
+    counts: Arc<Counts>,
     silence: Silence,
     /// Finds out about the connection while it is silent, and is done once
     /// the connection is to be given up.
@@ -41,6 +43,7 @@ impl Link {
         relay: SocketAddr,
         entries: Entries,
         connect: Arc<dyn ConnectRelay>,
+        counts: Arc<Counts>,
     ) -> Self {
         // What is written is whole already, and small data is not to wait for
         // an acknowledgement of what came before. With a transport, the length
@@ -52,6 +55,7 @@ impl Link {
             relay,
             entries,
             connect,
+            counts,
             silence: Silence::default(),
             doubt: None,
         }
@@ -60,7 +64,7 @@ impl Link {
     /// Fails once the connection is to be given up, and has the task woken
     /// when it is.
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        while let Some(change) = self.silence.poll(cx, &self.stream) {
+        while let Some(change) = self.silence.poll(cx, &self.stream, &self.counts) {
             if let Some(doubt) = self.doubt.take() {
                 doubt.abort();
             }
@@ -178,8 +182,23 @@ impl Silence {
 
     /// Looks at `stream` when it is time to, returns a change if there is
     /// one, and has the task woken for the next look otherwise.
-    fn poll(&mut self, cx: &mut Context<'_>, stream: &TcpStream) -> Option<Change> {
-        self.poll_with(cx, || awaiting(stream))
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &TcpStream,
+        counts: &Counts,
+    ) -> Option<Change> {
+        self.poll_with(cx, || {
+            let Connection {
+                awaiting,
+                round_trip,
+                ..
+            } = connection(stream)?;
+            if let Some(round_trip) = round_trip {
+                counts.round_trip(round_trip);
+            }
+            Some(awaiting)
+        })
     }
 
     fn poll_with(

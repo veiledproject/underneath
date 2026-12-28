@@ -321,8 +321,9 @@ impl Net {
     /// lookup through Tor takes a path (circuit) of its own, which no other
     /// connection or lookup shares, through this handle or any other.
     ///
-    /// This is optional, and slower: each connection waits for a circuit to
-    /// be built for it. An application gains by it when no two of its
+    /// This is optional, and slower where connections are many: each takes a
+    /// circuit built for it alone, and waits for one if none is ready. An
+    /// application gains by it when no two of its
     /// connections should be linkable by their path, such as dials on
     /// behalf of different peers. It replaces any key set by
     /// [`Net::isolated`], and [`Net::isolated`] on the handle it returns

@@ -21,6 +21,7 @@ use super::silence::Link;
 use super::trial::{Progress, Watched};
 use crate::bridge::Stage;
 use crate::direct::ConnectRelay;
+use crate::metrics::Counts;
 
 /// How long a trial connection to a relay may take.
 const TRIAL: Duration = Duration::from_secs(10);
@@ -35,6 +36,7 @@ pub(crate) struct Relays {
     connect: Arc<dyn ConnectRelay>,
     open: Arc<Mutex<Open>>,
     entries: Entries,
+    counts: Arc<Counts>,
     /// Where a trial of a bridge notes how far it has come.
     progress: Option<Arc<Progress>>,
 }
@@ -115,16 +117,20 @@ struct Held {
     /// The relay it is connected to; `None` until Arti has said which
     /// bridge a transport built in is to reach.
     relay: Option<SocketAddr>,
+    /// Whether it is connected. One by a transport built in is held before.
+    made: bool,
     cut: oneshot::Sender<()>,
     gone: oneshot::Receiver<()>,
 }
 
 impl Relays {
-    pub(crate) fn new(connect: Arc<dyn ConnectRelay>) -> Self {
+    /// Connects by `connect`, and counts in `counts` what passes.
+    pub(crate) fn new(connect: Arc<dyn ConnectRelay>, counts: Arc<Counts>) -> Self {
         Self {
             connect,
             open: Arc::default(),
             entries: Entries::default(),
+            counts,
             progress: None,
         }
     }
@@ -138,8 +144,20 @@ impl Relays {
         };
         Self {
             progress: Some(progress),
-            ..Self::new(Arc::new(connect))
+            ..Self::new(Arc::new(connect), Arc::default())
         }
+    }
+
+    /// Returns how many connections to relays are open.
+    pub(super) fn count(&self) -> usize {
+        let open = crate::locked(&self.open);
+        open.connections.values().filter(|held| held.made).count()
+    }
+
+    /// Returns whether a relay went silent, and what became of it is not known
+    /// yet, or none answers.
+    pub(super) fn stalled(&self) -> bool {
+        self.entries.stalled()
     }
 
     /// Limits how many new relays are connected to from here on.
@@ -156,9 +174,19 @@ impl Relays {
         self.entries.enter(&*self.connect).await
     }
 
+    /// Returns whether a relay is known to work.
+    pub(super) fn work(&self) -> bool {
+        self.entries.work()
+    }
+
     /// Returns whether no relay answers any more, where that is known.
     pub(crate) fn unanswered(&self) -> bool {
         self.entries.unanswered()
+    }
+
+    /// Has the relays tried again, if none answered and it is time to.
+    pub(super) fn look_again(&self) {
+        self.entries.look_again(Arc::clone(&self.connect));
     }
 
     /// Returns how many bytes have arrived from relays.
@@ -180,14 +208,23 @@ impl Relays {
         let mut open = crate::locked(&self.open);
         let number = open.made;
         open.made += 1;
-        open.connections.insert(number, Held { relay, cut, gone });
+        let made = matches!(stream, Carrier::Direct(_));
+        let held = Held {
+            relay,
+            made,
+            cut,
+            gone,
+        };
+        open.connections.insert(number, held);
         RelayStream {
             stream,
             attempt,
+            counts: Arc::clone(&self.counts),
             cuts: Some(cuts),
             listed: Listed {
                 open: Arc::clone(&self.open),
                 number,
+                made,
                 _going: going,
             },
         }
@@ -265,6 +302,8 @@ impl Relays {
 struct Listed {
     open: Arc<Mutex<Open>>,
     number: u64,
+    /// Whether it was noted as made.
+    made: bool,
     _going: oneshot::Sender<()>,
 }
 
@@ -273,6 +312,15 @@ impl Listed {
     fn reaches(&self, relay: SocketAddr) {
         if let Some(held) = crate::locked(&self.open).connections.get_mut(&self.number) {
             held.relay = Some(relay);
+        }
+    }
+
+    /// Notes that the connection is made.
+    fn is_made(&mut self) {
+        if !std::mem::replace(&mut self.made, true)
+            && let Some(held) = crate::locked(&self.open).connections.get_mut(&self.number)
+        {
+            held.made = true;
         }
     }
 }
@@ -295,6 +343,7 @@ enum Carrier {
 pub(crate) struct RelayStream {
     stream: Carrier,
     attempt: Attempt,
+    counts: Arc<Counts>,
     /// Completes when the connection is cut; `None` once it has been.
     cuts: Option<oneshot::Receiver<()>>,
     /// Dropped last, so the connection counts as gone once it is closed.
@@ -302,6 +351,14 @@ pub(crate) struct RelayStream {
 }
 
 impl RelayStream {
+    /// Counts what was `written`, and returns it.
+    fn wrote(&self, written: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if let Poll::Ready(Ok(bytes)) = written {
+            self.counts.sent(bytes);
+        }
+        written
+    }
+
     /// Fails once the connection has been cut, and wakes the task when it
     /// is.
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
@@ -332,12 +389,17 @@ impl futures_io::AsyncRead for RelayStream {
                 tokio::io::AsyncRead::poll_read(Pin::new(stream), cx, &mut read)
             }
             Carrier::BuiltIn(carried) => {
-                carried.poll_read(cx, &mut read, |bridge| this.listed.reaches(bridge))
+                let polled = carried.poll_read(cx, &mut read, |bridge| this.listed.reaches(bridge));
+                if carried.is_open() {
+                    this.listed.is_made();
+                }
+                polled
             }
         };
         let arrived = read.filled().len();
         if arrived > 0 {
             this.attempt.arrived(arrived);
+            this.counts.received(arrived);
         }
         polled.map_ok(|()| arrived)
     }
@@ -350,12 +412,13 @@ impl futures_io::AsyncWrite for RelayStream {
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
-        match &mut self.stream {
+        let written = match &mut self.stream {
             Carrier::Direct(stream) => {
                 tokio::io::AsyncWrite::poll_write(Pin::new(stream), cx, data)
             }
             Carrier::BuiltIn(carried) => carried.poll_write(cx, data),
-        }
+        };
+        self.wrote(written)
     }
 
     fn poll_write_vectored(
@@ -364,12 +427,13 @@ impl futures_io::AsyncWrite for RelayStream {
         data: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
-        match &mut self.stream {
+        let written = match &mut self.stream {
             Carrier::Direct(stream) => {
                 tokio::io::AsyncWrite::poll_write_vectored(Pin::new(stream), cx, data)
             }
             Carrier::BuiltIn(carried) => carried.poll_write_vectored(cx, data),
-        }
+        };
+        self.wrote(written)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -436,7 +500,7 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
                 let carried = Carried::new(
                     transport,
                     Arc::clone(&self.connect),
-                    self.entries.clone(),
+                    (self.entries.clone(), Arc::clone(&self.counts)),
                     self.progress.clone(),
                 );
                 let attempt = Attempt::new(&self.open, None);
@@ -456,11 +520,20 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
                 // relay alone for longer.
                 Entries::pause().await;
             };
+            // How far away a program on this machine is says nothing, and nor
+            // does what was measured before it.
+            let counts = if self.connect.is_a_program(*address) {
+                self.counts.round_trip(Duration::ZERO);
+                Arc::default()
+            } else {
+                Arc::clone(&self.counts)
+            };
             let link = Link::new(
                 stream,
                 *address,
                 self.entries.clone(),
                 Arc::clone(&self.connect),
+                counts,
             );
             if let Some(progress) = &self.progress {
                 // No transport comes in between.
@@ -627,7 +700,7 @@ mod tests {
         let (_one, first) = listen();
         let (two, second) = listen();
         let way = Arc::new(Way::default());
-        let relays = Relays::new(Arc::clone(&way) as Arc<dyn ConnectRelay>);
+        let relays = Relays::new(Arc::clone(&way) as Arc<dyn ConnectRelay>, Arc::default());
         let options = tor_rtcompat::TcpConnectOptions::default();
         let mut cut = relays.connect(&first, &options).await.unwrap();
         let kept = relays.connect(&second, &options).await.unwrap();

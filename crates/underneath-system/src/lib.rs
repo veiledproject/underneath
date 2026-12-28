@@ -14,8 +14,8 @@
 //! - [`machine::identifier`]: the identifier the system gives the machine;
 //! - [`interface::index`]: the index of a network interface, from its
 //!   name, opening no socket;
-//! - [`tcp::awaiting`]: whether the other end of a TCP connection has yet to
-//!   acknowledge something sent;
+//! - [`tcp::connection`]: whether the other end of a TCP connection has yet to
+//!   acknowledge something sent, and how far away it is;
 //! - [`pipe`]: on Windows, which accounts may open a named pipe, and which
 //!   account has.
 //!

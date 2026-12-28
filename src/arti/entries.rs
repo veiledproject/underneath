@@ -24,6 +24,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::combinators::both;
 use crate::direct::ConnectRelay;
 
 /// How many new relays may be on trial, or have answered lately, at a time:
@@ -50,6 +51,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// long one trial may take.
 const AGAIN: Duration = Duration::from_millis(250);
 const TRIAL: Duration = Duration::from_secs(3);
+
+/// How often the relays are tried again while none answers and no stream is
+/// asked for.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 /// How long a relay that went silent is left alone, once another answers.
 const LEFT_ALONE: Duration = Duration::from_secs(30);
@@ -89,6 +94,8 @@ struct State {
     /// Whether no relay answers, neither one that went silent nor another that
     /// was tried since.
     unanswered: bool,
+    /// When the relays were last tried for that.
+    looked_again: Option<Instant>,
     /// The number of the next turn.
     next: u64,
     /// The relays that have answered.
@@ -159,6 +166,12 @@ impl Entries {
         .map_err(|_| std::io::ErrorKind::TimedOut.into())
     }
 
+    /// Returns whether a circuit may be asked for freely.
+    pub(super) fn work(&self) -> bool {
+        let state = crate::locked(&self.0.state);
+        state.doubted == 0 && (!state.limited || state.works)
+    }
+
     /// Returns what a stream that asks for a circuit does next.
     fn next(&self) -> Next {
         let mut state = crate::locked(&self.0.state);
@@ -225,6 +238,12 @@ impl Entries {
         crate::locked(&self.0.state).unanswered
     }
 
+    /// Returns whether a connection is in doubt, or no relay answers.
+    pub(super) fn stalled(&self) -> bool {
+        let state = crate::locked(&self.0.state);
+        state.doubted > 0 || state.unanswered
+    }
+
     /// Fails if `relay` went silent a short while ago, so that Arti goes to
     /// the next one at once.
     pub(super) fn check(&self, relay: SocketAddr) -> std::io::Result<()> {
@@ -278,7 +297,7 @@ impl Entries {
                     .collect()
             };
             // The others have as long as the relay itself.
-            let (same, other) = tokio::join!(reached(vec![relay]), reached(others));
+            let (same, other) = both(reached(vec![relay]), reached(others)).await;
             {
                 let mut state = crate::locked(&self.0.state);
                 state.unanswered = !same && !other;
@@ -294,6 +313,40 @@ impl Entries {
             }
             Self::pause().await;
         }
+    }
+
+    /// Has relays that answered before tried again, if none did when they last
+    /// were, nothing else tries them, and it is time to. An idle client opens
+    /// no connection, and so would not find out that it could.
+    pub(super) fn look_again(&self, connect: Arc<dyn ConnectRelay>) {
+        self.look_again_by(|relays| async move { reached(&*connect, &relays).await });
+    }
+
+    /// Does as [`Entries::look_again`], with `reached` as in
+    /// [`Entries::doubt_by`].
+    fn look_again_by<F: Future<Output = bool> + Send + 'static>(
+        &self,
+        reached: impl FnOnce(Vec<SocketAddr>) -> F,
+    ) {
+        let relays: Vec<SocketAddr> = {
+            let mut state = crate::locked(&self.0.state);
+            let now = Instant::now();
+            if !state.unanswered
+                || state.doubted > 0
+                || state.looked_again.is_some_and(|at| now - at < LOOK_AGAIN)
+            {
+                return;
+            }
+            state.looked_again = Some(now);
+            state.known.iter().copied().take(MOST_NEW).collect()
+        };
+        let entries = self.clone();
+        let reached = reached(relays);
+        tokio::spawn(async move {
+            if reached.await {
+                entries.answers();
+            }
+        });
     }
 
     /// Waits before a relay is tried again.
@@ -686,6 +739,30 @@ mod tests {
         let second = waiting(&entries).await;
         trying.abort();
         let _scout = scout(second.await.unwrap());
+    }
+
+    /// An idle client opens no connection by which it would find out.
+    #[tokio::test(start_paused = true)]
+    async fn the_relays_are_tried_again_while_none_answers() {
+        let entries = without_a_relay().await;
+        entries.look_again_by(|_| async { panic!("tried while nothing is wrong") });
+
+        crate::locked(&entries.0.state).unanswered = true;
+        entries.look_again_by(|relays| async move { relays != [relay(1)] });
+        settle().await;
+        assert!(entries.unanswered());
+        // Not again at once.
+        entries.look_again_by(|_| async { true });
+        settle().await;
+        assert!(entries.unanswered());
+        tokio::time::sleep(LOOK_AGAIN).await;
+        entries.look_again_by(|_| async { true });
+        settle().await;
+        assert!(!entries.unanswered());
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     #[tokio::test(start_paused = true)]

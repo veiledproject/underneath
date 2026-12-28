@@ -86,6 +86,14 @@ const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        id: "metrics",
+        summary: "How a session's connections fare: its condition, its paths, the time they take \
+                  and what passes, for an application that shows it.",
+        rust_only: false,
+        feature: None,
+        items: &["Session::metrics", "Metrics", "Condition", "Condition::*"],
+    },
+    Group {
         id: "version",
         summary: "The version of the core a program runs on.",
         rust_only: false,

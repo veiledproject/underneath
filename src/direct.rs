@@ -54,6 +54,13 @@ pub(crate) trait ConnectRelay: Send + Sync + 'static {
     /// [`ConnectRelay::find_server`] returned.
     fn connect(&self, relay: SocketAddr) -> RelayConnecting<'_>;
 
+    /// Returns whether `relay` is where a transport's program listens on this
+    /// machine.
+    fn is_a_program(&self, relay: SocketAddr) -> bool {
+        let _ = relay;
+        false
+    }
+
     /// Looks up the addresses of `server`, the name in a bridge's line of
     /// the server the bridge is behind, and returns those to connect to at
     /// `port`, of which there is at least one.
@@ -3071,20 +3078,23 @@ mod tests {
     #[test]
     fn a_connection_awaits_nothing_once_all_is_acknowledged() {
         use std::io::{Read as _, Write as _};
-        use underneath_system::tcp::{Awaiting, awaiting};
+        use underneath_system::tcp::{Awaiting, connection};
         let (mut near, mut far) = connected();
         near.write_all(b"hello").unwrap();
         far.read_exact(&mut [0; 5]).unwrap();
         // The acknowledgement can come a moment after the bytes.
         for _ in 0..200 {
-            match awaiting(&near) {
+            match connection(&near).map(|told| told.awaiting) {
                 // An emulator may not pass the question on.
                 None if cfg!(target_os = "linux") => return,
                 Some(Awaiting::Nothing) => return,
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
         }
-        panic!("not all acknowledged: {:?}", awaiting(&near));
+        panic!(
+            "not all acknowledged: {:?}",
+            connection(&near).map(|told| told.awaiting)
+        );
     }
 
     /// The far end's buffer fills up, so some of what is written is not
@@ -3092,13 +3102,19 @@ mod tests {
     #[test]
     fn a_connection_awaits_what_is_not_acknowledged() {
         use std::io::Write as _;
-        use underneath_system::tcp::{Awaiting, awaiting};
+        use underneath_system::tcp::{Awaiting, connection};
         let (mut near, _far) = connected();
         near.set_nonblocking(true).unwrap();
         while near.write(&[0; 4096]).is_ok() {}
-        assert_ne!(awaiting(&near), Some(Awaiting::Nothing));
+        assert_ne!(
+            connection(&near).map(|told| told.awaiting),
+            Some(Awaiting::Nothing)
+        );
         if !cfg!(target_os = "linux") {
-            assert!(matches!(awaiting(&near), Some(Awaiting::Answer(_))));
+            assert!(matches!(
+                connection(&near).map(|told| told.awaiting),
+                Some(Awaiting::Answer(_))
+            ));
         }
     }
 }

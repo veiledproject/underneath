@@ -239,8 +239,9 @@ fn explain(error: &std::io::Error) -> &'static str {
 
 - `LocalName`: a single label, or a name such as `printer.lan`. Give its
   address with `Config::resolve` or in the hosts file.
-- `TimedOut`, `NoPath`, `Reset`: paths through Tor fail now and then. A
-  few retries with a delay are reasonable. Send a request again only if
+- `TimedOut`, `NoPath`, `Reset`: paths through Tor fail now and then, and
+  `connect` has tried others by the time it fails. A few retries with a delay
+  are reasonable. Send a request again only if
   repeating it does no harm: the first may have arrived.
 - `ErrorKind` is `#[non_exhaustive]`: keep a wildcard arm.
 
@@ -298,6 +299,13 @@ A start fails with `ErrorKind::TorUnreachable` when nothing works, and does
 not try again by itself: say what `Event::NotReached` gave as the reason, and
 let the user try again. An application that shows "offline" after
 `Event::Offline` clears it on `Event::Online`.
+
+To show how the connections fare, read `session.metrics()`, every second if
+need be: it returns a `Metrics` with a `condition`, the bytes moved, how long
+connections take to open, and more. The totals only grow, so a rate is the
+difference of two readings. Don't open connections to measure with, and don't
+add retries for a connection that is slow to open: the library already tries
+up to three other paths before it fails.
 
 When the user gives a bridge while the program runs, call
 `session.set_reach(Reach::bridges([bridge])).await`. The session, its handles
