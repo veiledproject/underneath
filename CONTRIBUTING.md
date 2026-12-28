@@ -215,17 +215,13 @@ tags may use, and only once a maintainer has approved the run there.
 crates.io trusts the workflow in that environment through trusted
 publishing, and issues it a token for each release that lasts thirty
 minutes, and accepts no other token for the crates. A new crate
-needs one release with a token before crates.io can trust the workflow
-for it: a maintainer stores one that may only publish that crate as the
-secret `CRATES_IO_TOKEN` of the environment `release`. Once the crate is on
-crates.io, even if the release then failed, configure trusted publishing
-for it and delete the secret, which the next release would otherwise use.
+needs one release with a token of its own before crates.io can trust the
+workflow for it.
 
 A version on crates.io can never be replaced. If a check fails before
 publishing, fix it on `main`, delete the tag, and tag again. If publishing
-stopped after `underneath-transports` alone, run the failed job again: it
-passes over that crate. If it stopped later but before `underneath`, release
-all four at the next patch version, since a companion's version is taken. If a published
+stopped after a companion but before `underneath`, release all four at the
+next patch version, since the companion's version is taken. If a published
 version is broken, yank it with `cargo yank` and release a new patch
 version. After a release, start the next entry in `CHANGELOG.md` under
 `## [Unreleased]`.
