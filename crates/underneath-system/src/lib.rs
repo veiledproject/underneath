@@ -14,6 +14,8 @@
 //! - [`machine::identifier`]: the identifier the system gives the machine;
 //! - [`interface::index`]: the index of a network interface, from its
 //!   name, opening no socket;
+//! - [`tcp::awaiting`]: whether the other end of a TCP connection has yet to
+//!   acknowledge something sent;
 //! - [`pipe`]: on Windows, which accounts may open a named pipe, and which
 //!   account has.
 //!
@@ -25,8 +27,9 @@
 //! - **Inputs are checked before a call.** A path must be absolute, within
 //!   a length limit, and free of NUL bytes and parent components; anything
 //!   else is refused without a call. So is a malformed interface name or
-//!   account identifier. A pipe's handle is one the caller holds open. Every
-//!   other argument is a constant of this crate.
+//!   account identifier. A pipe's handle is one the caller holds open, and so
+//!   is a socket, which is borrowed for the call. Every other argument is a
+//!   constant of this crate.
 //! - **Memory is the crate's own.** A call writes only into a buffer of a
 //!   fixed size that the crate holds on the stack, and is told that size.
 //!   No pointer comes from the caller, and none is kept. The one memory of
@@ -72,6 +75,8 @@
 //!   from within the bytes the system wrote
 //!   (`a_tokens_user_is_read_only_from_within_what_was_written`, and
 //!   `stand_in.rs`).
+//! - **What a connection awaits comes only from a whole answer**
+//!   (`a_connection_is_told_only_from_a_whole_answer`).
 //! - **The machine's identifier is the system's**, the same text as
 //!   `ioreg` prints on macOS and `reg` on Windows, so a value kept under it
 //!   is found again (`tests/promises.rs`).
@@ -90,6 +95,7 @@ pub mod open;
 pub mod pipe;
 #[cfg(test)]
 mod stand_in;
+pub mod tcp;
 
 /// Returns `text`, which must be ASCII with no NUL, as NUL-terminated
 /// UTF-16 of exactly `N` units. Used for constants alone, where any fault

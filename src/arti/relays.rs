@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 
 use super::built_in::Carried;
 use super::entries::{Enter, Entries, Turn};
+use super::silence::Link;
 use super::trial::{Progress, Watched};
 use crate::bridge::Stage;
 use crate::direct::ConnectRelay;
@@ -155,6 +156,11 @@ impl Relays {
         self.entries.enter(&*self.connect).await
     }
 
+    /// Returns whether no relay answers any more, where that is known.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.entries.unanswered()
+    }
+
     /// Returns how many bytes have arrived from relays.
     pub(crate) fn arrived(&self) -> u64 {
         crate::locked(&self.open).arrived
@@ -280,7 +286,7 @@ impl Drop for Listed {
 /// What carries a connection to a relay.
 enum Carrier {
     /// The connection itself.
-    Direct(tokio::net::TcpStream),
+    Direct(Link),
     /// A transport built in, over the connection to a bridge.
     BuiltIn(Carried),
 }
@@ -307,7 +313,7 @@ impl RelayStream {
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
-            "the session reconnects to the Tor network",
+            "the connection to the relay was replaced",
         ))
     }
 }
@@ -427,13 +433,18 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
     {
         Box::pin(async move {
             if let Some(transport) = super::built_in::at(*address) {
-                let carried =
-                    Carried::new(transport, Arc::clone(&self.connect), self.progress.clone());
+                let carried = Carried::new(
+                    transport,
+                    Arc::clone(&self.connect),
+                    self.entries.clone(),
+                    self.progress.clone(),
+                );
                 let attempt = Attempt::new(&self.open, None);
                 return Ok(self.hold(attempt, None, Carrier::BuiltIn(carried)));
             }
             // Before the attempt begins: one that waited in vain says nothing
             // about the network.
+            self.entries.check(*address)?;
             let turn = self.entries.turn(*address).await?;
             let attempt = Attempt::new(&self.open, Some(turn));
             let stream = loop {
@@ -445,11 +456,17 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
                 // relay alone for longer.
                 Entries::pause().await;
             };
+            let link = Link::new(
+                stream,
+                *address,
+                self.entries.clone(),
+                Arc::clone(&self.connect),
+            );
             if let Some(progress) = &self.progress {
                 // No transport comes in between.
                 progress.pass(Stage::Transport);
             }
-            Ok(self.hold(attempt, Some(*address), Carrier::Direct(stream)))
+            Ok(self.hold(attempt, Some(*address), Carrier::Direct(link)))
         })
     }
 

@@ -197,10 +197,10 @@ struct Allowed {
 /// fails the check, so the list stays in step with the code.
 const ALLOWED: &[Allowed] = &[
     Allowed {
-        file: "src/arti/relays.rs",
+        file: "src/arti/silence.rs",
         names: &["tokio::net::TcpStream"],
-        why: "holds the connection to a relay that the direct module made, as Arti's runtime \
-              takes it",
+        why: "holds the connection to a relay that the direct module made, and asks the system \
+              what the relay has acknowledged on it",
     },
     Allowed {
         file: "src/net/tcp/stream.rs",
@@ -338,10 +338,17 @@ const ALLOWED: &[Allowed] = &[
             "libc::timespec",
             "libc::gethostuuid",
             "libc::if_nametoindex",
+            "libc::TCP_INFO",
+            "libc::tcp_info",
+            "libc::TCP_CONNECTION_INFO",
+            "libc::socklen_t",
+            "libc::getsockopt",
+            "libc::IPPROTO_TCP",
         ],
         why: "asks what file system a folder is on, reads the machine's hardware UUID, and \
               finds an interface's index in the list of interfaces on Apple's systems and \
-              the BSDs, where it opens no socket; none reaches the network",
+              the BSDs, where it opens no socket, and asks what the system knows of a \
+              connection it is given; none reaches the network",
     },
     Allowed {
         file: "src/state/identity.rs",
@@ -464,9 +471,9 @@ const CALLING: &[Calling] = &[
     },
     Calling {
         file: "src/arti/entries.rs",
-        calls: &[(".connect", 1)],
-        why: "a trial of a relay the client has entered by before, while there is no network, \
-              handed to the connector the direct module gave, which makes it",
+        calls: &[(".connect", 2)],
+        why: "trials of relays the client has entered by before, while there is no network or a \
+              connection to one is silent, handed to the connector the direct module gave, which makes it",
     },
     Calling {
         file: "src/arti/relays.rs",

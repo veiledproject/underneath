@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -50,6 +51,14 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_millis(250);
 const TRIAL: Duration = Duration::from_secs(3);
 
+/// How long a relay that went silent is left alone, once another answers.
+const LEFT_ALONE: Duration = Duration::from_secs(30);
+
+/// How long a silent connection has at most to answer again once its relay
+/// does. It has as long as the silence lasted: the system doubles the pause
+/// each time it sends again, so its next try comes within that.
+const TO_ANSWER: Duration = Duration::from_secs(10);
+
 /// How many relays that answered are remembered before they are forgotten.
 const MOST_KNOWN: usize = 1024;
 
@@ -73,6 +82,13 @@ struct State {
     works: bool,
     network: Network,
     scouts: usize,
+    /// How many connections are in doubt, their relays being silent.
+    doubted: usize,
+    /// The relays that went silent, and until when each is left alone.
+    left_alone: HashMap<SocketAddr, Instant>,
+    /// Whether no relay answers, neither one that went silent nor another that
+    /// was tried since.
+    unanswered: bool,
     /// The number of the next turn.
     next: u64,
     /// The relays that have answered.
@@ -103,6 +119,13 @@ impl State {
         self.next += 1;
         self.new.insert(number, None);
         Some(number)
+    }
+
+    fn know(&mut self, relay: SocketAddr) {
+        if self.known.len() >= MOST_KNOWN {
+            self.known.clear();
+        }
+        self.known.insert(relay);
     }
 }
 
@@ -139,6 +162,10 @@ impl Entries {
     /// Returns what a stream that asks for a circuit does next.
     fn next(&self) -> Next {
         let mut state = crate::locked(&self.0.state);
+        // Arti would put a new circuit on a connection in doubt.
+        if state.doubted > 0 {
+            return Next::Wait;
+        }
         if !state.limited || state.works {
             return Next::Enter(Enter::Freely);
         }
@@ -169,6 +196,9 @@ impl Entries {
             Network::There => Network::Gone,
             Network::Gone | Network::Tried => was,
         };
+        if connected.is_ok() {
+            state.unanswered = false;
+        }
         let changed = state.network != was;
         let again = no_network && state.limited && !state.works && state.known.contains(&relay);
         drop(state);
@@ -176,6 +206,94 @@ impl Entries {
             self.0.changed.notify_waiters();
         }
         again
+    }
+
+    /// Notes that the bridge at `bridge` takes connections.
+    pub(super) fn knows(&self, bridge: SocketAddr) {
+        let mut state = crate::locked(&self.0.state);
+        state.know(bridge);
+        state.unanswered = false;
+    }
+
+    /// Notes that a relay answers again on a connection that was silent.
+    pub(super) fn answers(&self) {
+        crate::locked(&self.0.state).unanswered = false;
+    }
+
+    /// Returns whether no relay answers, though the system may see a network.
+    pub(super) fn unanswered(&self) -> bool {
+        crate::locked(&self.0.state).unanswered
+    }
+
+    /// Fails if `relay` went silent a short while ago, so that Arti goes to
+    /// the next one at once.
+    pub(super) fn check(&self, relay: SocketAddr) -> std::io::Result<()> {
+        let mut state = crate::locked(&self.0.state);
+        let now = Instant::now();
+        state.left_alone.retain(|_, until| *until > now);
+        if state.left_alone.contains_key(&relay) {
+            return Err(std::io::Error::other("the relay went silent"));
+        }
+        Ok(())
+    }
+
+    /// Finds out what became of a silent connection to `relay`, while streams
+    /// wait. Returns once the connection is to be cut: the relay answers a new
+    /// one but not this, or it answers none and another relay does. While none
+    /// answers, the network is gone, and the connection may outlast that, for
+    /// up to [`PATIENCE`].
+    ///
+    /// Dropped when the connection answers again or ends. `silent` says how
+    /// long it has been silent.
+    pub(super) async fn doubt(
+        &self,
+        relay: SocketAddr,
+        silent: Duration,
+        connect: Arc<dyn ConnectRelay>,
+    ) {
+        self.doubt_by(relay, silent, |relays| {
+            let connect = Arc::clone(&connect);
+            async move { reached(&*connect, &relays).await }
+        })
+        .await;
+    }
+
+    /// Does as [`Entries::doubt`], with `reached` saying whether any of the
+    /// relays it is given takes a connection.
+    async fn doubt_by<F: Future<Output = bool>>(
+        &self,
+        relay: SocketAddr,
+        silent: Duration,
+        reached: impl Fn(Vec<SocketAddr>) -> F,
+    ) {
+        let _doubted = Doubted::new(self);
+        let began = Instant::now();
+        while began.elapsed() < PATIENCE {
+            let others: Vec<SocketAddr> = {
+                let state = crate::locked(&self.0.state);
+                let known = state.known.iter().copied();
+                known
+                    .filter(|other| *other != relay)
+                    .take(MOST_NEW)
+                    .collect()
+            };
+            // The others have as long as the relay itself.
+            let (same, other) = tokio::join!(reached(vec![relay]), reached(others));
+            {
+                let mut state = crate::locked(&self.0.state);
+                state.unanswered = !same && !other;
+                if other && !same {
+                    state.left_alone.insert(relay, Instant::now() + LEFT_ALONE);
+                    return;
+                }
+            }
+            if same {
+                let so_far = silent.saturating_add(began.elapsed());
+                tokio::time::sleep(so_far.min(TO_ANSWER)).await;
+                return;
+            }
+            Self::pause().await;
+        }
     }
 
     /// Waits before a relay is tried again.
@@ -234,10 +352,7 @@ impl Turn {
             return;
         }
         let mut state = crate::locked(&self.entries.0.state);
-        if state.known.len() >= MOST_KNOWN {
-            state.known.clear();
-        }
-        state.known.insert(self.relay);
+        state.know(self.relay);
         state.open += 1;
         if let Some(number) = self.number {
             state.new.insert(number, Some(Instant::now()));
@@ -262,6 +377,46 @@ impl Drop for Turn {
             self.entries.0.changed.notify_waiters();
         }
     }
+}
+
+/// Counts a connection as in doubt until it is dropped.
+struct Doubted(Entries);
+
+impl Doubted {
+    fn new(entries: &Entries) -> Self {
+        crate::locked(&entries.0.state).doubted += 1;
+        Self(entries.clone())
+    }
+}
+
+impl Drop for Doubted {
+    fn drop(&mut self) {
+        let mut state = crate::locked(&self.0.0.state);
+        state.doubted = state.doubted.saturating_sub(1);
+        drop(state);
+        self.0.0.changed.notify_waiters();
+    }
+}
+
+/// Returns whether any of `relays` takes a connection, tried all at once.
+async fn reached(connect: &dyn ConnectRelay, relays: &[SocketAddr]) -> bool {
+    let mut trials: Vec<_> = relays.iter().map(|relay| connect.connect(*relay)).collect();
+    let any = std::future::poll_fn(|cx| {
+        let mut one = false;
+        trials.retain_mut(|trial| match trial.as_mut().poll(cx) {
+            Poll::Ready(tried) => {
+                one |= tried.is_ok();
+                false
+            }
+            Poll::Pending => true,
+        });
+        if one || trials.is_empty() {
+            Poll::Ready(one)
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::time::timeout(TRIAL, any).await.unwrap_or(false)
 }
 
 /// Returns whether a connection failed for want of a network, not for
@@ -541,5 +696,72 @@ mod tests {
             entries.turn(relay).await.unwrap().answered();
         }
         assert_eq!(crate::locked(&entries.0.state).known.len(), 1);
+    }
+
+    const SILENT: Duration = Duration::from_secs(5);
+
+    /// Returns how long it took to give up a silent connection to the first
+    /// relay, where `known` are the relays entered by before, while only those
+    /// `answering` take a connection.
+    async fn given_up(entries: &Entries, known: &[u8], answering: &[u8]) -> Duration {
+        for number in known {
+            entries.knows(relay(*number));
+        }
+        let began = Instant::now();
+        let answering: Vec<SocketAddr> = answering.iter().copied().map(relay).collect();
+        entries
+            .doubt_by(relay(1), SILENT, |tried| {
+                let any = tried.iter().any(|each| answering.contains(each));
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    any
+                }
+            })
+            .await;
+        began.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_relay_is_left_once_another_answers() {
+        let entries = Entries::default();
+        let took = given_up(&entries, &[1, 2], &[2]).await;
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(entries.check(relay(1)).is_err());
+        assert!(entries.check(relay(2)).is_ok());
+        tokio::time::sleep(LEFT_ALONE).await;
+        assert!(entries.check(relay(1)).is_ok());
+    }
+
+    /// The connection gets a moment to answer, and the relay is used again.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_to_a_relay_that_answers_is_replaced() {
+        let entries = Entries::default();
+        let took = given_up(&entries, &[1, 2], &[1, 2]).await;
+        assert!(took >= SILENT && took < 2 * SILENT, "{took:?}");
+        assert!(!entries.unanswered());
+        assert!(entries.check(relay(1)).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_kept_while_no_relay_answers() {
+        for known in [&[1, 2][..], &[1]] {
+            let entries = Entries::default();
+            let took = given_up(&entries, known, &[]).await;
+            assert!(took >= PATIENCE, "{took:?}");
+            assert!(entries.unanswered());
+            entries.answers();
+            assert!(!entries.unanswered());
+            assert!(entries.check(relay(1)).is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_wait_while_a_connection_is_in_doubt() {
+        let entries = Entries::default();
+        let doubted = Doubted::new(&entries);
+        let stream = waiting(&entries).await;
+        assert!(!stream.is_finished());
+        drop(doubted);
+        assert!(matches!(stream.await.unwrap(), Ok(Enter::Freely)));
     }
 }

@@ -4024,7 +4024,6 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
             }
             None => {
                 if now >= look_at {
-                    look_at = now + LOOK_EVERY;
                     // Asleep, it does not try to get anywhere, and what it
                     // did before says nothing about the network it wakes in.
                     if own.tor.is_asleep() {
@@ -4034,8 +4033,11 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
                         .read(own.tor.vain(), &own.went, awake, now)
                         .filter(|_| awake < now);
                     let blockage = own.tor.blockage().or(silence.map(|silence| silence.why));
-                    let told = match blockage {
+                    let unanswered = own.tor.unanswered().then_some(Blockage::TorUnreachable);
+                    let told = match blockage.or(unanswered) {
                         None => health.online(),
+                        // Relays were tried for it, so it is no guess.
+                        Some(why) if unanswered.is_some() => health.surely_offline(why),
                         Some(why) => {
                             health.offline(why, now);
                             health.settled(now)
@@ -4046,6 +4048,12 @@ async fn keep(shared: Weak<Shared>, client: Weak<Client>, mut changes: crate::ar
                         session.offline.store(offline, Ordering::SeqCst);
                         session.report(&event);
                     }
+                    look_at = now
+                        + if health.told_offline {
+                            LOOK_WHILE_OFFLINE
+                        } else {
+                            LOOK_EVERY
+                        };
                     // Without a network no other way is any better.
                     if silence.is_some_and(|silence| {
                         silence.why != Blockage::NoNetwork && silence.lasted >= LEAVE_AFTER
@@ -4091,6 +4099,10 @@ const LOOK_AT_HOLDERS: Duration = Duration::from_secs(1);
 
 /// How often the client's ability to carry traffic is checked.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
+
+/// How often it is checked while it is reported offline, so that the
+/// application soon hears that it is back.
+const LOOK_WHILE_OFFLINE: Duration = Duration::from_secs(1);
 
 /// How long the client must have been unable to carry traffic before it is
 /// reported offline: a moment of failed connections is not news.
@@ -4172,6 +4184,13 @@ impl Health {
         }
         let since = self.pending.map_or(now, |(since, _)| since);
         self.pending = Some((since, why));
+    }
+
+    /// Records that the client cannot carry traffic, because of `why`, beyond
+    /// doubt, and returns the event to report, if any.
+    fn surely_offline(&mut self, why: Blockage) -> Option<Event> {
+        self.pending = None;
+        (!std::mem::replace(&mut self.told_offline, true)).then_some(Event::Offline { why })
     }
 
     /// Returns the event to report as of `now`: offline, once it has
@@ -6441,6 +6460,11 @@ mod tests {
         assert_eq!(health.settled(start + OFFLINE_AFTER * 3), None);
         assert_eq!(health.online(), Some(Event::Online));
         assert_eq!(health.online(), None);
+        // What is certain is said at once, and once.
+        let why = Blockage::TorUnreachable;
+        assert_eq!(health.surely_offline(why), Some(Event::Offline { why }));
+        assert_eq!(health.surely_offline(why), None);
+        assert_eq!(health.online(), Some(Event::Online));
     }
 
     #[test]

@@ -77,6 +77,24 @@ pub(crate) struct Secured {
     pub(crate) set: bool,
 }
 
+/// A socket, as the system names one.
+#[cfg(unix)]
+pub(crate) type Handle = std::os::fd::RawFd;
+#[cfg(not(unix))]
+pub(crate) type Handle = usize;
+
+/// What the system answered for a TCP connection: its status, how many bytes
+/// it says it wrote, how many the fields below take, how much sent is not
+/// acknowledged, and a count that grows as anything arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Connection {
+    pub(crate) status: i32,
+    pub(crate) written: u64,
+    pub(crate) needed: u64,
+    pub(crate) unacknowledged: u64,
+    pub(crate) arrived: u64,
+}
+
 /// The calls the crate makes, each answering as the system did, unchecked.
 pub(crate) trait Calls {
     /// Asks for the file system of `path`, a checked, NUL-terminated path.
@@ -101,6 +119,8 @@ pub(crate) trait Calls {
     fn pipe_client_user(&self, pipe: usize) -> TokenUser;
     /// Asks for the user of this process.
     fn own_user(&self) -> TokenUser;
+    /// Asks for the state of the TCP connection `socket`.
+    fn connection(&self, socket: Handle) -> Connection;
 }
 
 /// The system's own calls. On a system without one, the call answers with
@@ -412,6 +432,133 @@ impl Calls for System {
             status: ABSENT.unsigned_abs(),
             data: [0; GUID_UNITS],
             size: 0,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn connection(&self, socket: Handle) -> Connection {
+        #[cfg(target_vendor = "apple")]
+        const ASKED: i32 = libc::TCP_CONNECTION_INFO;
+        #[cfg(target_os = "linux")]
+        const ASKED: i32 = libc::TCP_INFO;
+
+        // Where the two fields begin in what the system writes. The second is
+        // the later one.
+        #[cfg(target_os = "linux")]
+        const UNACKNOWLEDGED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_unacked);
+        #[cfg(target_os = "linux")]
+        const ARRIVED: usize = std::mem::offset_of!(libc::tcp_info, tcpi_segs_in);
+        // `tcpi_snd_sbbytes` and `tcpi_rxpackets` of `<netinet/tcp.h>`. The
+        // structure in `libc` has a whole integer for each of its one-bit
+        // fields, so the offsets there are not the system's.
+        #[cfg(target_vendor = "apple")]
+        const UNACKNOWLEDGED: usize = 32;
+        #[cfg(target_vendor = "apple")]
+        const ARRIVED: usize = 80;
+
+        // Larger than the structure of any system.
+        const SIZE: libc::socklen_t = 512;
+        let mut about = [0_u8; 512];
+        let failed = Connection {
+            status: ABSENT,
+            ..Connection::default()
+        };
+        let mut size = SIZE;
+        #[expect(
+            unsafe_code,
+            reason = "getsockopt(2), into a buffer of the crate's own"
+        )]
+        // SAFETY: `about` is a writable buffer of `size` bytes, which the call
+        // is told, and `size` a writable `socklen_t`. The call keeps neither
+        // pointer. A `socket` that is not one fails it.
+        let status = unsafe {
+            libc::getsockopt(
+                socket,
+                libc::IPPROTO_TCP,
+                ASKED,
+                about.as_mut_ptr().cast(),
+                &raw mut size,
+            )
+        };
+        let (Some((unacknowledged, _)), Some((arrived, after))) = (
+            about
+                .get(UNACKNOWLEDGED..)
+                .and_then(<[u8]>::split_first_chunk),
+            about.get(ARRIVED..).and_then(<[u8]>::split_first_chunk),
+        ) else {
+            return failed;
+        };
+        let needed = about.len().saturating_sub(after.len());
+        #[cfg(target_os = "linux")]
+        let arrived = u64::from(u32::from_ne_bytes(*arrived));
+        #[cfg(target_vendor = "apple")]
+        let arrived = u64::from_ne_bytes(*arrived);
+        Connection {
+            status,
+            written: u64::from(size),
+            needed: u64::try_from(needed).unwrap_or(u64::MAX),
+            unacknowledged: u64::from(u32::from_ne_bytes(*unacknowledged)),
+            arrived,
+        }
+    }
+
+    #[cfg(windows)]
+    fn connection(&self, socket: Handle) -> Connection {
+        use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
+
+        let failed = Connection {
+            status: ABSENT,
+            ..Connection::default()
+        };
+        // The version of the structure asked for.
+        let version = 0_u32;
+        let mut about = std::mem::MaybeUninit::<TCP_INFO_v0>::zeroed();
+        let (Ok(asked), Ok(size)) = (
+            u32::try_from(size_of_val(&version)),
+            u32::try_from(size_of::<TCP_INFO_v0>()),
+        ) else {
+            return failed;
+        };
+        let mut written = 0_u32;
+        #[expect(unsafe_code, reason = "WSAIoctl, into a buffer of the crate's own")]
+        // SAFETY: `version` is readable for `asked` bytes, `about` writable for
+        // `size`, and `written` a writable `u32`; all outlive the call, which
+        // is not overlapped and keeps none. A `socket` that is not one fails
+        // it.
+        let status = unsafe {
+            WSAIoctl(
+                socket,
+                SIO_TCP_INFO,
+                (&raw const version).cast(),
+                asked,
+                about.as_mut_ptr().cast(),
+                size,
+                &raw mut written,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if status != 0 {
+            return failed;
+        }
+        #[expect(unsafe_code, reason = "reading the structure the call filled")]
+        // SAFETY: `about` was zeroed, which is a valid value since every field
+        // is an integer or a `bool`, and the system writes a `bool` as 0 or 1.
+        let about = unsafe { about.assume_init() };
+        Connection {
+            status,
+            written: u64::from(written),
+            needed: u64::from(size),
+            unacknowledged: u64::from(about.BytesInFlight),
+            arrived: about.BytesIn.wrapping_add(u64::from(about.DupAcksIn)),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    fn connection(&self, _socket: Handle) -> Connection {
+        Connection {
+            status: ABSENT,
+            ..Connection::default()
         }
     }
 }

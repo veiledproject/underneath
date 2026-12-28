@@ -286,6 +286,17 @@ impl Network {
             &dir.join("cut.log"),
         ));
 
+        // A scenario starts no program, so it asks for silence by a file.
+        let silencer = dir.join("silencer.sh");
+        std::fs::write(&silencer, SILENCER).expect("written");
+        lifelines.push(lifelong(
+            Command::new("/bin/sh")
+                .arg(&silencer)
+                .arg(dir.join(SILENT))
+                .arg(dir.join(DONE)),
+            &dir.join("silencer.log"),
+        ));
+
         let bridge_identity = wait_for(&dir, || fingerprint(&node_folder(&dir, BRIDGE)));
         lifelines.extend(snowflake(&dir, &bridge_identity));
 
@@ -465,6 +476,59 @@ pub(crate) fn relays() -> HashSet<SocketAddr> {
     (1..=AUTHORITIES + RELAYS)
         .map(|node| SocketAddr::new(address(node).into(), OR_PORT))
         .collect()
+}
+
+/// The files by which a scenario asks for silence, and learns that it is so.
+const SILENT: &str = "silent";
+const DONE: &str = "silenced";
+
+/// Drops every packet between a client and the addresses in the file named
+/// first, once it is there, and no others; then moves it to the second name.
+///
+/// A client binds no address, so its connection to an address of this machine
+/// comes from that same address, while a relay's comes from the relay's own.
+/// The relays still reach each other, as they do when only a user's way to
+/// one of them fails.
+const SILENCER: &str = r#"
+while sleep 0.1; do
+    [ -e "$1" ] || continue
+    tc qdisc del dev lo root 2>/dev/null
+    if [ -s "$1" ]; then
+        tc qdisc add dev lo root handle 1: prio \
+            priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
+            tc qdisc add dev lo parent 1:3 netem loss 100% || exit 1
+        while read -r address; do
+            tc filter add dev lo protocol ip parent 1: prio 1 \
+                u32 match ip src "$address" match ip dst "$address" \
+                flowid 1:3 || exit 1
+        done <"$1"
+    fi
+    mv "$1" "$2"
+done
+"#;
+
+/// Ends what [`silence`] did, if a scenario asked for it.
+pub(crate) fn hear_all(description: &Path) {
+    if description.join(DONE).exists() {
+        silence(description, &HashSet::new());
+    }
+}
+
+/// Has the network described in `description` drop every packet between a
+/// client and `silent`, and no others, and returns once it does.
+pub(crate) fn silence(description: &Path, silent: &HashSet<SocketAddr>) {
+    let _ = std::fs::remove_file(description.join(DONE));
+    let mut listed = String::new();
+    for relay in silent {
+        listed.push_str(&relay.ip().to_string());
+        listed.push('\n');
+    }
+    let written = description.join("silent.new");
+    std::fs::write(&written, listed).expect("written");
+    std::fs::rename(&written, description.join(SILENT)).expect("renamed");
+    wait_for(description, || {
+        description.join(DONE).exists().then_some(())
+    });
 }
 
 /// The file that shows the bridge at [`passing_bridge`] was cut off.

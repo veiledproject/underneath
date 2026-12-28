@@ -31,6 +31,21 @@ follows Underneath's pin, as the guide's Building section says.
 - The Tor client prefers six relays to enter by, in order, not three. It still
   uses the first that works, and goes on at full speed when the first three
   fail.
+- A relay that stops answering without a word is left in about ten seconds.
+  Streams on it hung until the application gave up, and new ones were still
+  put on it. Now, once nothing it was sent is acknowledged for five seconds,
+  new streams wait while it and up to three relays used before are tried. If
+  one answers, the connection ends, with the streams on it, and new streams go
+  on by a relay that answers. If none does, the network is gone, and the
+  connection is kept for up to a minute, so open streams outlast a short
+  outage. This also holds for bridges, except behind a transport's own
+  program. It needs Linux, macOS, iOS or Windows.
+- `Event::Offline` is reported within about twenty seconds of the network
+  going silent, and `Event::Online` within about a second of its return. They
+  took up to forty and ten seconds, and a silent network was not noticed until
+  the system gave a connection up.
+- Small data to a relay is sent at once, not held back until what came before
+  it is acknowledged.
 
 ## [0.2.7] - 2026-12-28
 

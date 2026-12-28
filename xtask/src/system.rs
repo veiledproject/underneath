@@ -34,6 +34,7 @@ const CALLS: &str = "crates/underneath-system/src/calls.rs";
 const STAND_IN: &str = "crates/underneath-system/src/stand_in.rs";
 const INTERFACE: &str = "crates/underneath-system/src/interface.rs";
 const PIPE: &str = "crates/underneath-system/src/pipe.rs";
+const TCP: &str = "crates/underneath-system/src/tcp.rs";
 
 /// Every item of the system's declarations the crate names, by the file
 /// that names it. None opens a socket, looks a name up or starts a
@@ -47,6 +48,15 @@ const REVIEWED: &[(&str, &[&str])] = &[
             "libc::timespec",
             "libc::gethostuuid",
             "libc::if_nametoindex",
+            "libc::TCP_INFO",
+            "libc::tcp_info",
+            "libc::TCP_CONNECTION_INFO",
+            "libc::socklen_t",
+            "libc::getsockopt",
+            "libc::IPPROTO_TCP",
+            "windows_sys::Win32::Networking::WinSock::SIO_TCP_INFO",
+            "windows_sys::Win32::Networking::WinSock::TCP_INFO_v0",
+            "windows_sys::Win32::Networking::WinSock::WSAIoctl",
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid",
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex",
             "windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH",
@@ -81,12 +91,14 @@ const REVIEWED: &[(&str, &[&str])] = &[
 /// Windows; and on Windows, for a pipe, building its security descriptor
 /// from checked text, setting it and freeing it, the client's process id,
 /// opening and closing that process, this process's own pseudo-handle,
-/// and opening, reading and closing a process's token. Every other file
-/// holds none.
+/// and opening, reading and closing a process's token; and for a TCP
+/// connection, `getsockopt` or `WSAIoctl` and the read of what each filled.
+/// Every other file holds none.
 const UNSAFE_BLOCKS: &[(&str, usize)] = &[
-    (CALLS, 17),
+    (CALLS, 20),
     (INTERFACE, 0),
     (PIPE, 0),
+    (TCP, 0),
     (OPEN, 0),
     (FILE_SYSTEM, 0),
     (MACHINE, 0),

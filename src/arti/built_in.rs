@@ -15,6 +15,8 @@ use std::task::{Context, Poll, ready};
 
 use underneath_transports::{Client, Stream, Transport};
 
+use super::entries::Entries;
+use super::silence::Link;
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
 use crate::direct::ConnectRelay;
@@ -43,6 +45,7 @@ const LONGEST_MESSAGE: usize = 1024;
 pub(super) struct Carried {
     transport: Transport,
     connect: Arc<dyn ConnectRelay>,
+    entries: Entries,
     /// What Arti has written and is not yet answered.
     asked: Vec<u8>,
     /// The answer Arti has not yet read.
@@ -80,11 +83,13 @@ impl Carried {
     pub(super) fn new(
         transport: Transport,
         connect: Arc<dyn ConnectRelay>,
+        entries: Entries,
         progress: Option<Arc<Progress>>,
     ) -> Self {
         Self {
             transport,
             connect,
+            entries,
             asked: Vec::new(),
             answer: Vec::new(),
             parameters: Vec::new(),
@@ -157,10 +162,11 @@ impl Carried {
                     .client(parameters.iter().map(|(key, value)| (&**key, &**value)))
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
+                let entries = self.entries.clone();
                 let at = Arc::new(OnceLock::new());
                 let reached = Arc::clone(&at);
                 self.stage = Stage::Connecting(Connecting {
-                    future: Mutex::new(Box::pin(reach(client, bridge, connect, reached))),
+                    future: Mutex::new(Box::pin(reach(client, bridge, connect, entries, reached))),
                     at,
                 });
             }
@@ -243,30 +249,35 @@ pub(super) async fn reach(
     client: Client,
     bridge: SocketAddr,
     connect: Arc<dyn ConnectRelay>,
+    entries: Entries,
     reached: Arc<OnceLock<SocketAddr>>,
 ) -> std::io::Result<Stream> {
     let server = to_look_up(bridge, &client);
     let connected = move || {
         let (server, connect, reached) =
             (server.clone(), Arc::clone(&connect), Arc::clone(&reached));
+        let entries = entries.clone();
         async move {
-            let stream = match (reached.get(), server) {
+            let (stream, at) = match (reached.get(), server) {
                 (None, Some((host, port))) => {
                     let addresses = addresses(&*connect, &host, port).await?;
-                    crate::direct::first(&*connect, &addresses, &reached).await?
+                    let stream = crate::direct::first(&*connect, &addresses, &reached).await?;
+                    // The one of them that answered.
+                    let at = reached
+                        .get()
+                        .copied()
+                        .map_or_else(|| stream.peer_addr(), Ok)?;
+                    (stream, at)
                 }
                 (known, _) => {
                     let at = known.copied().unwrap_or(bridge);
                     let _ = reached.set(at);
-                    connect.connect(at).await?
+                    entries.check(at)?;
+                    (connect.connect(at).await?, at)
                 }
             };
-            // Each write is sent at once. Its length and the pause after it
-            // are part of the disguise, and the system would otherwise join
-            // small ones. It fails only for a connection that has ended,
-            // which the handshake finds.
-            let _ = stream.set_nodelay(true);
-            Ok(stream)
+            entries.knows(at);
+            Ok(Link::new(stream, at, entries, connect))
         }
     };
     client.carry(connected).await
@@ -471,7 +482,7 @@ mod tests {
         ] {
             let asked = Arc::new(Asked::default());
             let connect = Arc::clone(&asked) as Arc<dyn ConnectRelay>;
-            let mut carried = Carried::new(Transport::Webtunnel, connect, None);
+            let mut carried = Carried::new(Transport::Webtunnel, connect, Entries::default(), None);
             carried.parameters = vec![("url".to_owned(), url.to_owned())];
             carried.stage = Stage::Request;
             let at: SocketAddr = at.parse().unwrap();

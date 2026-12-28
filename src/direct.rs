@@ -3056,4 +3056,49 @@ mod tests {
         let many = to_connect_to(many.collect(), false).unwrap();
         assert_eq!(many.len(), MOST_FOUND);
     }
+
+    /// Returns a connection over loopback, with its other end.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a connection of the test's own, over loopback"
+    )]
+    fn connected() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (near, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn a_connection_awaits_nothing_once_all_is_acknowledged() {
+        use std::io::{Read as _, Write as _};
+        use underneath_system::tcp::{Awaiting, awaiting};
+        let (mut near, mut far) = connected();
+        near.write_all(b"hello").unwrap();
+        far.read_exact(&mut [0; 5]).unwrap();
+        // The acknowledgement can come a moment after the bytes.
+        for _ in 0..200 {
+            match awaiting(&near) {
+                // An emulator may not pass the question on.
+                None if cfg!(target_os = "linux") => return,
+                Some(Awaiting::Nothing) => return,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("not all acknowledged: {:?}", awaiting(&near));
+    }
+
+    /// The far end's buffer fills up, so some of what is written is not
+    /// acknowledged.
+    #[test]
+    fn a_connection_awaits_what_is_not_acknowledged() {
+        use std::io::Write as _;
+        use underneath_system::tcp::{Awaiting, awaiting};
+        let (mut near, _far) = connected();
+        near.set_nonblocking(true).unwrap();
+        while near.write(&[0; 4096]).is_ok() {}
+        assert_ne!(awaiting(&near), Some(Awaiting::Nothing));
+        if !cfg!(target_os = "linux") {
+            assert!(matches!(awaiting(&near), Some(Awaiting::Answer(_))));
+        }
+    }
 }

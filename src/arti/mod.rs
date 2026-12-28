@@ -12,6 +12,7 @@ mod mistrust;
 mod protocols;
 mod relays;
 mod runtime;
+mod silence;
 mod trial;
 
 use std::collections::HashMap;
@@ -551,6 +552,12 @@ impl Tor {
                     blockage_of(&blockage.kind())
                 }),
         )
+    }
+
+    /// Returns whether no relay answers any more, neither the one in use nor
+    /// others that were tried, though nothing has failed.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.relays.unanswered()
     }
 
     /// Returns the connections to relays begun in vain, if there were any
@@ -1685,7 +1692,14 @@ pub(crate) async fn through(
         return Err(none());
     };
     let client = transport.client(target.settings()).map_err(|_| none())?;
-    built_in::reach(client, bridge.addr(), connect, Arc::default()).await
+    built_in::reach(
+        client,
+        bridge.addr(),
+        connect,
+        entries::Entries::default(),
+        Arc::default(),
+    )
+    .await
 }
 
 /// Returns whether `host` is a public address, or a name that the public

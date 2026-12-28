@@ -16,8 +16,8 @@ use std::ffi::CString;
 use std::path::Path;
 
 use crate::calls::{
-    ALIAS_UNITS, AliasIndex, Calls, GUID_UNITS, HostUuid, MachineGuid, Secured, Statfs,
-    TOKEN_WORDS, TokenUser,
+    ALIAS_UNITS, AliasIndex, Calls, Connection, GUID_UNITS, Handle, HostUuid, MachineGuid, Secured,
+    Statfs, TOKEN_WORDS, TokenUser,
 };
 
 /// Rounds of each test: enough for every branch of every check to be hit
@@ -188,6 +188,16 @@ impl Calls for Fuzzing {
 
     fn own_user(&self) -> TokenUser {
         self.token_user()
+    }
+
+    fn connection(&self, _socket: Handle) -> Connection {
+        Connection {
+            status: self.status() as i32,
+            written: self.wide() as u64,
+            needed: self.wide() as u64,
+            unacknowledged: self.wide() as u64,
+            arrived: self.next(),
+        }
     }
 }
 
@@ -386,6 +396,15 @@ fn a_system_that_fails_every_call_gives_nothing() {
         fn own_user(&self) -> TokenUser {
             TokenUser::none()
         }
+        fn connection(&self, _: Handle) -> Connection {
+            Connection {
+                status: -1,
+                written: 232,
+                needed: 8,
+                unacknowledged: 1,
+                arrived: 7,
+            }
+        }
     }
     assert_eq!(
         crate::file_system::in_memory_with(&Failing, Path::new("/x")),
@@ -395,6 +414,7 @@ fn a_system_that_fails_every_call_gives_nothing() {
     assert_eq!(crate::interface::from_alias(&Failing, "Ethernet"), None);
     assert!(!crate::pipe::admit_only_with(&Failing, 4, &["S-1-5-18"]));
     assert_eq!(crate::pipe::sid_of(&Failing.own_user()), None);
+    assert_eq!(crate::tcp::awaiting_with(&Failing, 3), None);
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
 }
@@ -497,6 +517,25 @@ fn a_pipe_is_secured_only_by_a_checked_list_and_a_whole_answer() {
                 "{text}"
             );
             assert!(!text.contains(";WD)"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_connection_is_told_only_from_a_whole_answer() {
+    let system = Fuzzing::new(7);
+    for _ in 0..ROUNDS {
+        let again = Fuzzing::new(0);
+        again.state.set(system.state.get());
+        let told = crate::tcp::awaiting_with(&system, 3);
+        let answer = again.connection(3);
+        let whole = answer.status == 0 && answer.written >= answer.needed;
+        assert_eq!(told.is_some(), whole);
+        if let Some(told) = told {
+            assert_eq!(
+                told == crate::tcp::Awaiting::Nothing,
+                answer.unacknowledged == 0
+            );
         }
     }
 }

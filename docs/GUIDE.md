@@ -971,6 +971,7 @@ anything. One that is idle makes none, and is never taken for one that fails:
 | Connections are tried and bring nothing | What the session does |
 |---|---|
 | For 30 seconds | Reports `Event::Offline` |
+| Not even to the relays used before, once one goes silent | Reports `Event::Offline` at once, at the next look |
 | For three minutes | Goes another way, if it is automatic and has one |
 
 These events report how it goes:
@@ -1641,7 +1642,8 @@ runs for a second, with nothing extra to call:
 
 - **Loss and recovery of Tor connectivity are reported.** Once the client
   has started, `Event::Offline` reports that it has been unable to carry
-  traffic for thirty seconds, with a `Blockage`, and `Event::Online` that
+  traffic for thirty seconds, or that neither its relay nor those used before
+  answer, with a `Blockage`, and `Event::Online`, within about a second, that
   it can again. The client keeps retrying on its own; streams and lookups
   through Tor wait or fail in the meantime. An automatic session may go
   another way after three minutes:
@@ -1660,6 +1662,24 @@ runs for a second, with nothing extra to call:
 
   A stream that has waited for a minute fails with
   `ErrorKind::TorUnreachable`.
+
+- **A relay that goes silent is left in about ten seconds.** Neither side
+  closes a connection whose packets are lost on the way, and without more it
+  would hang for many minutes. The system says what the relay has not
+  acknowledged, so nothing is sent to find out. When that lasts five seconds,
+  new streams wait, and the relay and up to three others used before are tried
+  with a plain connection:
+
+  | What answers | What happens |
+  |--------------|--------------|
+  | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute |
+  | This relay | The connection has as long to go on as it was silent, ten seconds at most, and is replaced if it does not |
+  | None | The network is gone: the connection is kept for up to a minute, and open streams go on if it comes back |
+
+  Streams on a connection that ends fail, as they do when any relay goes away.
+  Android and the BSDs do not say what is acknowledged in a form Underneath
+  reads, and a transport's own program holds its connection itself; there,
+  a silent relay is noticed only when the system gives the connection up.
 
 - **Loss of an onion address is reported.** `Event::Unreachable` reports
   that an address being listened on cannot be published, at once, or that

@@ -998,6 +998,8 @@ async fn run(name: &str, description: &Path) {
         "reconnect" => reconnect(description).await,
         "entry-relays" => entry_relays(description).await,
         "outage" => outage(description).await,
+        "silent-relay" => silent_relay(description).await,
+        "silent-network" => silent_network(description).await,
         other => panic!("no scenario {other}"),
     }
 }
@@ -1798,6 +1800,8 @@ struct Ways {
     going: usize,
     no_network: bool,
     reached: HashSet<SocketAddr>,
+    /// What the session reported of its connection, and when.
+    told: Vec<(Instant, Event)>,
 }
 
 impl Ways {
@@ -1839,6 +1843,13 @@ async fn started_and_cut(
     let asked = std::sync::Arc::clone(&ways);
     let config = on_network(description)
         .on_relay_socket(move |_, relay| asked.lock().expect("the ways").admit(relay.addr()));
+    let told = std::sync::Arc::clone(&ways);
+    let config = config.on_event(move |event| {
+        if matches!(event, Event::Offline { .. } | Event::Online) {
+            let mut ways = told.lock().expect("the ways");
+            ways.told.push((Instant::now(), event.clone()));
+        }
+    });
     let session = Session::new(config).expect("a session");
     let net = session.net();
     let answered = patiently(&session, "the destination", || said_at(&net, DESTINATION)).await;
@@ -1881,6 +1892,101 @@ async fn outage(description: &Path) {
     assert!(others <= 3, "{others} other relays");
     // The Tor client leaves a relay that failed alone for half a minute.
     assert!(after < Duration::from_secs(20), "served {after:?} after");
+}
+
+/// Has the relays that a client entered by take in and send nothing more,
+/// without a word: the streams on them end in seconds, and new ones go by
+/// others.
+async fn silent_relay(description: &Path) {
+    let (session, ways, mut before) = started_and_cut(description, |_| ()).await;
+    let mut held = held_stream(&session).await;
+    let reached = ways.lock().expect("the ways").reached.clone();
+    before.extend(&reached);
+    // The one that carries the stream is the one it stops without.
+    let mut silenced = None;
+    for relay in reached {
+        let began = Instant::now();
+        network::silence(description, &HashSet::from([relay]));
+        let echoed = tokio::time::timeout(Duration::from_secs(2), echoes(&mut held));
+        if echoed.await.is_err() {
+            silenced = Some(began);
+            break;
+        }
+    }
+    let began = silenced.expect("a relay that carries the stream");
+    let ((), took) = tokio::join!(
+        async {
+            let ended = tokio::time::timeout(PATIENCE, async { while echoes(&mut held).await {} });
+            ended.await.expect("the stream ended");
+            eprintln!("figure: a stream ended after {:?}", began.elapsed());
+            assert!(began.elapsed() < Duration::from_secs(20));
+        },
+        many(&session)
+    );
+    let reached = ways.lock().expect("the ways").reached.clone();
+    let others = reached.difference(&before).count();
+    eprintln!(
+        "figure: {} relays known, {others} others entered by, every stream served in {took:?}",
+        before.len()
+    );
+    assert!(others <= 3, "{others} other relays");
+    assert!(took < Duration::from_secs(25), "served in {took:?}");
+}
+
+/// Has the network carry nothing for a few seconds, without a word: a stream
+/// goes on after it, and new ones are served.
+async fn silent_network(description: &Path) {
+    const LASTS: Duration = Duration::from_secs(20);
+    let (session, ways, _) = started_and_cut(description, |_| ()).await;
+    let mut held = held_stream(&session).await;
+    network::silence(description, &network::relays());
+    let began = Instant::now();
+    let (echoed, took, ()) = tokio::join!(
+        async {
+            let echoed = echoes(&mut held).await;
+            eprintln!(
+                "figure: the open stream went on: {echoed}, after {:?}",
+                began.elapsed()
+            );
+            echoed
+        },
+        many(&session),
+        async {
+            tokio::time::sleep(LASTS).await;
+            network::silence(description, &HashSet::new());
+        }
+    );
+    eprintln!("figure: every stream served in {took:?}");
+    assert!(echoed, "the open stream ended");
+    assert!(took < LASTS + Duration::from_secs(15), "served in {took:?}");
+    // The session looks every so often whether it is offline.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let told: Vec<(Duration, Event)> = {
+        let ways = ways.lock().expect("the ways");
+        let told = ways.told.iter();
+        told.map(|(at, event)| (at.duration_since(began), event.clone()))
+            .collect()
+    };
+    eprintln!("figure: told {told:?}");
+    assert!(matches!(
+        told.as_slice(),
+        [(offline, Event::Offline { .. }), (_, Event::Online)] if *offline < LASTS
+    ));
+}
+
+/// Opens a stream to the echo server, on a circuit that works.
+async fn held_stream(session: &Session) -> TcpStream {
+    let net = session.net().isolated("held");
+    let echo = SocketAddr::new(DESTINATION.ip(), ECHO_PORT);
+    let mut held = patiently(session, "the echo", || TcpStream::connect(&net, echo)).await;
+    assert!(echoes(&mut held).await);
+    held
+}
+
+/// Returns whether a byte comes back on `held`, a moment later.
+async fn echoes(held: &mut TcpStream) -> bool {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    held.write_all(b"x").await.is_ok() && held.read_exact(&mut [0]).await.is_ok()
 }
 
 /// Connects forty isolated streams at once, each again until it is answered,
@@ -1944,6 +2050,7 @@ fn proved(name: &str, relays: &HashSet<SocketAddr>, allowed: &Allowed) {
         name,
         &[(NETWORK, network.description().as_os_str())],
     );
+    network::hear_all(network.description());
     checked(&run, relays, allowed);
     let said = String::from_utf8_lossy(&run.output.stderr);
     for figure in said.lines().filter(|line| line.starts_with("figure: ")) {
@@ -2286,6 +2393,18 @@ fn a_client_whose_relays_fail_enters_by_few_others() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn streams_go_on_soon_after_an_outage() {
     proved("outage", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_silent_relay_is_left_in_seconds() {
+    proved("silent-relay", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn an_open_stream_outlasts_a_silent_network() {
+    proved("silent-network", &network::relays(), &keeping_its_state());
 }
 
 #[cfg(feature = "proof-of-work")]
