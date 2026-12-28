@@ -14,10 +14,25 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
-## [Unreleased]
+## [0.2.6] - 2026-12-28
 
 ### Added
 
+- The obfs4 pluggable transport is built in, behind the feature `obfs4`,
+  which is on by default. A bridge line that names obfs4 works without a
+  program, in strict and sandboxed sessions too, and its connection is set
+  up by `Config::on_relay_socket`. `Session::new` fails if the line lacks
+  a parameter obfs4 needs, has one that cannot be read, or has more than
+  510 bytes of them. A program given for obfs4 with `Config::transport` is
+  used in place of the one built in.
+- The webtunnel pluggable transport is built in, in the same way, behind
+  the feature `webtunnel`, which is on by default. The lines Tor gives out
+  name the bridge's web server and have a placeholder for its address. The
+  server's name is then looked up outside Tor, as part of reaching Tor, and
+  strict mode allows it.
+- The meek pluggable transport is built in too, behind the feature `meek`,
+  which is on by default. It serves the bridge lines that begin with
+  `meek_lite`.
 - `Config::reach`, with `Reach`: how the session reaches the Tor network.
   `Reach::direct`, the default, uses the relays alone, and `Reach::bridges`
   the bridges given alone, as `Config::bridge` does. `Reach::automatic`
@@ -25,18 +40,9 @@ follows Underneath's pin, as the guide's Building section says.
   the next run with the one that worked. With `without_relays` it connects to
   no relay without a bridge, and with `never_direct` it does not ask for
   bridges openly either. The guide lists what each tries, in order.
-- `Session::way`, `Event::Trying`, `Event::NotReached` and the field `way`
-  of `Event::Ready`: which way is tried, was left and is in use.
-- `Session::set_reach`, and `Session::blocking_set_reach`: changes how a
-  session reaches Tor while it runs. Its handles and its onion addresses
-  stay. An automatic session goes by itself to another way, or to another
-  bridge the Tor Project gave, when nothing has been carried for three
-  minutes.
-- `ErrorKind::WayChanged`, for what waited on the way that was left.
-- `Blockage::ServerNotFound`, for a start by bridges whose servers' names
-  could not be looked up.
-- The meek pluggable transport is built in, behind the feature `meek`, which
-  is on by default. It serves the bridge lines that begin with `meek_lite`.
+  `Config::bridge` adds to the bridges an automatic session prefers. The
+  state such a session keeps does not open in an earlier release, which
+  discards it and starts from nothing.
 - An automatic session asks the Tor Project for bridges that suit the user's
   country when nothing else works, tries them, and keeps them for its next
   runs. `Automatic::fetch_with` changes what it asks, as a `bridge::Request`
@@ -47,27 +53,53 @@ follows Underneath's pin, as the guide's Building section says.
   that the Tor Project gives, for an application to show or use itself. The
   program has one list of them, which every session returns for an hour,
   unless it can use none of them, so that it is no tool for collecting
-  bridges. A program gets 10 answers, and
-  one more every five minutes, for these calls and its automatic sessions
-  together. `ErrorKind::NoBridges` says why there are none.
-- `bridge::Request::service`, behind the feature `private-network`: another
-  service to ask, for a test network.
+  bridges. A program gets 10 answers, and one more every five minutes, for
+  these calls and its automatic sessions together. `ErrorKind::NoBridges`
+  says why there are none. `Config::on_relay_socket` sets up the connection
+  to the service.
+- `bridge::Request::service`, behind the features `private-network` and
+  `fetch-bridges`: another service to ask, for a test network.
+- `Session::set_reach`, and `Session::blocking_set_reach`: changes how a
+  session reaches Tor while it runs. Its handles and its onion addresses
+  stay. An automatic session goes by itself to another way, or to another
+  bridge the Tor Project gave, when nothing has been carried for three
+  minutes. `ErrorKind::WayChanged` is for what waited on the way that was
+  left.
+- `Session::way`, `Event::Trying`, `Event::NotReached` and the field `way`
+  of `Event::Ready`: which way is tried, was left and is in use.
+- `Session::check_bridge`, and the blocking form: tries one bridge apart
+  from the session's Tor client, and returns how long it took to reach.
+  A bridge that does not work fails with `ErrorKind::Bridge`, which holds
+  the `bridge::Stage` it failed at.
+- `Config::bridge_lookup`, with `bridge::Lookup`: who looks up the names that
+  reaching Tor takes, those of a webtunnel or meek bridge's server and of the
+  Tor Project's service that gives bridges. It is the system's resolver by
+  default, a resolver of the application's with `Lookup::by`, or nobody with
+  `Lookup::refused`. A bridge that needs a lookup that is refused fails when
+  the session is created or the bridge is checked, with an error that says
+  so. `Blockage::ServerNotFound` is for a start in which such a lookup found
+  nothing.
+- `Bridge::with_addr`: the same bridge at another address. With the address
+  of its web server, a webtunnel or meek bridge is reached without a lookup.
 
 ### Changed
 
-- `Config::bridge_lookup` says who looks up the name of the Tor Project's
-  service too, and `Config::on_relay_socket` sets up the connection to it.
-- `Config::bridge` adds to the bridges an automatic session prefers.
 - Every start of a session ends. One that gets nowhere for 30 seconds, or
   has not reached the Tor network after five minutes, fails with
   `ErrorKind::TorUnreachable`, whose message says what is wrong. Before, it
   went on until the application stopped waiting for it. The next call tries
-  again.
+  again. Starts that the application cuts short, as with a timeout, add up:
+  the next goes on with the way of the one before.
 - While a session goes by bridges, it refuses any connection of its Tor
   client to an address that is neither one of theirs nor that of a
   transport's program, as it is about to be made.
-- A state kept by an automatic session does not open in an earlier release,
-  which discards it and starts from nothing.
+- An application that turns the default features off names `obfs4`,
+  `webtunnel`, `meek` and `fetch-bridges` to have them. The transports are in
+  a new companion crate, `underneath-transports`.
+- The default features build in the certificate authorities of Mozilla's root
+  program, from the crate `webpki-roots`, under the licence
+  CDLA-Permissive-2.0. An application that checks the licences of its
+  dependencies has to allow it.
 
 ### Fixed
 
@@ -79,36 +111,6 @@ follows Underneath's pin, as the guide's Building section says.
   has been connected: when the session's connections to relays are begun in
   vain. Before, it was reported only while the session had never been
   connected, or had no usable directory.
-
-## [0.2.6] - 2026-12-27
-
-### Added
-
-- The obfs4 pluggable transport is built in, behind the feature `obfs4`,
-  which is on by default. A bridge line that names obfs4 works without a
-  program, in strict and sandboxed sessions too, and its connection is set
-  up by `Config::on_relay_socket`. `Session::new` fails if the line lacks
-  a parameter obfs4 needs, has one that cannot be read, or has more than
-  510 bytes of them. A program given for obfs4 with `Config::transport` is
-  used in place of the one built in. An application that turns the default
-  features off names `obfs4` to have it. The code is in a new companion
-  crate, `underneath-transports`.
-- The webtunnel pluggable transport is built in, in the same way, behind
-  the feature `webtunnel`, which is on by default. The lines Tor gives out
-  name the bridge's web server and have a placeholder for its address. The
-  server's name is then looked up with the system's resolver, outside Tor,
-  as part of reaching Tor; no other name is, and strict mode allows it.
-- `Bridge::with_addr`: the same bridge at another address. With the address
-  of its web server, a webtunnel bridge is reached without a lookup.
-- `Config::bridge_lookup`, with `bridge::Lookup`: who makes that lookup. It
-  is the system's resolver by default, a resolver of the application's with
-  `Lookup::by`, or nobody with `Lookup::refused`. A bridge that needs a lookup
-  that is refused fails when the session is created or the bridge is checked,
-  with an error that says so.
-- `Session::check_bridge`, and the blocking form: tries one bridge apart
-  from the session's Tor client, and returns how long it took to reach.
-  A bridge that does not work fails with `ErrorKind::Bridge`, which holds
-  the `bridge::Stage` it failed at.
 
 ## [0.2.5] - 2026-12-26
 

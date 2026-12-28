@@ -881,7 +881,7 @@ it goes through bridges: relays that are not listed. `Config::reach` takes a
 | To connect wherever the user is, without settings | `Reach::automatic()` | |
 | The user's bridges first, and anything that works after them | `Reach::automatic().prefer(bridges)` | Bridges |
 | The user's bridges and nothing else | `Reach::bridges(bridges)`, or `Config::bridge` for each | Bridges |
-| A bridge, for a user who has none | `Reach::automatic().without_relays()` | |
+| A bridge, for a user who has none | `Reach::automatic().without_relays()` | The feature `fetch-bridges`, and the lookup of the service's name, or its address with `Request::at`; or bridges to prefer |
 | Never to be seen connecting to a listed relay, or asking for bridges | `Reach::automatic().never_direct()` | Bridges to prefer, or a meek bridge to ask through |
 | Automatic, without asking the Tor Project | `Reach::automatic().without_fetching()` | |
 
@@ -1001,7 +1001,7 @@ What to show the user:
 | `TorUnreachable` | No connection is made, the way is too slow, or none of the bridges the Tor Project gave works | Bridges, or another network |
 | `ClockSkewed` | The machine's clock is too far off | Set the clock |
 | `NoRelayList` | The list of relays cannot be had | Try later, or by another way |
-| `ServerNotFound` | The name of a bridge's server could not be looked up | The resolver, if it is the application's; or the address, with `Bridge::with_addr` |
+| `ServerNotFound` | The name of a bridge's server, or of the service that gives bridges, could not be looked up | The resolver, if it is the application's; or the address, with `Bridge::with_addr` or `Request::at` |
 
 ### Changing the way while the session runs
 
@@ -1246,7 +1246,7 @@ A `bridge::Request` says what to ask, in `fetch_bridges` and in
 | `defaults()` | Asks for what the service gives where it has no advice. An automatic session does so by itself | After `NoneForCountry` or `CountryUnknown` |
 | `at(addr)` | Connects to the service there, and looks no name up | With `Lookup::refused` |
 | `by_meek(bridge)` | Asks through a meek bridge that leads to the service. Call it for several: the first that works is used, and the service is asked openly only if none does | Where the service is blocked, or the request is to be hidden |
-| `never_direct()` | Never asks openly, and returns no bridge without a transport. A session with `Reach::automatic().never_direct()` makes every request so | With `by_meek`, where an open request is dangerous |
+| `never_direct()` | Never asks openly, and returns no bridge without a transport. A session with `Reach::automatic().never_direct()` makes every request so. One with `without_relays()` may ask openly, and returns no bridge without a transport either | With `by_meek`, where an open request is dangerous |
 
 The crate has no meek bridge to ask through: the application has it from whoever
 runs it.

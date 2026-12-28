@@ -312,7 +312,9 @@ network.
 If the user has no bridge, use `Reach::automatic()`: the session asks the Tor
 Project for some when nothing else works. If they want a bridge from the start,
 use `Reach::automatic().without_relays()`: it never tries the relays, but the
-request for bridges can be seen on the network. To show the user some, call
+request for bridges can be seen on the network. Where that is dangerous, use
+`Reach::automatic().never_direct()`, with bridges to prefer or a meek bridge to
+ask through. To show the user some, call
 `session.fetch_bridges(&Request::new()).await` when they ask for it, not at
 every start: the request is made outside Tor. The program has one list, which
 each call returns for an hour, so to call it again brings no others. These
