@@ -12,7 +12,9 @@
 //! before that. So no program on Underneath is a tool for collecting bridges.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -115,8 +117,26 @@ static LIST: Mutex<Option<List>> = Mutex::new(None);
 
 /// Held while an application's call asks, so that another one made meanwhile
 /// waits for the list in place of asking too. It holds what the last came to,
-/// for the calls that waited for it.
+/// for the calls that waited for it. Only a task of the crate's own takes it,
+/// so that a call nobody polls keeps no other waiting.
 static ONE_CALL: tokio::sync::Mutex<Option<Call>> = tokio::sync::Mutex::const_new(None);
+
+/// A task that ends with the wait for it.
+struct WhileAwaited<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for WhileAwaited<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for WhileAwaited<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// A call that has asked.
 struct Call {
@@ -187,13 +207,23 @@ pub struct Request {
     at: Option<SocketAddr>,
     meek: Vec<Bridge>,
     too_many: bool,
-    never_direct: bool,
-    /// Whether bridges without a transport are left out.
-    transports_alone: bool,
+    asked: Asked,
     /// Another service than the Tor Project's, with the certificate of the
     /// authority that vouches for it.
     #[cfg(feature = "private-network")]
     service: Option<(String, Vec<u8>)>,
+}
+
+/// How the service is asked, from the least strict to the strictest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Asked {
+    /// Openly, for bridges of every kind.
+    #[default]
+    ForAll,
+    /// Openly, for no bridge without a transport.
+    ForTransports,
+    /// Through meek alone, and for no bridge without a transport.
+    ThroughMeek,
 }
 
 impl Request {
@@ -267,13 +297,13 @@ impl Request {
     /// asked for then, since a connection to one can be recognized as Tor's.
     #[must_use]
     pub fn never_direct(mut self) -> Self {
-        self.never_direct = true;
-        self.with_transports_alone()
+        self.asked = Asked::ThroughMeek;
+        self
     }
 
     /// Asks for no bridge without a transport, and takes none.
     pub(crate) fn with_transports_alone(mut self) -> Self {
-        self.transports_alone = true;
+        self.asked = self.asked.max(Asked::ForTransports);
         self
     }
 
@@ -347,7 +377,7 @@ impl Request {
         if self.meek.iter().any(usable) {
             return Ok(());
         }
-        if self.never_direct {
+        if self.asked == Asked::ThroughMeek {
             return Err(Error::invalid_config(
                 "a request for bridges that is never made openly has no meek bridge to go through",
             ));
@@ -406,6 +436,17 @@ impl Request {
         self.defaults
     }
 
+    /// Fails if there is no kind of bridge to ask for in a session that has
+    /// `transports`: the user would be seen to ask, for nothing.
+    pub(crate) fn check_kinds(&self, transports: &[&str]) -> Result<(), Error> {
+        if self.kinds(transports).is_empty() {
+            return Err(Error::invalid_config(
+                "the session has no transport to ask for bridges of",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns what the service calls the kinds of bridges to ask for, where
     /// the session has `transports`.
     fn kinds<'a>(&self, transports: &[&'a str]) -> Vec<&'a str> {
@@ -417,7 +458,7 @@ impl Request {
                 other => kinds.push(other),
             }
         }
-        if !self.transports_alone {
+        if self.asked == Asked::ForAll {
             kinds.push("vanilla");
         }
         kinds.sort_unstable();
@@ -428,7 +469,7 @@ impl Request {
     /// Returns the ways to ask, in their order: through each meek bridge,
     /// which hides what is asked for, and then openly.
     fn ways(&self) -> Vec<Option<&Bridge>> {
-        let openly = (!self.never_direct).then_some(None);
+        let openly = (self.asked < Asked::ThroughMeek).then_some(None);
         self.meek.iter().map(Some).chain(openly).collect()
     }
 
@@ -451,33 +492,76 @@ impl Request {
             }
         };
         let began = Instant::now();
+        let transports: Vec<_> = transports.iter().map(ToString::to_string).collect();
+        // When the list was given that has none for this session.
+        let mut useless = None;
+        loop {
+            if let Some((given, bridges)) = self.listed()
+                && useless != Some(given)
+            {
+                if let Ok(bridges) = usable(bridges) {
+                    return Ok(bridges);
+                }
+                useless = Some(given);
+            }
+            let call = self
+                .clone()
+                .call(transports.clone(), Arc::clone(&connect), began, useless);
+            let task = crate::runtime::own()
+                .map_err(|_| NotFetched::Refused)?
+                .spawn(call);
+            if let Some(came_to) = WhileAwaited(task).await.map_err(|_| NotFetched::Refused)? {
+                return came_to.and_then(usable);
+            }
+        }
+    }
+
+    /// Returns the program's list, while it is fresh, and when it was given.
+    fn listed(&self) -> Option<(Instant, Vec<Bridge>)> {
+        let list = crate::locked(&LIST);
+        let list = list.as_ref()?;
+        let bridges = list.fresh(self.other_service(), Instant::now())?;
+        Some((list.given, bridges))
+    }
+
+    /// Waits its turn and asks, or returns what a call that `began` earlier
+    /// came to if that asked for the same. Returns `None` if there is a list
+    /// by then other than the `useless` one.
+    async fn call(
+        self,
+        transports: Vec<String>,
+        connect: Arc<dyn ConnectRelay>,
+        began: Instant,
+        useless: Option<Instant>,
+    ) -> Option<Result<Vec<Bridge>, NotFetched>> {
+        let transports: Vec<_> = transports.iter().map(String::as_str).collect();
         let mut last = ONE_CALL.lock().await;
         if let Some(came_to) = last
             .as_ref()
-            .and_then(|call| call.shared(self, transports, began))
+            .and_then(|call| call.shared(&self, &transports, began))
         {
-            return came_to.and_then(usable);
+            return Some(came_to);
         }
-        let listed = crate::locked(&LIST)
-            .as_ref()
-            .and_then(|list| list.fresh(self.other_service(), Instant::now()));
-        if let Some(Ok(bridges)) = listed.map(usable) {
-            return Ok(bridges);
+        if self
+            .listed()
+            .is_some_and(|(given, _)| useless != Some(given))
+        {
+            return None;
         }
-        let came_to = self.ask(transports, connect, &Tries::default()).await;
+        let came_to = self.ask(&transports, connect, &Tries::default()).await;
         *last = Some(Call {
-            request: self.clone(),
             transports: transports.iter().map(ToString::to_string).collect(),
+            request: self,
             ended: Instant::now(),
             came_to: came_to.clone(),
         });
-        came_to.and_then(usable)
+        Some(came_to)
     }
 
     /// Returns whether a bridge the program was given is one that whoever
     /// makes this request wants.
     fn wants(&self, bridge: &Bridge) -> bool {
-        !self.transports_alone || bridge.transport().is_some()
+        self.asked == Asked::ForAll || bridge.transport().is_some()
     }
 
     /// Asks for bridges a session with `transports` can use, over connections
@@ -575,7 +659,7 @@ impl std::fmt::Debug for Request {
         f.debug_struct("Request")
             .field("country", &self.country)
             .field("defaults", &self.defaults)
-            .field("never_direct", &self.never_direct)
+            .field("asked", &self.asked)
             .finish_non_exhaustive()
     }
 }
@@ -758,6 +842,43 @@ mod tests {
         assert_eq!(hidden.kinds(&transports), kinds[..4]);
     }
 
+    /// Connects to nothing, and says so after a while.
+    struct Nowhere;
+
+    impl ConnectRelay for Nowhere {
+        fn connect(&self, _: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            })
+        }
+    }
+
+    /// An application can begin a call, turn to another one, and come back to
+    /// the first later or never.
+    #[tokio::test]
+    async fn a_call_nobody_polls_keeps_no_other_waiting() {
+        let request = |country: &str| {
+            let at = "192.0.2.1:443".parse().unwrap();
+            Request::new().at(at).country(country)
+        };
+        let [first, second] = ["de", "fr"].map(request);
+        let ask = |request: Request| async move {
+            request
+                .listed_or_ask(&["obfs4"], Arc::new(Nowhere), |_| true)
+                .await
+        };
+        let mut left = std::pin::pin!(ask(first));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut left)
+                .await
+                .is_err()
+        );
+        let came_to = tokio::time::timeout(Duration::from_secs(20), ask(second)).await;
+        assert_eq!(came_to.unwrap(), Err(NotFetched::Unreachable));
+        assert_eq!(left.await, Err(NotFetched::Unreachable));
+    }
+
     /// What the session's `Reach` rules out, no request of its has.
     #[test]
     fn a_request_is_made_as_the_reach_allows() {
@@ -789,6 +910,8 @@ mod tests {
             assert_eq!(request.wants(&without), plain, "{reach:?}");
             assert_eq!(reach.takes(&without), plain, "{reach:?}");
             assert!(request.wants(&with) && reach.takes(&with), "{reach:?}");
+            // With no transport, only a bridge without one is any use.
+            assert_eq!(request.check_kinds(&[]).is_ok(), plain, "{reach:?}");
         }
     }
 

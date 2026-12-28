@@ -327,8 +327,10 @@ impl Automatic {
     ///
     /// The Tor Project is then asked for bridges through meek alone, since a
     /// connection to its service shows whoever watches that the user looks
-    /// for Tor. That holds for
-    /// `Session::fetch_bridges` as well.
+    /// for Tor. That holds for `Session::fetch_bridges` as well. Bridges
+    /// without a transport are neither asked for nor taken from the Tor
+    /// Project, since a connection to one can be recognized as Tor's.
+    ///
     /// Without bridges to prefer, and without a request that has a
     /// meek bridge to go through, [`Session::new`](crate::Session::new)
     /// fails.

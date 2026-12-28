@@ -307,7 +307,8 @@ impl Config {
         reach.check_request(self)?;
         if !reach.has_a_way(self) {
             return Err(crate::Error::invalid_config(
-                "the session may use bridges alone, and is given none",
+                "the session may use bridges alone, is given none, and cannot ask the Tor \
+                 Project for any",
             ));
         }
         reach
@@ -333,6 +334,7 @@ impl Config {
         request.check()?;
         #[cfg(feature = "private-network")]
         self.check_service(request)?;
+        request.check_kinds(&self.transport_names())?;
         request.check_lookup(self.bridge_lookup.is_allowed())
     }
 

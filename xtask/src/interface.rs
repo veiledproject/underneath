@@ -567,7 +567,7 @@ const REVISIONS: &[(&str, u32)] = &[
     ("net::windows::named_pipe::ServerOptions::admit", 2),
     // 0.2.2: shutting it down closes its descriptor.
     ("net::unix::pipe::Sender", 2),
-    // After 0.2.6: a start that reaches nothing ends with an error by itself.
+    // 0.2.6: a start that reaches nothing ends with an error by itself.
     ("Net::blocking_start", 2),
     ("Net::start", 2),
     ("Session::blocking_start", 2),

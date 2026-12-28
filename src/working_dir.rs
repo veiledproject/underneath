@@ -519,7 +519,8 @@ fn lock_of(lock: &Path) -> Result<Option<File>, ()> {
     }
 }
 
-/// The folders a working folder holds: the ones the Tor client is given.
+/// The folders a working folder holds: the ones the Tor client is given, and
+/// those programs run for trials alone keep theirs in.
 const GIVEN: [&str; 3] = [
     crate::state::CACHE,
     crate::state::STATE,
@@ -528,6 +529,12 @@ const GIVEN: [&str; 3] = [
 
 /// The files the session itself writes beside them.
 const NOTES: [&str; 2] = [crate::state::WAY, crate::state::GIVEN];
+
+/// Returns the folder that programs run for trials alone keep theirs in, in
+/// the working folder at `folder`: one that a later run knows to remove.
+pub(crate) fn for_programs(folder: &Path) -> PathBuf {
+    folder.join(crate::state::STATE)
+}
 
 /// Returns whether the working folder at `folder` was left behind by a run,
 /// or does not exist at all.
@@ -651,6 +658,7 @@ mod tests {
     #[cfg(unix)]
     const RUNNING: &str = "00000000000000dd";
     const AUTOMATIC: &str = "00000000000000ff";
+    const TRIED: &str = "00000000000000ac";
 
     /// Creates a working folder at `path` as a killed run leaves one, with
     /// one of Arti's files in it.
@@ -684,6 +692,12 @@ mod tests {
         for note in NOTES {
             fs::write(parent.join(AUTOMATIC).join(note), b"x").unwrap();
         }
+        // One of a session that tried a bridge by a program, which has a
+        // folder under its own name.
+        let tried = parent.join(TRIED);
+        make_private_dir(&tried).unwrap();
+        fs::create_dir_all(for_programs(&tried).join("snowflake-client")).unwrap();
+        fs::write(parent.join(format!("{TRIED}{LOCK}")), b"").unwrap();
 
         let second = WorkingDir::create_in(&base, APP).unwrap();
         assert!(live.path().join("arti").exists());
@@ -693,6 +707,7 @@ mod tests {
         assert!(!parent.join(".00000000000000ee").exists());
         assert!(!parent.join(UNPUBLISHED).exists());
         assert!(!parent.join(AUTOMATIC).exists());
+        assert!(!parent.join(TRIED).exists());
         assert_ne!(second.path(), live.path());
 
         let path = live.path().to_owned();

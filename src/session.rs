@@ -279,7 +279,8 @@ pub enum Blockage {
     /// The session has no up-to-date list of the Tor network's relays (in
     /// Tor's terms, its directory), and cannot get one.
     NoRelayList,
-    /// The name of a bridge's server could not be looked up, and no
+    /// The name of a server that reaching Tor takes could not be looked up,
+    /// that of a bridge or of the service that gives bridges, and no
     /// connection was begun without it. The resolver that was asked, which
     /// [`Config::bridge_lookup`](crate::Config::bridge_lookup) says, failed
     /// or had no address that can be used.
@@ -295,7 +296,7 @@ impl Blockage {
             Self::TorUnreachable => "the Tor network cannot be reached",
             Self::ClockSkewed => "this machine's clock is off",
             Self::NoRelayList => "no list of the Tor network's relays can be had",
-            Self::ServerNotFound => "the name of a bridge's server could not be looked up",
+            Self::ServerNotFound => "the name of a server that leads to Tor could not be looked up",
         }
     }
 }
@@ -366,7 +367,7 @@ pub(crate) struct Shared {
     starting: StartLock,
     /// Whether the session has stopped, in which case nothing starts the
     /// client again.
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     /// The addresses the application gives for names.
     names: Mutex<crate::names::Names>,
     /// The client authorization keys, by service.
@@ -1001,6 +1002,18 @@ impl Went {
         count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Notes a lookup that failed with `error`. For want of a network, it
+    /// counts as the connection it was for.
+    fn note_not_found(&self, error: &std::io::Error) {
+        use std::io::ErrorKind as Io;
+        if matches!(error.kind(), Io::NetworkUnreachable | Io::NetworkDown) {
+            self.begun.fetch_add(1, Ordering::Relaxed);
+            self.no_network.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.not_found.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Returns how many connections were begun that did not fail for want of
     /// a network.
     fn others(&self) -> u64 {
@@ -1101,19 +1114,49 @@ const MOST_TOLD: usize = 256;
 /// forgotten: several lookups of every bridge a session takes.
 const MOST_FOUND: usize = 4096;
 
-/// The way a client goes by, and whether the session may still go by it. A
-/// client goes on by itself for as long as the application does not look
-/// after the start it belongs to.
+/// What connections are made for, and whether the session, which reaches the
+/// Tor network as `reach` says by then, may still make them. Some of it goes on
+/// by itself for as long as the application does not look after the call it
+/// belongs to.
 struct Going {
-    way: Way,
-    bridges: Vec<crate::bridge::Bridge>,
+    what: For,
     reach: Arc<Mutex<Arc<Reach>>>,
+}
+
+/// What connections are made for.
+enum For {
+    /// A client that goes by a way, with these bridges.
+    Client(Way, Vec<crate::bridge::Bridge>),
+    /// What a start does before it has a client: it asks for bridges and tries
+    /// them. It ends with any change of how Tor is reached.
+    Start(Arc<Reach>),
+    /// A request the application makes, until the session has stopped.
+    #[cfg(feature = "fetch-bridges")]
+    Call(crate::bridge::Request, Arc<AtomicBool>),
 }
 
 impl Going {
     fn may_go_on(&self) -> bool {
         let reach = Arc::clone(&crate::locked(&self.reach));
-        reach.allows(self.way, &self.bridges)
+        match &self.what {
+            For::Client(way, bridges) => reach.allows(*way, bridges),
+            For::Start(begun_with) => Arc::ptr_eq(begun_with, &reach),
+            #[cfg(feature = "fetch-bridges")]
+            For::Call(request, stopped) => {
+                !stopped.load(Ordering::SeqCst) && reach.restricted(request.clone()) == *request
+            }
+        }
+    }
+
+    /// Fails if no more connections may be made.
+    fn check(going: Option<&Self>) -> std::io::Result<()> {
+        if going.is_some_and(|going| !going.may_go_on()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the session goes by this way no more",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1147,9 +1190,16 @@ impl OwnRelays {
             only: way
                 .is_by_bridges()
                 .then(|| OnlyBridges::new(bridges, config)),
+            ..Self::while_going(For::Client(way, bridges.to_vec()), reach, config)
+        }
+    }
+
+    /// Returns the connections made for `what`, for as long as `reach` allows
+    /// it.
+    fn while_going(what: For, reach: &Arc<Mutex<Arc<Reach>>>, config: &Config) -> Self {
+        Self {
             going: Some(Going {
-                way,
-                bridges: bridges.to_vec(),
+                what,
                 reach: Arc::clone(reach),
             }),
             ..Self::new(config)
@@ -1168,12 +1218,7 @@ impl OwnRelays {
                 "a relay at an address no connection can be made to",
             ));
         }
-        if self.going.as_ref().is_some_and(|going| !going.may_go_on()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "the session goes by this way no more",
-            ));
-        }
+        Going::check(self.going.as_ref())?;
         // Whatever the Tor client asks for, and whyever.
         if self.only.as_ref().is_some_and(|only| !only.admits(relay)) {
             return Err(std::io::Error::new(
@@ -1222,12 +1267,11 @@ impl ConnectRelay for OwnRelays {
     // Tor takes.
     fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
         Box::pin(async move {
+            Going::check(self.going.as_ref())?;
             let found =
                 crate::direct::bridge_server(&self.lookup, self.private_network, server, port)
                     .await
-                    .inspect_err(|_| {
-                        self.went.not_found.fetch_add(1, Ordering::Relaxed);
-                    })?;
+                    .inspect_err(|error| self.went.note_not_found(error))?;
             if let Some(only) = &self.only {
                 only.found(&found);
             }
@@ -1291,7 +1335,7 @@ impl Session {
                 closing: Mutex::default(),
                 obsolete: AtomicBool::new(false),
                 starting: StartLock::default(),
-                stopped: AtomicBool::new(false),
+                stopped: Arc::default(),
                 names: Mutex::new(config.names.clone()),
                 keys: Mutex::new(
                     client_keys
@@ -1334,8 +1378,10 @@ impl Session {
     /// A start that is cut short, such as by a timeout around it or around
     /// the connection that began it, ends what it began (the Tor client's
     /// tasks and connections) and leaves its working folder for the next
-    /// start to continue with. If a start from a kept state fails, the
-    /// client starts once more, cold, from nothing. The kept state is
+    /// start to continue with. If the client itself fails to start from a
+    /// kept state, it starts once more, cold, from nothing. A way that leads
+    /// nowhere is no such failure: the next one starts from the kept state
+    /// too. The kept state is
     /// discarded if that start works. It is left for the next run if that
     /// start fails too, as when the Tor network cannot be reached, or if it
     /// is cut short, in which case the next start begins from the kept
@@ -1748,7 +1794,8 @@ impl Session {
     /// session has stopped or stops meanwhile; and with
     /// [`ErrorKind::Obsolete`] if the Tor network requires what the build
     /// lacks. It takes 30 seconds at most for each way of asking: every meek
-    /// bridge given, and openly. The error holds the crate's [`Error`].
+    /// bridge given, and openly. A call for another `request` waits for the
+    /// one before it. The error holds the crate's [`Error`].
     ///
     /// # Examples
     ///
@@ -2308,7 +2355,8 @@ impl Shared {
         )
         .map_err(|error| Error::io(ErrorKind::WorkingDir, error))?;
         let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
-        let made = crate::arti::Programs::new(folder.path(), &self.config.transports, connect)?;
+        let dir = crate::working_dir::for_programs(folder.path());
+        let made = crate::arti::Programs::new(&dir, &self.config.transports, connect)?;
         // A stop that came first found none to end, and a close no folder to
         // remove. One that comes now waits for the lock and finds both.
         if self.stopped.load(Ordering::SeqCst) {
@@ -3602,7 +3650,7 @@ impl Shared {
         given.retain(|bridge| {
             self.takes(reach, bridge) && !tries.is_over(&Tried::Bridge(bridge.clone()))
         });
-        let trying = self.while_sought(reach, self.working_among(&given, tries));
+        let trying = self.while_sought(reach, self.working_among(reach, &given, tries));
         let sought = starting.finder.as_ref().map(|finder| finder.sought);
         let left = LONGEST.saturating_sub(sought.unwrap_or_default());
         let began = std::time::Instant::now();
@@ -3627,7 +3675,7 @@ impl Shared {
     #[cfg(feature = "fetch-bridges")]
     async fn ask_for_bridges(
         &self,
-        reach: &Reach,
+        reach: &Arc<Reach>,
         asking: Asking,
         tries: &Tries,
     ) -> Result<Asking, NotStarted> {
@@ -3638,7 +3686,7 @@ impl Shared {
             request = request.defaults();
         }
         let names = self.config.transport_names();
-        let connect = Arc::new(OwnRelays::new(&self.config));
+        let connect = Arc::new(self.relays_of_a_start(reach));
         let went = Arc::clone(&connect.went);
         let asked = request.ask(&names, connect, tries).await;
         self.hold_on_to(reach, asked, request.is_for_defaults())
@@ -3680,10 +3728,16 @@ impl Shared {
         })
     }
 
+    /// Returns the connections of a start by `reach` that has no client yet.
+    fn relays_of_a_start(&self, reach: &Arc<Reach>) -> OwnRelays {
+        OwnRelays::while_going(For::Start(Arc::clone(reach)), &self.reach, &self.config)
+    }
+
     /// Tries `bridges` in their order, a few at a time, and returns the first
     /// that works. How long each is tried is noted in `tries`.
     async fn working_among(
         &self,
+        reach: &Arc<Reach>,
         bridges: &[crate::bridge::Bridge],
         tries: &Tries,
     ) -> Result<crate::bridge::Bridge, NotStarted> {
@@ -3694,7 +3748,7 @@ impl Shared {
             while under_way.len() < TRIED_AT_ONCE
                 && let Some(bridge) = left.next()
             {
-                let mut relays = OwnRelays::new(&self.config);
+                let mut relays = self.relays_of_a_start(reach);
                 relays.went = Arc::clone(&went);
                 under_way.push(Box::pin(async move {
                     // The application's own trials may have every turn, which
@@ -3740,16 +3794,17 @@ impl Shared {
     ) -> Result<T, NotStarted> {
         let mut work = std::pin::pin!(work);
         loop {
+            // Before the work goes on, which nobody may have polled for long.
+            self.may_start()?;
+            if !Arc::ptr_eq(reach, &self.reach()) {
+                return Err(NotStarted::Changed);
+            }
             let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut work));
             if let Ok(done) = looked
                 .await
                 .map_err(|error| Error::io(ErrorKind::Failed, error))?
             {
                 return Ok(done);
-            }
-            self.may_start()?;
-            if !Arc::ptr_eq(reach, &self.reach()) {
-                return Err(NotStarted::Changed);
             }
         }
     }
@@ -3761,23 +3816,31 @@ impl Shared {
         &self,
         request: &crate::bridge::Request,
     ) -> Result<Vec<crate::bridge::Bridge>, Error> {
-        self.may_start()?;
-        // What the session never does by itself, no call has it do unawares.
-        let request = self.reach().restricted(request.clone());
-        self.config.check_request(&request)?;
-        let names = self.config.transport_names();
-        let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
-        let takes = |bridge: &crate::bridge::Bridge| self.may_use_given(bridge);
-        let mut asking = std::pin::pin!(request.listed_or_ask(&names, connect, takes));
+        let mut request = request.clone();
         loop {
-            let looked = crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut asking));
-            if let Ok(answer) = looked
-                .await
-                .map_err(|error| Error::io(ErrorKind::Failed, error))?
-            {
-                return answer.map_err(|why| Error::new(ErrorKind::NoBridges(why)));
-            }
             self.may_start()?;
+            // What the session never does by itself, no call has it do
+            // unawares.
+            request = self.reach().restricted(request);
+            self.config.check_request(&request)?;
+            let names = self.config.transport_names();
+            let call = For::Call(request.clone(), Arc::clone(&self.stopped));
+            let connect: Arc<dyn ConnectRelay> =
+                Arc::new(OwnRelays::while_going(call, &self.reach, &self.config));
+            let takes = |bridge: &crate::bridge::Bridge| self.may_use_given(bridge);
+            let mut asking = std::pin::pin!(request.listed_or_ask(&names, connect, takes));
+            // Asks anew where the session has become stricter meanwhile.
+            while self.reach().restricted(request.clone()) == request {
+                let looked =
+                    crate::runtime::on_own(tokio::time::timeout(LOOK_AT_START, &mut asking));
+                if let Ok(answer) = looked
+                    .await
+                    .map_err(|error| Error::io(ErrorKind::Failed, error))?
+                {
+                    return answer.map_err(|why| Error::new(ErrorKind::NoBridges(why)));
+                }
+                self.may_start()?;
+            }
         }
     }
 
@@ -4875,7 +4938,10 @@ mod tests {
         let session = Session::new(config).unwrap();
         let bridge = bridge_at("8.8.8.8:443".parse().unwrap());
         let tries = Tries::default();
-        let why = session.shared.working_among(&[bridge], &tries).await;
+        let why = session
+            .shared
+            .working_among(&session.shared.reach(), &[bridge], &tries)
+            .await;
         assert!(matches!(why, Err(NotStarted::Left(Blockage::NoNetwork))));
         session.close().unwrap();
     }
@@ -5250,6 +5316,104 @@ mod tests {
         let bridge = bridge_at("192.0.2.7:443".parse().unwrap());
         *crate::locked(&reach) = Arc::new(Reach::bridges([bridge]));
         assert!(relays.admit(relay).is_err());
+    }
+
+    /// Neither do the request and the trials of a start, or an application's
+    /// request, which would be made more openly than the session is by then.
+    #[cfg(feature = "fetch-bridges")]
+    #[tokio::test]
+    async fn what_is_under_way_reaches_nothing_the_session_rules_out_meanwhile() {
+        use crate::bridge::{Lookup, Request};
+        let asked = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&asked);
+        let lookup = Lookup::by(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(vec!["8.8.8.8".parse().unwrap()]) }
+        });
+        let config = Config::new("underneath-test-meanwhile").bridge_lookup(lookup);
+        let begun_with = Arc::new(Reach::automatic().into());
+        let reach = Arc::new(Mutex::new(Arc::clone(&begun_with)));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let start = OwnRelays::while_going(For::Start(begun_with), &reach, &config);
+        let call = For::Call(Request::new(), Arc::clone(&stopped));
+        let call = OwnRelays::while_going(call, &reach, &config);
+        let relay = "8.8.8.8:443".parse().unwrap();
+        for relays in [&start, &call] {
+            assert!(relays.admit(relay).is_ok());
+            assert!(relays.find_server("a.example.net", 443).await.is_ok());
+        }
+        // Nothing stricter for the call, though the start begins anew.
+        *crate::locked(&reach) = Arc::new(Reach::direct());
+        assert!(start.admit(relay).is_err() && call.admit(relay).is_ok());
+        *crate::locked(&reach) = Arc::new(Reach::automatic().never_direct().into());
+        for relays in [&start, &call] {
+            assert!(relays.admit(relay).is_err());
+            assert!(relays.find_server("a.example.net", 443).await.is_err());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        *crate::locked(&reach) = Arc::new(Reach::automatic().into());
+        assert!(call.admit(relay).is_ok());
+        stopped.store(true, Ordering::SeqCst);
+        assert!(call.admit(relay).is_err());
+    }
+
+    /// The meek bridge fails only after the session has become one that
+    /// never asks openly.
+    #[cfg(all(feature = "fetch-bridges", feature = "meek"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_under_way_becomes_as_strict_as_the_session() {
+        use crate::bridge::{Lookup, Request};
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::clone(&names);
+        let lookup = Lookup::by(move |name| {
+            crate::locked(&asked).push(name);
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        });
+        let session = Session::new(
+            Config::new("underneath-test-stricter")
+                .bridge_lookup(lookup)
+                .reach(Reach::automatic()),
+        )
+        .unwrap();
+        let who = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let line = format!("meek_lite 192.0.2.7:80 {who} url=https://meek.example.net/");
+        let request = Request::new().by_meek(line.parse().unwrap());
+        let asking = session.fetch_bridges(&request);
+        let change = async {
+            while crate::locked(&names).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stricter = Reach::automatic().never_direct();
+            session
+                .set_reach(stricter.fetch_with(request.clone()))
+                .await
+                .unwrap();
+        };
+        let (came_to, ()) = tokio::join!(asking, change);
+        assert!(matches!(
+            kind_of(&came_to.unwrap_err()),
+            Some(ErrorKind::NoBridges(_))
+        ));
+        let names = crate::locked(&names).clone();
+        assert_eq!(names, ["meek.example.net", "meek.example.net"]);
+    }
+
+    /// A lookup that fails for want of a network is no fault of the
+    /// resolver's.
+    #[test]
+    fn a_lookup_without_a_network_is_told_from_one_that_finds_nothing() {
+        let went = Went::default();
+        went.note_not_found(&std::io::ErrorKind::NetworkUnreachable.into());
+        assert_eq!(went.why(), Blockage::NoNetwork);
+        went.note_not_found(&std::io::ErrorKind::NotFound.into());
+        went.begun.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(went.why(), Blockage::TorUnreachable);
+        let went = Went::default();
+        went.note_not_found(&std::io::ErrorKind::NotFound.into());
+        assert_eq!(went.why(), Blockage::ServerNotFound);
     }
 
     /// Whatever the Tor client asks for: the refusal is at the socket.

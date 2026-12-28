@@ -139,7 +139,8 @@ impl std::fmt::Debug for Lookup {
 
 /// The application's resolver.
 ///
-/// Every call and poll of it is made under `catch_unwind`, and what panicked
+/// Every call and poll of it is made under `catch_unwind`, as its future is
+/// dropped, and what panicked
 /// is not used again, so nothing half-updated is seen. That is why the type
 /// is `UnwindSafe` and `RefUnwindSafe`.
 #[derive(Clone)]
@@ -152,12 +153,53 @@ impl Resolver {
     /// Asks the application for the addresses of `name`.
     pub(crate) async fn ask_application(&self, name: String) -> std::io::Result<Vec<IpAddr>> {
         let panicked = || std::io::Error::other("the application's resolver panicked");
-        let mut answering =
+        let answering =
             catch_unwind(AssertUnwindSafe(|| (self.0)(name))).map_err(|_| panicked())?;
+        let mut answering = Dropped(Some(answering));
         std::future::poll_fn(move |cx| {
-            catch_unwind(AssertUnwindSafe(|| answering.as_mut().poll(cx)))
+            let Some(asked) = &mut answering.0 else {
+                return std::task::Poll::Ready(Err(panicked()));
+            };
+            catch_unwind(AssertUnwindSafe(|| asked.as_mut().poll(cx)))
                 .unwrap_or_else(|_| std::task::Poll::Ready(Err(panicked())))
         })
         .await
+    }
+}
+
+/// Drops the application's future without letting a panic of its through: it
+/// is dropped in a task of the Tor client's, or in another call of the
+/// application's.
+struct Dropped(Option<Answering>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        let asked = self.0.take();
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(asked)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_as_the_answer_is_dropped_is_not_let_through() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("as it is dropped");
+            }
+        }
+        let lookup = Lookup::by(|_| async {
+            let _held = Panics;
+            std::future::pending().await
+        });
+        let How::By(resolver) = lookup.how() else {
+            panic!("no resolver of the application's");
+        };
+        let asking = resolver.ask_application("bridge.example.net".to_owned());
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), asking).await;
+        assert!(waited.is_err());
     }
 }
