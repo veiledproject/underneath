@@ -1711,10 +1711,12 @@ impl Session {
     /// | One after an hour, or after a call that failed or returned none | Yes |
     ///
     /// Calls made at once for the same `request` share one answer. In a
-    /// session that never connects to the relays
-    /// ([`Automatic::never_direct`](crate::Automatic::never_direct)), the
+    /// session with
+    /// [`Automatic::never_direct`](crate::Automatic::never_direct), the
     /// request is never made openly either, whatever it says, as
     /// [`Request::never_direct`](crate::bridge::Request::never_direct) has it.
+    /// With [`Automatic::without_relays`](crate::Automatic::without_relays),
+    /// it is for no bridge without a transport.
     ///
     /// The list is kept in memory alone.
     ///
@@ -3760,11 +3762,8 @@ impl Shared {
         request: &crate::bridge::Request,
     ) -> Result<Vec<crate::bridge::Bridge>, Error> {
         self.may_start()?;
-        let mut request = request.clone();
         // What the session never does by itself, no call has it do unawares.
-        if self.reach().mode == (Mode::Automatic { never_direct: true }) {
-            request = request.never_direct();
-        }
+        let request = self.reach().restricted(request.clone());
         self.config.check_request(&request)?;
         let names = self.config.transport_names();
         let connect: Arc<dyn ConnectRelay> = Arc::new(OwnRelays::new(&self.config));
@@ -4703,6 +4702,8 @@ mod tests {
         // A bridge without a transport is seen to lead to Tor.
         let hidden = Reach::from(Reach::automatic().never_direct());
         assert_eq!(shared.ways(&hidden), []);
+        let bridged = Reach::from(Reach::automatic().without_relays());
+        assert_eq!(shared.ways(&bridged), [fetched]);
     }
 
     /// Whoever answers for the Tor Project cannot have the session connect
@@ -5099,6 +5100,13 @@ mod tests {
             (Reach::automatic().into(), cfg!(feature = "fetch-bridges")),
             (Reach::automatic().prefer([bridge.clone()]).into(), true),
             (
+                Reach::automatic()
+                    .without_relays()
+                    .prefer([bridge.clone()])
+                    .into(),
+                cfg!(feature = "fetch-bridges"),
+            ),
+            (
                 Reach::automatic().never_direct().prefer([bridge]).into(),
                 false,
             ),
@@ -5341,9 +5349,16 @@ mod tests {
         for none in [
             config().reach(Reach::bridges([])),
             config().reach(automatic().never_direct()),
+            // Nobody can be asked where the service's name is not looked up.
+            config()
+                .bridge_lookup(crate::bridge::Lookup::refused())
+                .reach(automatic().without_relays()),
         ] {
             assert_eq!(mistake(none).0, ErrorKind::InvalidConfig);
         }
+        // The Tor Project can be asked, so no bridge is needed.
+        let asking = Session::new(config().reach(automatic().without_relays()));
+        assert_eq!(asking.is_ok(), cfg!(feature = "fetch-bridges"));
         for (config, ways) in [
             (config(), &[Way::Relays][..]),
             (config().bridges([]), &[Way::Relays]),
@@ -5355,6 +5370,10 @@ mod tests {
             ),
             (
                 config().reach(automatic().never_direct().prefer([bridge.clone()])),
+                &[Way::Bridges],
+            ),
+            (
+                config().reach(automatic().without_relays().prefer([bridge.clone()])),
                 &[Way::Bridges],
             ),
             // The last one set holds, and takes its bridges with it.

@@ -383,6 +383,20 @@ async fn reach_fetches_hidden(description: &Path, destination: &str) {
     assert!(refused.is_err());
 }
 
+/// Asks for bridges openly with none to begin with, though the relays would
+/// do, and starts by the one that works; begins with it the next time.
+async fn reach_fetches_without_relays(description: &Path, destination: &str) {
+    let config = || {
+        let reach = Reach::automatic().without_relays();
+        on_network(description).reach(reach.fetch_with(service(description, "some")))
+    };
+    let (kept, fetched) = (Way::Kept, Way::Fetched);
+    let first = a_run_of(config(), destination).await;
+    assert_eq!(ways(&first), [(fetched, "tried"), (fetched, "used")]);
+    let second = a_run_of(config(), destination).await;
+    assert_eq!(ways(&second), [(kept, "tried"), (kept, "used")]);
+}
+
 /// Goes on by the other of two bridges once the client gets nowhere by the
 /// one that answered a trial first, without asking again.
 async fn reach_fetches_another(description: &Path, destination: &str) {
@@ -906,6 +920,9 @@ async fn run(name: &str, description: &Path) {
         "fetch-at" => fetch_at(description).await,
         "reach-fetches" => reach_fetches(description, &destination).await,
         "reach-fetches-another" => reach_fetches_another(description, &destination).await,
+        "reach-fetches-without-relays" => {
+            reach_fetches_without_relays(description, &destination).await;
+        }
         "reach-fetches-hidden" => reach_fetches_hidden(description, &destination).await,
         "reach-falls-back" => reach_falls_back(description, &destination).await,
         "reach-prefers" => {
@@ -1962,6 +1979,19 @@ fn a_reach_goes_on_by_another_of_the_bridges_fetched() {
     proved_to_look_up("reach-fetches-another", &reached, &[network::SERVICE_NAME]);
     let asked = ["POST /two/settings HTTP/1.1"];
     assert_eq!(network::network().requests("two"), asked);
+}
+
+/// No relay is connected to, though none is blocked.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_reach_without_relays_fetches_bridges_openly() {
+    let mut reached = HashSet::from(given());
+    reached.insert(network::service());
+    proved_to_look_up(
+        "reach-fetches-without-relays",
+        &reached,
+        &[network::SERVICE_NAME],
+    );
 }
 
 /// Neither a relay nor the service is connected to.

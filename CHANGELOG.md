@@ -22,8 +22,9 @@ follows Underneath's pin, as the guide's Building section says.
   `Reach::direct`, the default, uses the relays alone, and `Reach::bridges`
   the bridges given alone, as `Config::bridge` does. `Reach::automatic`
   tries each way in turn, the bridges it is told to prefer first, and begins
-  the next run with the one that worked. With `never_direct` it connects to
-  no relay without a bridge. The guide lists what each tries, in order.
+  the next run with the one that worked. With `without_relays` it connects to
+  no relay without a bridge, and with `never_direct` it does not ask for
+  bridges openly either. The guide lists what each tries, in order.
 - `Session::way`, `Event::Trying`, `Event::NotReached` and the field `way`
   of `Event::Ready`: which way is tried, was left and is in use.
 - `Session::set_reach`, and `Session::blocking_set_reach`: changes how a

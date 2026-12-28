@@ -881,7 +881,8 @@ it goes through bridges: relays that are not listed. `Config::reach` takes a
 | To connect wherever the user is, without settings | `Reach::automatic()` | |
 | The user's bridges first, and anything that works after them | `Reach::automatic().prefer(bridges)` | Bridges |
 | The user's bridges and nothing else | `Reach::bridges(bridges)`, or `Config::bridge` for each | Bridges |
-| Never to be seen connecting to a listed relay | `Reach::automatic().never_direct()` | Bridges to prefer, or a meek bridge to ask through |
+| A bridge, for a user who has none | `Reach::automatic().without_relays()` | |
+| Never to be seen connecting to a listed relay, or asking for bridges | `Reach::automatic().never_direct()` | Bridges to prefer, or a meek bridge to ask through |
 | Automatic, without asking the Tor Project | `Reach::automatic().without_fetching()` | |
 
 Some applications need more than that:
@@ -916,6 +917,8 @@ fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
 | `Reach::bridges([…])` | the bridges | | | |
 | `Reach::automatic()` | the relays | kept | fetched | |
 | `Reach::automatic().prefer([…])` | the bridges | the relays | kept | fetched |
+| `Reach::automatic().without_relays()` | kept | fetched | | |
+| `Reach::automatic().without_relays().prefer([…])` | the bridges | kept | fetched | |
 | `Reach::automatic().never_direct()` | kept | fetched | | |
 | `Reach::automatic().never_direct().prefer([…])` | the bridges | kept | fetched | |
 
@@ -928,9 +931,11 @@ fn reaching(bridges: Vec<Bridge>, hidden: bool) -> std::io::Result<Session> {
 
 An automatic session that keeps its state begins with the way that worked last,
 if it is given the same bridges in the same order as then, and tries the others
-in the order of the table. With `never_direct`, bridges without a transport are
-left out of those kept and fetched, since a connection to one can be recognized
-as Tor's.
+in the order of the table. With `without_relays` and `never_direct`, bridges
+without a transport are left out of those kept and fetched, since a connection
+to one can be recognized as Tor's. They differ in how the Tor Project is asked:
+`without_relays` may ask openly, which whoever watches the network can see, and
+`never_direct` asks through meek alone.
 
 ### How a start goes
 

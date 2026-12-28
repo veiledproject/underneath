@@ -188,6 +188,8 @@ pub struct Request {
     meek: Vec<Bridge>,
     too_many: bool,
     never_direct: bool,
+    /// Whether bridges without a transport are left out.
+    transports_alone: bool,
     /// Another service than the Tor Project's, with the certificate of the
     /// authority that vouches for it.
     #[cfg(feature = "private-network")]
@@ -266,6 +268,12 @@ impl Request {
     #[must_use]
     pub fn never_direct(mut self) -> Self {
         self.never_direct = true;
+        self.with_transports_alone()
+    }
+
+    /// Asks for no bridge without a transport, and takes none.
+    pub(crate) fn with_transports_alone(mut self) -> Self {
+        self.transports_alone = true;
         self
     }
 
@@ -409,7 +417,7 @@ impl Request {
                 other => kinds.push(other),
             }
         }
-        if !self.never_direct {
+        if !self.transports_alone {
             kinds.push("vanilla");
         }
         kinds.sort_unstable();
@@ -469,7 +477,7 @@ impl Request {
     /// Returns whether a bridge the program was given is one that whoever
     /// makes this request wants.
     fn wants(&self, bridge: &Bridge) -> bool {
-        !self.never_direct || bridge.transport().is_some()
+        !self.transports_alone || bridge.transport().is_some()
     }
 
     /// Asks for bridges a session with `transports` can use, over connections
@@ -748,6 +756,40 @@ mod tests {
         // A bridge without a transport is seen to be Tor's.
         let hidden = Request::new().never_direct();
         assert_eq!(hidden.kinds(&transports), kinds[..4]);
+    }
+
+    /// What the session's `Reach` rules out, no request of its has.
+    #[test]
+    fn a_request_is_made_as_the_reach_allows() {
+        use crate::Reach;
+        let [with, without]: [Bridge; 2] = [ONE, TWO].map(|line| line.parse().unwrap());
+        let automatic = Reach::automatic;
+        // Whether it is made openly, and whether for bridges without a
+        // transport.
+        for (reach, openly, plain) in [
+            (Reach::direct(), true, true),
+            (automatic().into(), true, true),
+            (automatic().without_relays().into(), true, false),
+            (automatic().never_direct().into(), false, false),
+            // The stricter holds, in either order.
+            (
+                automatic().without_relays().never_direct().into(),
+                false,
+                false,
+            ),
+            (
+                automatic().never_direct().without_relays().into(),
+                false,
+                false,
+            ),
+        ] {
+            let request = reach.restricted(Request::new());
+            assert_eq!(request.ways().contains(&None), openly, "{reach:?}");
+            assert_eq!(request.kinds(&[]).contains(&"vanilla"), plain, "{reach:?}");
+            assert_eq!(request.wants(&without), plain, "{reach:?}");
+            assert_eq!(reach.takes(&without), plain, "{reach:?}");
+            assert!(request.wants(&with) && reach.takes(&with), "{reach:?}");
+        }
     }
 
     #[test]

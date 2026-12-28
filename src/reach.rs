@@ -14,6 +14,8 @@ use crate::bridge::Bridge;
 /// | [`Reach::bridges([…])`](Reach::bridges) | the bridges | | | |
 /// | [`Reach::automatic()`](Reach::automatic) | the relays | kept | fetched | |
 /// | [`Reach::automatic().prefer([…])`](Automatic::prefer) | the bridges | the relays | kept | fetched |
+/// | [`Reach::automatic().without_relays()`](Automatic::without_relays) | kept | fetched | | |
+/// | [`Reach::automatic().without_relays().prefer([…])`](Automatic::without_relays) | the bridges | kept | fetched | |
 /// | [`Reach::automatic().never_direct()`](Automatic::never_direct) | kept | fetched | | |
 /// | [`Reach::automatic().never_direct().prefer([…])`](Automatic::never_direct) | the bridges | kept | fetched | |
 ///
@@ -23,6 +25,9 @@ use crate::bridge::Bridge;
 /// | the bridges | [`Way::Bridges`] | Those given. They are one way: the Tor client goes from one to another by itself |
 /// | kept | [`Way::Kept`] | Bridges the Tor Project gave an earlier time |
 /// | fetched | [`Way::Fetched`] | Bridges the Tor Project is asked for now |
+///
+/// `never_direct` differs from `without_relays` in how the Tor Project is
+/// asked: through meek alone, and never openly.
 ///
 /// A way the session does not have is passed over. An automatic session that
 /// keeps its state ([`Keep`](crate::Keep)) begins with the way that worked
@@ -119,8 +124,9 @@ pub(crate) enum Mode {
     Direct,
     /// The bridges given alone.
     Bridges,
-    /// Every way there is, but the relays if they are ruled out.
-    Automatic { never_direct: bool },
+    /// Every way there is, but the `relays` if they are ruled out. Whether
+    /// the Tor Project may be asked for bridges `openly` is apart from that.
+    Automatic { relays: bool, openly: bool },
 }
 
 /// The most bridges a session takes.
@@ -150,7 +156,8 @@ impl Reach {
     #[must_use]
     pub fn automatic() -> Automatic {
         Automatic(Self::new(Mode::Automatic {
-            never_direct: false,
+            relays: true,
+            openly: true,
         }))
     }
 
@@ -215,11 +222,19 @@ impl Reach {
     /// may not or cannot.
     #[cfg(feature = "fetch-bridges")]
     pub(crate) fn request(&self, config: &crate::Config) -> Option<crate::fetch::Request> {
-        let mut request = self.request.clone()?;
-        if self.mode == (Mode::Automatic { never_direct: true }) {
-            request = request.never_direct();
-        }
+        let request = self.restricted(self.request.clone()?);
         config.check_request(&request).ok().map(|()| request)
+    }
+
+    /// Returns `request` made no more openly than this allows, and for no
+    /// bridge it would not take.
+    #[cfg(feature = "fetch-bridges")]
+    pub(crate) fn restricted(&self, request: crate::fetch::Request) -> crate::fetch::Request {
+        match self.mode {
+            Mode::Automatic { openly: false, .. } => request.never_direct(),
+            Mode::Automatic { relays: false, .. } => request.with_transports_alone(),
+            _ => request,
+        }
     }
 
     /// Fails if the application gave a request that nobody could make, or
@@ -240,7 +255,7 @@ impl Reach {
     /// Returns whether a session takes `bridge` from the Tor Project. One
     /// without a transport is seen to lead to Tor, as a relay is.
     pub(crate) fn takes(&self, bridge: &Bridge) -> bool {
-        bridge.transport().is_some() || self.mode != (Mode::Automatic { never_direct: true })
+        bridge.transport().is_some() || !matches!(self.mode, Mode::Automatic { relays: false, .. })
     }
 
     fn add(&mut self, bridges: impl IntoIterator<Item = Bridge>) {
@@ -275,7 +290,8 @@ impl Automatic {
     /// The exception is a session that keeps its state and was given the same
     /// bridges in the same order: it begins with the way that worked last,
     /// which can be the relays, or bridges the Tor Project gave.
-    /// [`never_direct`](Automatic::never_direct) rules out the relays.
+    /// [`without_relays`](Automatic::without_relays) and
+    /// [`never_direct`](Automatic::never_direct) rule out the relays.
     ///
     /// [`Session::new`](crate::Session::new) fails with more than 256 bridges
     /// in all.
@@ -285,7 +301,29 @@ impl Automatic {
         self
     }
 
-    /// Never connects to a relay the directory lists, only to bridges.
+    /// Never connects to a relay the directory lists, only to bridges, and
+    /// asks the Tor Project for some if none it has works.
+    ///
+    /// Use it for a user who wants a bridge and has none. The request can be
+    /// made openly, so whoever watches the network can see that the user asks
+    /// for bridges, though not which ones they are given. Where that is
+    /// dangerous, use [`never_direct`](Automatic::never_direct), which holds
+    /// if both are called.
+    ///
+    /// Bridges without a transport are neither asked for nor taken from the
+    /// Tor Project, since a connection to one can be recognized as Tor's.
+    /// Without bridges to prefer, and where the Tor Project cannot be asked,
+    /// [`Session::new`](crate::Session::new) fails.
+    #[must_use]
+    pub fn without_relays(mut self) -> Self {
+        if let Mode::Automatic { relays, .. } = &mut self.0.mode {
+            *relays = false;
+        }
+        self
+    }
+
+    /// Never connects to a relay the directory lists, only to bridges, and
+    /// never asks for bridges openly.
     ///
     /// The Tor Project is then asked for bridges through meek alone, since a
     /// connection to its service shows whoever watches that the user looks
@@ -296,7 +334,10 @@ impl Automatic {
     /// fails.
     #[must_use]
     pub fn never_direct(mut self) -> Self {
-        self.0.mode = Mode::Automatic { never_direct: true };
+        self.0.mode = Mode::Automatic {
+            relays: false,
+            openly: false,
+        };
         self
     }
 
@@ -354,7 +395,7 @@ impl Mode {
     /// whether there are any `bridges`, any `kept` from the Tor Project, and
     /// whether it may be asked to `fetch` some.
     pub(crate) fn ways(self, bridges: bool, kept: bool, fetch: bool) -> Vec<Way> {
-        let direct = !matches!(self, Self::Bridges | Self::Automatic { never_direct: true });
+        let direct = !matches!(self, Self::Bridges | Self::Automatic { relays: false, .. });
         let automatic = matches!(self, Self::Automatic { .. });
         [
             (Way::Bridges, bridges && self != Self::Direct),

@@ -268,12 +268,13 @@ mod tests {
     #[test]
     fn each_mode_has_its_ways_in_order() {
         use Way::{Bridges, Fetched, Kept, Relays};
-        let automatic = |never_direct| Mode::Automatic { never_direct };
+        let automatic = |relays, openly| Mode::Automatic { relays, openly };
         for (mode, ways) in [
             (Mode::Direct, &[Relays][..]),
             (Mode::Bridges, &[Bridges]),
-            (automatic(false), &[Bridges, Relays, Kept, Fetched]),
-            (automatic(true), &[Bridges, Kept, Fetched]),
+            (automatic(true, true), &[Bridges, Relays, Kept, Fetched]),
+            (automatic(false, true), &[Bridges, Kept, Fetched]),
+            (automatic(false, false), &[Bridges, Kept, Fetched]),
         ] {
             assert_eq!(mode.ways(true, true, true), ways, "{mode:?}");
             // Without one, the others stay in their order.
@@ -327,9 +328,13 @@ mod tests {
             Mode::Direct,
             Mode::Bridges,
             Mode::Automatic {
-                never_direct: false,
+                relays: true,
+                openly: true,
             },
-            Mode::Automatic { never_direct: true },
+            Mode::Automatic {
+                relays: false,
+                openly: true,
+            },
         ] {
             let ways = mode.ways(true, true, true);
             for last in [None, Some(Way::Relays), Some(Way::Bridges), Some(Way::Kept)] {
