@@ -463,6 +463,12 @@ const CALLING: &[Calling] = &[
               other to a relay, which makes it, to note whether it is made",
     },
     Calling {
+        file: "src/arti/entries.rs",
+        calls: &[(".connect", 1)],
+        why: "a trial of a relay the client has entered by before, while there is no network, \
+              handed to the connector the direct module gave, which makes it",
+    },
+    Calling {
         file: "src/arti/relays.rs",
         calls: &[(".connect", 2), (".bind", 0), (".listen", 0)],
         why: "Arti's request for a connection to a relay, and a reconnect's trial of a relay \

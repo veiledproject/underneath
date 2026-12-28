@@ -718,9 +718,12 @@ async fn reach_leaves(description: &Path) {
     assert_eq!(session.way(), Some(Way::Bridges));
     taken(&told);
 
-    // The answer may be cut off with the rest.
+    // The answer may be cut off with the rest, so it says nothing, and an
+    // exit relay may refuse the stream.
     let cut = SocketAddr::new(DESTINATION.ip(), CUT_PORT);
-    let _ = said_at(&net, cut).await;
+    while !network::is_cut(description) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), said_at(&net, cut)).await;
+    }
     let began = Instant::now();
     while session.way() != Some(Way::Relays) {
         assert!(
@@ -993,6 +996,8 @@ async fn run(name: &str, description: &Path) {
         "early" => early(description).await,
         "unpublished" => unpublished(description).await,
         "reconnect" => reconnect(description).await,
+        "entry-relays" => entry_relays(description).await,
+        "outage" => outage(description).await,
         other => panic!("no scenario {other}"),
     }
 }
@@ -1782,6 +1787,126 @@ async fn reconnect(description: &Path) {
     served.abort();
 }
 
+/// Which relays a session can reach, and which it has.
+#[derive(Default)]
+struct Ways {
+    /// The relays that a reconnect has tried, while one goes on.
+    tried: Option<HashSet<SocketAddr>>,
+    /// The relays that refuse connections.
+    gone: HashSet<SocketAddr>,
+    /// How many of the relays asked for next will refuse them from then on.
+    going: usize,
+    no_network: bool,
+    reached: HashSet<SocketAddr>,
+}
+
+impl Ways {
+    /// Lets a connection to `relay` go ahead, or fails it.
+    fn admit(&mut self, relay: SocketAddr) -> std::io::Result<()> {
+        // The connections of a client are cut only once each relay is
+        // reached again.
+        if let Some(tried) = &mut self.tried
+            && tried.insert(relay)
+        {
+            return Ok(());
+        }
+        if self.no_network {
+            return Err(std::io::ErrorKind::NetworkUnreachable.into());
+        }
+        if self.going > 0 && self.gone.insert(relay) {
+            self.going -= 1;
+        }
+        if self.gone.contains(&relay) {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
+        self.reached.insert(relay);
+        Ok(())
+    }
+}
+
+/// Starts a session that reaches the relays as the ways it is returned with
+/// say, then cuts its connections and changes the ways by `change`. Returns
+/// also the relays it had reached.
+async fn started_and_cut(
+    description: &Path,
+    change: impl FnOnce(&mut Ways),
+) -> (
+    Session,
+    std::sync::Arc<std::sync::Mutex<Ways>>,
+    HashSet<SocketAddr>,
+) {
+    let ways = std::sync::Arc::new(std::sync::Mutex::new(Ways::default()));
+    let asked = std::sync::Arc::clone(&ways);
+    let config = on_network(description)
+        .on_relay_socket(move |_, relay| asked.lock().expect("the ways").admit(relay.addr()));
+    let session = Session::new(config).expect("a session");
+    let net = session.net();
+    let answered = patiently(&session, "the destination", || said_at(&net, DESTINATION)).await;
+    assert_eq!(answered.trim(), ANSWER);
+    ways.lock().expect("the ways").tried = Some(HashSet::new());
+    session.reconnect().await.expect("reconnected");
+    let reached = {
+        let mut ways = ways.lock().expect("the ways");
+        ways.tried = None;
+        change(&mut ways);
+        std::mem::take(&mut ways.reached)
+    };
+    (session, ways, reached)
+}
+
+/// Has a client lose the relays it enters by while it carries many isolated
+/// streams: it goes to few others.
+async fn entry_relays(description: &Path) {
+    let (session, ways, before) = started_and_cut(description, |ways| ways.going = 3).await;
+    let took = many(&session).await;
+    let reached = ways.lock().expect("the ways").reached.clone();
+    let others = reached.difference(&before).count();
+    eprintln!("figure: {others} other relays entered by, every stream served in {took:?}");
+    assert!(others <= 3, "{others} other relays");
+}
+
+/// Has a client lose the network for ten seconds: its streams go on soon after
+/// it is back, by few relays.
+async fn outage(description: &Path) {
+    const LASTS: Duration = Duration::from_secs(10);
+    let (session, ways, before) = started_and_cut(description, |ways| ways.no_network = true).await;
+    let (took, ()) = tokio::join!(many(&session), async {
+        tokio::time::sleep(LASTS).await;
+        ways.lock().expect("the ways").no_network = false;
+    });
+    let after = took.saturating_sub(LASTS);
+    let reached = ways.lock().expect("the ways").reached.clone();
+    let others = reached.difference(&before).count();
+    eprintln!("figure: {others} other relays entered by, every stream served {after:?} after");
+    assert!(others <= 3, "{others} other relays");
+    // The Tor client leaves a relay that failed alone for half a minute.
+    assert!(after < Duration::from_secs(20), "served {after:?} after");
+}
+
+/// Connects forty isolated streams at once, each again until it is answered,
+/// and returns how long that took.
+async fn many(session: &Session) -> Duration {
+    let began = Instant::now();
+    let mut streams = tokio::task::JoinSet::new();
+    for number in 0..40 {
+        let net = session.net().isolated(&format!("stream {number}"));
+        streams.spawn(async move {
+            while said_at(&net, DESTINATION).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+    let all = async {
+        while let Some(served) = streams.join_next().await {
+            served.expect("served");
+        }
+    };
+    tokio::time::timeout(PATIENCE, all)
+        .await
+        .expect("every stream served");
+    began.elapsed()
+}
+
 /// Returns what the server at `at` writes until it ends the stream.
 async fn said_at(net: &Net, at: SocketAddr) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(net, at).await?;
@@ -2149,6 +2274,18 @@ fn an_address_kept_from_being_published_keeps_running() {
 #[ignore = "needs the lab's container: cargo xtask lab"]
 fn a_reconnect_replaces_the_connections_to_relays_it_can_reach_again() {
     proved("reconnect", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_client_whose_relays_fail_enters_by_few_others() {
+    proved("entry-relays", &network::relays(), &keeping_its_state());
+}
+
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn streams_go_on_soon_after_an_outage() {
+    proved("outage", &network::relays(), &keeping_its_state());
 }
 
 #[cfg(feature = "proof-of-work")]

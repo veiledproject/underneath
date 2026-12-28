@@ -1648,6 +1648,19 @@ runs for a second, with nothing extra to call:
   [How a start goes](#how-a-start-goes) lists the events and what each
   `Blockage` means.
 
+- **A lost way into the Tor network is found again, by few relays.** Each
+  relay that the client connects to learns the address it connects from, so
+  it keeps to a few and uses the first that works. When none does:
+  - three streams go ahead to find one, and the others wait for them;
+  - no more than three relays new to the client are tried, or taken, within a
+    minute, though bridges, which the application chose, are not counted;
+  - while the system reports that there is no network, no stream goes ahead.
+    A relay used before is tried four times a second, so streams go on as
+    soon as the network is back.
+
+  A stream that has waited for a minute fails with
+  `ErrorKind::TorUnreachable`.
+
 - **Loss of an onion address is reported.** `Event::Unreachable` reports
   that an address being listened on cannot be published, at once, or that
   trouble with its introduction points or uploads has lasted six minutes

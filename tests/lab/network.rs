@@ -33,8 +33,9 @@ const AUTHORITIES: u8 = 3;
 
 /// The number of relays besides the authorities, all of them exits.
 /// Together with the authorities, there are enough for the circuits of an
-/// onion service and its clients, which may not share a relay.
-const RELAYS: u8 = 5;
+/// onion service and its clients, which may not share a relay, and for a
+/// client whose first relays fail to have many others to choose from.
+const RELAYS: u8 = 14;
 
 /// The last octet of the bridge's address.
 const BRIDGE: u8 = 20;
@@ -222,7 +223,7 @@ impl Network {
         lifelines.push(lifelong(
             Command::new("socat")
                 .arg(format!(
-                    "TCP-LISTEN:{},bind={},reuseaddr,fork",
+                    "TCP-LISTEN:{},bind={},reuseaddr,fork,backlog=128",
                     DESTINATION.port(),
                     DESTINATION.ip()
                 ))
@@ -269,7 +270,9 @@ impl Network {
                  grep -q 'LISTEN:{first}[{last}],' \"$each/cmdline\" 2>/dev/null &&\n\
                  kill \"${{each#/proc/}}\"\n\
                  done\n\
-                 echo cut\n"
+                 : >{}\n\
+                 echo cut\n",
+                dir.join(CUT).display()
             ),
         )
         .expect("written");
@@ -462,6 +465,15 @@ pub(crate) fn relays() -> HashSet<SocketAddr> {
     (1..=AUTHORITIES + RELAYS)
         .map(|node| SocketAddr::new(address(node).into(), OR_PORT))
         .collect()
+}
+
+/// The file that shows the bridge at [`passing_bridge`] was cut off.
+const CUT: &str = "cut";
+
+/// Returns whether the bridge at [`passing_bridge`] was cut off, in the
+/// network described in `description`.
+pub(crate) fn is_cut(description: &Path) -> bool {
+    description.join(CUT).exists()
 }
 
 /// Returns where the container's system asks for names.

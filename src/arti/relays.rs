@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::built_in::Carried;
+use super::entries::{Enter, Entries, Turn};
 use super::trial::{Progress, Watched};
 use crate::bridge::Stage;
 use crate::direct::ConnectRelay;
@@ -32,6 +33,7 @@ const LET_GO: Duration = Duration::from_secs(5);
 pub(crate) struct Relays {
     connect: Arc<dyn ConnectRelay>,
     open: Arc<Mutex<Open>>,
+    entries: Entries,
     /// Where a trial of a bridge notes how far it has come.
     progress: Option<Arc<Progress>>,
 }
@@ -65,13 +67,16 @@ const SIGN_OF_LIFE: u64 = 1024;
 struct Attempt {
     open: Arc<Mutex<Open>>,
     arrived: u64,
+    /// Its turn, for one to a relay whose address is known.
+    turn: Option<Turn>,
 }
 
 impl Attempt {
-    fn new(open: &Arc<Mutex<Open>>) -> Self {
+    fn new(open: &Arc<Mutex<Open>>, turn: Option<Turn>) -> Self {
         Self {
             open: Arc::clone(open),
             arrived: 0,
+            turn,
         }
     }
 
@@ -83,6 +88,10 @@ impl Attempt {
         open.arrived = open.arrived.saturating_add(bytes);
         if self.arrived >= SIGN_OF_LIFE {
             open.vain = None;
+            drop(open);
+            if let Some(turn) = &mut self.turn {
+                turn.answered();
+            }
         }
     }
 }
@@ -114,6 +123,7 @@ impl Relays {
         Self {
             connect,
             open: Arc::default(),
+            entries: Entries::default(),
             progress: None,
         }
     }
@@ -129,6 +139,20 @@ impl Relays {
             progress: Some(progress),
             ..Self::new(Arc::new(connect))
         }
+    }
+
+    /// Limits how many new relays are connected to from here on.
+    pub(crate) fn limit(&self) {
+        self.entries.limit();
+    }
+
+    /// Waits until a stream may ask Arti for a circuit.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no relay is found to enter by.
+    pub(super) async fn enter(&self) -> std::io::Result<Enter> {
+        self.entries.enter(&*self.connect).await
     }
 
     /// Returns how many bytes have arrived from relays.
@@ -402,13 +426,25 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
         Self: 'f,
     {
         Box::pin(async move {
-            let attempt = Attempt::new(&self.open);
             if let Some(transport) = super::built_in::at(*address) {
                 let carried =
                     Carried::new(transport, Arc::clone(&self.connect), self.progress.clone());
+                let attempt = Attempt::new(&self.open, None);
                 return Ok(self.hold(attempt, None, Carrier::BuiltIn(carried)));
             }
-            let stream = self.connect.connect(*address).await?;
+            // Before the attempt begins: one that waited in vain says nothing
+            // about the network.
+            let turn = self.entries.turn(*address).await?;
+            let attempt = Attempt::new(&self.open, Some(turn));
+            let stream = loop {
+                let connected = self.connect.connect(*address).await;
+                if !self.entries.went(*address, &connected) {
+                    break connected?;
+                }
+                // Arti gives up in a few seconds, and only then leaves the
+                // relay alone for longer.
+                Entries::pause().await;
+            };
             if let Some(progress) = &self.progress {
                 // No transport comes in between.
                 progress.pass(Stage::Transport);
@@ -624,13 +660,13 @@ mod tests {
     fn connections_that_brought_nothing_are_counted_until_something_comes() {
         let open = Arc::new(Mutex::new(Open::default()));
         let vain = || crate::locked(&open).vain.map(|vain| vain.connections);
-        let mut works = Attempt::new(&open);
+        let mut works = Attempt::new(&open, None);
         works.arrived(5000);
-        let mut filtered = Attempt::new(&open);
+        let mut filtered = Attempt::new(&open, None);
         filtered.arrived(7);
         assert_eq!(vain(), None);
         drop(filtered);
-        drop(Attempt::new(&open));
+        drop(Attempt::new(&open, None));
         assert_eq!(vain(), Some(2));
         works.arrived(1);
         assert_eq!(vain(), None);

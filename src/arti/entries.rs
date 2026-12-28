@@ -1,0 +1,545 @@
+//! How the client finds a relay to enter the Tor network by once it has
+//! none: by few relays, and soon.
+//!
+//! Each relay a client connects to learns the user's address, so a client
+//! keeps to a few. When the ones Arti prefers have all failed, though, it
+//! gives every circuit it is building another relay, and an application with
+//! many isolated circuits would contact dozens at once. Arti also leaves a
+//! relay alone for half a minute or more once it has failed, though only the
+//! network was gone.
+//!
+//! So while no relay is known to work, only a few streams go ahead, as
+//! scouts, and the others wait for one of them. While there is no network,
+//! none does: a relay the client has entered by before is tried until it is
+//! reached. Circuits that Arti builds of itself are held to a number of new
+//! relays, which is the limit whatever else happens.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use crate::direct::ConnectRelay;
+
+/// How many new relays may be on trial, or have answered lately, at a time:
+/// as many as Tor clients prefer to begin with.
+const MOST_NEW: usize = 3;
+
+/// How long a new relay that answered counts against [`MOST_NEW`]. Arti
+/// passes a relay over until its first circuit through it is built, so
+/// without this each answer would make room for the next relay.
+const LATELY: Duration = Duration::from_secs(60);
+
+/// How long a connection still waits once a new relay has answered, for that
+/// relay's first circuit. It then fails, and Arti takes the relay that works
+/// when it tries again.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// How many streams go ahead at a time while no relay is known to work.
+const MOST_SCOUTS: usize = 3;
+
+/// How long a stream waits for a relay that works.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How long until a relay is tried again while there is no network, and how
+/// long one trial may take.
+const AGAIN: Duration = Duration::from_millis(250);
+const TRIAL: Duration = Duration::from_secs(3);
+
+/// How many relays that answered are remembered before they are forgotten.
+const MOST_KNOWN: usize = 1024;
+
+/// The relays that a client has entered by, and those it is trying.
+#[derive(Clone, Default)]
+pub(super) struct Entries(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Woken when any of it changes in a way that something waits for.
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    limited: bool,
+    /// How many connections to relays that answered are open.
+    open: usize,
+    /// Whether a circuit was built since there last was no such connection.
+    works: bool,
+    network: Network,
+    scouts: usize,
+    /// The number of the next turn.
+    next: u64,
+    /// The relays that have answered.
+    known: HashSet<SocketAddr>,
+    /// The new relays on trial, by turn, and when each answered, if it has.
+    new: HashMap<u64, Option<Instant>>,
+}
+
+/// Whether there is a network, as the last connection to a relay found.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Network {
+    #[default]
+    There,
+    Gone,
+    /// Gone, and one stream is trying the relays.
+    Tried,
+}
+
+impl State {
+    /// Takes a turn for a new relay, if one is left.
+    fn take(&mut self) -> Option<u64> {
+        self.new
+            .retain(|_, answered| answered.is_none_or(|at| at.elapsed() < LATELY));
+        if self.new.len() >= MOST_NEW {
+            return None;
+        }
+        let number = self.next;
+        self.next += 1;
+        self.new.insert(number, None);
+        Some(number)
+    }
+}
+
+impl Entries {
+    /// Limits the new relays from here on. A client that starts asks several
+    /// for the network's directory, and is not limited.
+    pub(super) fn limit(&self) {
+        let mut state = crate::locked(&self.0.state);
+        state.limited = true;
+        state.works = state.open > 0;
+    }
+
+    /// Waits until a stream may ask for a circuit.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no relay was found in [`PATIENCE`].
+    pub(super) async fn enter(&self, connect: &dyn ConnectRelay) -> std::io::Result<Enter> {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let mut changed = pin!(self.0.changed.notified());
+                changed.as_mut().enable();
+                match self.next() {
+                    Next::Enter(enter) => return enter,
+                    Next::Try(trying, relays) => trying.until_reached(connect, &relays).await,
+                    Next::Wait => changed.await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut.into())
+    }
+
+    /// Returns what a stream that asks for a circuit does next.
+    fn next(&self) -> Next {
+        let mut state = crate::locked(&self.0.state);
+        if !state.limited || state.works {
+            return Next::Enter(Enter::Freely);
+        }
+        if state.network == Network::Tried {
+            return Next::Wait;
+        }
+        if state.network == Network::Gone && !state.known.is_empty() {
+            state.network = Network::Tried;
+            let relays = state.known.iter().copied().take(MOST_NEW).collect();
+            return Next::Try(Trying(self.clone()), relays);
+        }
+        if state.scouts >= MOST_SCOUTS {
+            return Next::Wait;
+        }
+        state.scouts += 1;
+        Next::Enter(Enter::First(Scout(self.clone())))
+    }
+
+    /// Notes how a connection to a relay went, and returns whether it is to be
+    /// tried again at once: it failed for want of a network, and the relay
+    /// has answered before.
+    pub(super) fn went<T>(&self, relay: SocketAddr, connected: &std::io::Result<T>) -> bool {
+        let mut state = crate::locked(&self.0.state);
+        let no_network = connected.as_ref().is_err_and(is_no_network);
+        let was = state.network;
+        state.network = match was {
+            _ if !no_network => Network::There,
+            Network::There => Network::Gone,
+            Network::Gone | Network::Tried => was,
+        };
+        let changed = state.network != was;
+        let again = no_network && state.limited && !state.works && state.known.contains(&relay);
+        drop(state);
+        if changed {
+            self.0.changed.notify_waiters();
+        }
+        again
+    }
+
+    /// Waits before a relay is tried again.
+    pub(super) async fn pause() {
+        tokio::time::sleep(AGAIN).await;
+    }
+
+    /// Waits until a connection to `relay` may be begun.
+    ///
+    /// # Errors
+    ///
+    /// Fails if other new relays have answered in the meantime.
+    pub(super) async fn turn(&self, relay: SocketAddr) -> std::io::Result<Turn> {
+        loop {
+            // Registered before the state is read, so no change is missed.
+            let mut changed = pin!(self.0.changed.notified());
+            changed.as_mut().enable();
+            let answered = {
+                let mut state = crate::locked(&self.0.state);
+                let free = !state.limited || state.known.contains(&relay);
+                let number = if free { None } else { state.take() };
+                if free || number.is_some() {
+                    return Ok(Turn {
+                        entries: self.clone(),
+                        relay,
+                        number,
+                        answered: false,
+                    });
+                }
+                state.new.values().any(Option::is_some)
+            };
+            if answered {
+                tokio::time::sleep(GRACE).await;
+                return Err(std::io::Error::other(
+                    "other relays answered: no more are contacted for now",
+                ));
+            }
+            changed.await;
+        }
+    }
+}
+
+/// A connection to a relay that may be begun, until it ends.
+pub(super) struct Turn {
+    entries: Entries,
+    relay: SocketAddr,
+    /// `None` for one that the limit does not count.
+    number: Option<u64>,
+    answered: bool,
+}
+
+impl Turn {
+    /// Notes that the relay has answered.
+    pub(super) fn answered(&mut self) {
+        if std::mem::replace(&mut self.answered, true) {
+            return;
+        }
+        let mut state = crate::locked(&self.entries.0.state);
+        if state.known.len() >= MOST_KNOWN {
+            state.known.clear();
+        }
+        state.known.insert(self.relay);
+        state.open += 1;
+        if let Some(number) = self.number {
+            state.new.insert(number, Some(Instant::now()));
+        }
+        drop(state);
+        self.entries.0.changed.notify_waiters();
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut state = crate::locked(&self.entries.0.state);
+        if self.answered {
+            // A new one still counts for a while.
+            state.open = state.open.saturating_sub(1);
+            if state.open == 0 {
+                state.works = false;
+            }
+        } else if let Some(number) = self.number {
+            state.new.remove(&number);
+            drop(state);
+            self.entries.0.changed.notify_waiters();
+        }
+    }
+}
+
+/// Returns whether a connection failed for want of a network, not for
+/// anything at the relay.
+fn is_no_network(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind as Io;
+    matches!(
+        error.kind(),
+        Io::NetworkUnreachable | Io::NetworkDown | Io::HostUnreachable
+    )
+}
+
+/// What a stream that asks for a circuit does next.
+enum Next {
+    Enter(Enter),
+    Try(Trying, Vec<SocketAddr>),
+    Wait,
+}
+
+/// How a stream goes ahead.
+pub(super) enum Enter {
+    /// As any does while a relay works.
+    Freely,
+    /// Before others, which wait for it.
+    First(Scout),
+}
+
+/// A stream that goes ahead of others, until it is dropped.
+pub(super) struct Scout(Entries);
+
+impl Scout {
+    /// Notes that a circuit was built, so the others can follow.
+    pub(super) fn found(self) {
+        let mut state = crate::locked(&self.0.0.state);
+        state.works = state.open > 0;
+    }
+}
+
+impl Drop for Scout {
+    fn drop(&mut self) {
+        let mut state = crate::locked(&self.0.0.state);
+        state.scouts = state.scouts.saturating_sub(1);
+        drop(state);
+        self.0.0.changed.notify_waiters();
+    }
+}
+
+/// The one stream that tries the relays while there is no network.
+struct Trying(Entries);
+
+impl Trying {
+    /// Tries `relays` in turn until a failure is not for want of a network.
+    async fn until_reached(self, connect: &dyn ConnectRelay, relays: &[SocketAddr]) {
+        for relay in relays.iter().cycle() {
+            // One that nothing answers may be gone itself: a scout finds out.
+            let tried = tokio::time::timeout(TRIAL, connect.connect(*relay)).await;
+            let tried = tried.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+            self.0.went(*relay, &tried);
+            if !tried.is_err_and(|error| is_no_network(&error)) {
+                return;
+            }
+            Entries::pause().await;
+        }
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        let mut state = crate::locked(&self.0.0.state);
+        if state.network == Network::Tried {
+            state.network = Network::Gone;
+        }
+        drop(state);
+        self.0.0.changed.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay(number: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, number], 443))
+    }
+
+    /// Returns whether a connection to `relay` has to wait.
+    async fn waits(entries: &Entries, relay: SocketAddr) -> bool {
+        tokio::time::timeout(Duration::from_millis(10), entries.turn(relay))
+            .await
+            .is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_relay_waits_until_another_has_failed() {
+        let entries = Entries::default();
+        entries.limit();
+        let first = entries.turn(relay(1)).await.unwrap();
+        let _second = entries.turn(relay(2)).await.unwrap();
+        let _third = entries.turn(relay(3)).await.unwrap();
+        assert!(waits(&entries, relay(4)).await);
+
+        let waiting = tokio::spawn({
+            let entries = entries.clone();
+            async move { entries.turn(relay(4)).await.map(drop) }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(first);
+        waiting.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_waits_fails_soon_after_another_relay_has_answered() {
+        let entries = Entries::default();
+        entries.limit();
+        let mut first = entries.turn(relay(1)).await.unwrap();
+        let second = entries.turn(relay(2)).await.unwrap();
+        let third = entries.turn(relay(3)).await.unwrap();
+        let waiting = tokio::spawn({
+            let entries = entries.clone();
+            async move { entries.turn(relay(4)).await.map(drop) }
+        });
+        tokio::task::yield_now().await;
+        let began = Instant::now();
+        first.answered();
+        waiting.await.unwrap().unwrap_err();
+        assert_eq!(began.elapsed(), GRACE);
+
+        // It is known from then on, and counts for a while though it ended.
+        drop(first);
+        assert!(!waits(&entries, relay(1)).await);
+        assert!(waits(&entries, relay(4)).await);
+        tokio::time::advance(LATELY).await;
+        let _fourth = entries.turn(relay(4)).await.unwrap();
+        assert!(waits(&entries, relay(5)).await);
+        drop((second, third));
+        assert!(!waits(&entries, relay(5)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_starts_is_not_limited_and_its_relays_are_known() {
+        let entries = Entries::default();
+        let mut turns = Vec::new();
+        for number in 0..20 {
+            let mut turn = entries.turn(relay(number)).await.unwrap();
+            turn.answered();
+            turns.push(turn);
+        }
+        entries.limit();
+        for number in 0..20 {
+            assert!(!waits(&entries, relay(number)).await);
+        }
+        let _one = entries.turn(relay(21)).await.unwrap();
+    }
+
+    /// Fails for want of a network as many times as it says, then refuses.
+    struct Way(std::sync::atomic::AtomicU32);
+
+    impl ConnectRelay for Way {
+        fn connect(&self, _relay: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+            use std::sync::atomic::Ordering;
+            let left = self.0.load(Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), Ordering::SeqCst);
+            let gone = left > 0;
+            Box::pin(async move {
+                Err(if gone {
+                    std::io::ErrorKind::NetworkUnreachable.into()
+                } else {
+                    std::io::ErrorKind::ConnectionRefused.into()
+                })
+            })
+        }
+    }
+
+    /// Returns a client that started by one relay and has lost it.
+    async fn without_a_relay() -> Entries {
+        let entries = Entries::default();
+        let mut turn = entries.turn(relay(1)).await.unwrap();
+        turn.answered();
+        entries.limit();
+        assert!(matches!(
+            entries.enter(&Way(0.into())).await,
+            Ok(Enter::Freely)
+        ));
+        drop(turn);
+        entries
+    }
+
+    /// Returns a stream that waits to go ahead, once it waits.
+    async fn waiting(entries: &Entries) -> tokio::task::JoinHandle<std::io::Result<Enter>> {
+        let entries = entries.clone();
+        let waiting = tokio::spawn(async move { entries.enter(&Way(0.into())).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        waiting
+    }
+
+    fn scout(entered: std::io::Result<Enter>) -> Scout {
+        match entered {
+            Ok(Enter::First(scout)) => scout,
+            Ok(Enter::Freely) => panic!("no scout"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_wait_for_a_few_scouts_while_no_relay_works() {
+        let entries = without_a_relay().await;
+        let way = Way(0.into());
+        let first = scout(entries.enter(&way).await);
+        let second = scout(entries.enter(&way).await);
+        let _third = scout(entries.enter(&way).await);
+
+        // One that comes back with nothing makes room for the next.
+        let fourth = waiting(&entries).await;
+        drop(first);
+        let _fourth = scout(fourth.await.unwrap());
+
+        // One that built a circuit lets everyone go.
+        let fifth = waiting(&entries).await;
+        let mut turn = entries.turn(relay(1)).await.unwrap();
+        turn.answered();
+        second.found();
+        assert!(matches!(fifth.await.unwrap(), Ok(Enter::Freely)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_gives_up_in_the_end() {
+        let entries = without_a_relay().await;
+        let way = Way(0.into());
+        let mut scouts = Vec::new();
+        for _ in 0..MOST_SCOUTS {
+            scouts.push(scout(entries.enter(&way).await));
+        }
+        let began = Instant::now();
+        let error = entries.enter(&way).await.err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(began.elapsed(), PATIENCE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_stream_goes_ahead_while_there_is_no_network() {
+        let entries = without_a_relay().await;
+        let gone: std::io::Result<()> = Err(std::io::ErrorKind::NetworkUnreachable.into());
+        // A relay that never answered is not tried again by itself.
+        assert!(!entries.went(relay(2), &gone));
+        assert!(entries.went(relay(1), &gone));
+
+        let way = Way(4.into());
+        let began = Instant::now();
+        let _scout = scout(entries.enter(&way).await);
+        assert_eq!(began.elapsed(), AGAIN * 4);
+        assert!(!entries.went(relay(1), &Ok(())));
+    }
+
+    /// The one that tries the relays may give up; another takes over.
+    #[tokio::test(start_paused = true)]
+    async fn another_stream_tries_the_relays_when_the_first_gives_up() {
+        let entries = without_a_relay().await;
+        let gone: std::io::Result<()> = Err(std::io::ErrorKind::NetworkUnreachable.into());
+        entries.went(relay(1), &gone);
+        let trying = tokio::spawn({
+            let entries = entries.clone();
+            async move { entries.enter(&Way(u32::MAX.into())).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        let second = waiting(&entries).await;
+        trying.abort();
+        let _scout = scout(second.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_relays_remembered_are_bounded() {
+        let entries = Entries::default();
+        for number in 0..=MOST_KNOWN {
+            let relay = SocketAddr::from(([192, 0, 2, 1], u16::try_from(number + 1).unwrap()));
+            entries.turn(relay).await.unwrap().answered();
+        }
+        assert_eq!(crate::locked(&entries.0.state).known.len(), 1);
+    }
+}

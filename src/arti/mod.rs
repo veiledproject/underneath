@@ -5,6 +5,7 @@ mod again;
 mod built_in;
 mod early;
 mod ending;
+mod entries;
 mod guards;
 mod listen;
 mod mistrust;
@@ -355,6 +356,7 @@ impl Tor {
         // provider the application installed stays.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         guards::forget_moved(&dir.join(crate::state::ARTI_STATE), ways.bridges);
+        let by_relays = ways.bridges.is_empty();
         // Both fail on this machine, not on the network, and say so.
         let config = config(dir, ways).ok_or_else(|| Error::new(ErrorKind::InvalidConfig))?;
         let held = runtime::Held::new().map_err(|error| Error::io(ErrorKind::Failed, error))?;
@@ -415,6 +417,10 @@ impl Tor {
                 .map_err(|error| start_failure(&error))
         })
         .await?;
+        // Every bridge is one the session chose to use.
+        if by_relays {
+            relays.limit();
+        }
         let tor = Self {
             client,
             runtime: ending,
@@ -637,6 +643,7 @@ impl Tor {
     ) -> Result<Vec<IpAddr>, Error> {
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
+        self.enter(self.apart(isolation), &[]).await?;
         self.unless_ended(async {
             self.client
                 .resolve_with_prefs(host, &prefs)
@@ -654,6 +661,7 @@ impl Tor {
         address: IpAddr,
     ) -> Result<Vec<String>, Error> {
         let prefs = self.prefs(isolation);
+        self.enter(self.apart(isolation), &[]).await?;
         self.unless_ended(async {
             self.client
                 .resolve_ptr_with_prefs(address, &prefs)
@@ -680,6 +688,8 @@ impl Tor {
         } else {
             prefs.ipv4_only();
         }
+        let port = target_port(address.is_ipv6(), address.port());
+        self.enter(self.apart(isolation), &[port]).await?;
         self.open(target, prefs, true, opens).await
     }
 
@@ -723,6 +733,7 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
         let service = service_of(host).ok_or_else(|| Error::new(ErrorKind::InvalidOnion))?;
         let toward = (isolation.to_owned(), service);
+        self.enter(self.apart(isolation), &[]).await?;
         self.unless_ended(again::answered(&self.attempts, &toward, |attempt| {
             let mut apart = self.apart(isolation);
             apart.attempt = attempt;
@@ -754,6 +765,8 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidAddress))?;
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
+        let port = target_port(version == IpVersion::V6, port);
+        self.enter(self.apart(isolation), &[port]).await?;
         self.open(target, prefs, true, opens).await
     }
 
@@ -880,6 +893,8 @@ impl Tor {
         }
         let mut prefs = self.prefs(isolation);
         version.limit(&mut prefs);
+        let port = target_port(version == IpVersion::V6, port);
+        self.enter(self.apart(isolation), &[port]).await?;
         self.open(target, prefs, true, opens).await
     }
 
@@ -973,8 +988,33 @@ impl Tor {
         isolation: &str,
         ports: &[TargetPort],
     ) -> Option<Arc<ClientDataTunnel>> {
+        let apart = self.apart(isolation);
+        self.enter(apart.clone(), ports).await.ok()?;
+        self.launched(apart, ports).await
+    }
+
+    /// Waits until a stream may ask for a circuit. While no relay is known to
+    /// work, one that goes ahead of the others first builds a circuit of
+    /// `apart` to `ports`, which shows that the relay does.
+    async fn enter(&self, apart: Apart, ports: &[TargetPort]) -> Result<(), Error> {
+        let entering = async {
+            let entered = self.relays.enter().await;
+            entered.map_err(|error| Error::io(ErrorKind::TorUnreachable, error))
+        };
+        if let entries::Enter::First(scout) = self.unless_ended(entering).await? {
+            self.wake();
+            if self.launched(apart, ports).await.is_some() {
+                scout.found();
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a circuit of `apart` that allows `ports`, built if there is
+    /// none.
+    async fn launched(&self, apart: Apart, ports: &[TargetPort]) -> Option<Arc<ClientDataTunnel>> {
         let isolation = StreamIsolation::builder()
-            .stream_isolation(Box::new(self.apart(isolation)))
+            .stream_isolation(Box::new(apart))
             .build()
             .ok()?;
         let netdir = self.client.dirmgr().ok()?.netdir(Timeliness::Timely).ok()?;
@@ -1294,6 +1334,13 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
         .keystore()
         .primary()
         .kind(ExplicitOrAuto::Explicit(ArtiKeystoreKind::Ephemeral));
+    // Arti enters by the first of its preferred relays that works, and by any
+    // other relay for one circuit at a time only. With as many again as the
+    // network asks for, a client whose first ones fail goes on at full speed
+    // with the next, and still enters by one.
+    builder
+        .override_net_params()
+        .insert("guard-n-primary-guards".to_owned(), PREFERRED_RELAYS);
     // If there are bridges, Tor's connections go to them alone.
     for bridge in ways.bridges {
         builder
@@ -1325,6 +1372,9 @@ fn config(dir: &Path, ways: Ways<'_>) -> Option<arti_client::TorClientConfig> {
     }
     builder.build().ok()
 }
+
+/// How many relays Arti prefers to enter by, in order.
+const PREFERRED_RELAYS: i32 = 6;
 
 /// Returns Arti's configuration of `transport`, a program, or `None` if
 /// Arti rejects it.

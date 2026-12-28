@@ -14,6 +14,24 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Changed
+
+- A client whose relays all fail at once goes to few others. A stream that
+  needs a circuit then waits until one of the first three has built one, and
+  no more than three new relays are tried, or taken, within a minute, not
+  counting those the client starts by. Before, each circuit under way could
+  go to a relay of its own, and every such relay learns where the client is.
+  With bridges, only the first of the two holds.
+- Streams go on soon after a network that was gone is back. While the system
+  reports none, they wait, for up to a minute, and a relay the client has
+  used before is tried four times a second. Before, the Tor client could
+  leave its relays alone for half a minute or more after it was back.
+- The Tor client prefers six relays to enter by, in order, not three. It still
+  uses the first that works, and goes on at full speed when the first three
+  fail.
+
 ## [0.2.7] - 2026-12-28
 
 ### Changed
