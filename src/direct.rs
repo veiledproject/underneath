@@ -370,6 +370,16 @@ pub(crate) fn tcp_bind(socket: &TcpSocket, address: SocketAddr) -> std::io::Resu
     bound
 }
 
+/// Returns whether this machine no longer has the address of `local`. A socket
+/// is bound to it, at any port, and closed: it neither listens nor connects, so
+/// nothing is sent or taken in.
+pub(crate) fn is_gone(mut local: SocketAddr) -> bool {
+    local.set_port(0);
+    plain_tcp_socket(local.is_ipv6())
+        .and_then(|socket| tcp_bind(&socket, local))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// Returns the socket of a stream the application created itself, to set
 /// up, made non-blocking like every async socket, and the kind of the
 /// error if the system refused to make it so.

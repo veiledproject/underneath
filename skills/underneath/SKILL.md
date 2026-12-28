@@ -255,6 +255,17 @@ sessions or reused connections. Use `net.keeping_exit()` for a site that expects
 one client address during a login. Pass `net.strict()` to code that must
 reach nothing but Tor.
 
+## Be quick
+
+Through Tor a round trip takes a few hundred milliseconds, so save them.
+Keep connections open and reuse them. Where the client speaks first and its
+first data is safe to send twice, such as a TLS ClientHello,
+`TcpStream::connect_early` sends it along with the request to connect and saves
+about one round trip; its documentation says what it gives up. Give a large
+transfer a handle of its own, such as `net.isolated("downloads")`, so that it
+does not hold up short exchanges with the same host. `Session::metrics` says
+how connections fare.
+
 ## Test
 
 Write tests with `#[underneath::test]` against a listener on

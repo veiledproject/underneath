@@ -117,6 +117,10 @@ pub(crate) enum Call {
     Run(String),
     /// A socket bound to an IP address.
     Bind(SocketAddr),
+    /// A TCP socket bound to an address at any port, which reaches nothing
+    /// until it listens or connects, and shows whether the machine has the
+    /// address.
+    Claim(SocketAddr),
     /// A socket listened on, with the IP address it was bound to, if any.
     Listen(Option<SocketAddr>),
     Open(String),
@@ -312,6 +316,14 @@ pub(crate) fn calls(log: &str) -> Vec<Call> {
                     bound.insert(socket, address);
                 }
                 match address {
+                    Some(address)
+                        if address.port() == 0
+                            && !address.ip().is_unspecified()
+                            && descriptor(rest).and_then(|socket| streams.get(&socket))
+                                == Some(&true) =>
+                    {
+                        found.push(Call::Claim(address));
+                    }
                     Some(address) => found.push(Call::Bind(address)),
                     // A Unix socket's path, or a netlink address.
                     None if matches!(family(rest), "AF_UNIX" | "AF_NETLINK") => {}
@@ -488,6 +500,11 @@ pub(crate) fn leaks(
 ) -> Vec<String> {
     let mut wrong = Vec::new();
     let bait = BAIT.parse().ok();
+    let is_named = |address: &SocketAddr| {
+        let mut named = allowed.connections.iter().chain(allowed.datagrams);
+        (allowed.transport && address.ip().is_loopback())
+            || named.any(|named| named.ip() == address.ip())
+    };
     // The loopback addresses the system gave this run's sockets. A
     // transport's program reads the one it listens on, to tell the Tor
     // client where to connect.
@@ -571,23 +588,23 @@ pub(crate) fn leaks(
                 }
             }
             Call::Bind(address) if is_private(address.ip()) => {
-                let named = (allowed.transport && address.ip().is_loopback())
-                    || allowed
-                        .connections
-                        .iter()
-                        .chain(allowed.datagrams)
-                        .any(|named| named.ip() == address.ip());
-                if !named {
+                if !is_named(address) {
                     wrong.push(format!(
                         "bound a socket to {address}, a private address it was not asked for"
                     ));
                 }
             }
+            Call::Claim(_) => {}
             Call::Bind(address) => {
                 wrong.push(format!("bound a socket to {address}, a public address"));
             }
-            // Already checked when it was bound.
-            Call::Listen(Some(address)) if is_private(address.ip()) => {}
+            Call::Listen(Some(address)) if is_private(address.ip()) => {
+                if !is_named(address) {
+                    wrong.push(format!(
+                        "listened on {address}, a private address it was not asked for"
+                    ));
+                }
+            }
             Call::Listen(Some(address)) => {
                 wrong.push(format!(
                     "listened on {address}, which is no private address"

@@ -62,6 +62,9 @@ follows Underneath's pin, as the guide's Building section says.
   lasted to send again on an open connection, so new streams enter by another
   relay for a minute, while the open ones have up to a minute to go on where
   they are. With bridges, new streams wait for the connection instead.
+- Streams go on within about two seconds of the machine's move to another
+  network, such as from Wi-Fi to a mobile one. A connection whose address the
+  machine no longer has is replaced at once, not first waited on as silent.
 - `Event::Offline` is reported within about twenty seconds of the network
   going silent, and `Event::Online` within about a second of its return. They
   took up to forty and ten seconds, and a silent network was not noticed until

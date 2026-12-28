@@ -5,6 +5,9 @@
 //! system gives up. What is sent and not acknowledged tells it in seconds.
 //! The client writes often enough for that, since Tor pads a connection that
 //! has been quiet for a few seconds.
+//!
+//! A connection from an address that this machine has lost, as when it moves to
+//! another network, carries nothing any more, so it is silent at once.
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -263,7 +266,8 @@ impl Silence {
         counts: &Counts,
         resends: &Resends,
     ) -> Option<Change> {
-        self.poll_with(cx, || {
+        let gone = || stream.local_addr().is_ok_and(crate::direct::is_gone);
+        self.poll_with(cx, gone, || {
             let Connection {
                 awaiting,
                 round_trip,
@@ -278,9 +282,12 @@ impl Silence {
         })
     }
 
+    /// Does as [`Silence::poll`], where `gone` says whether the machine has lost
+    /// the connection's address.
     fn poll_with(
         &mut self,
         cx: &mut Context<'_>,
+        gone: impl Fn() -> bool,
         awaiting: impl Fn() -> Option<Awaiting>,
     ) -> Option<Change> {
         loop {
@@ -298,7 +305,11 @@ impl Silence {
             };
             let quiet = match (arrived, self.seen) {
                 (Some(arrived), Some((before, since))) if arrived == before => {
-                    now.duration_since(since) >= SILENT
+                    now.duration_since(since) >= SILENT || !self.silent && gone()
+                }
+                (Some(arrived), None) if gone() => {
+                    self.seen = Some((arrived, now));
+                    true
                 }
                 _ => {
                     self.seen = arrived.map(|arrived| (arrived, now));
@@ -329,8 +340,17 @@ mod tests {
         silence: &mut Silence,
         awaiting: impl Fn() -> Option<Awaiting>,
     ) -> (Change, Duration) {
+        next_with(silence, false, awaiting).await
+    }
+
+    /// The same, where the machine may have lost the address.
+    async fn next_with(
+        silence: &mut Silence,
+        gone: bool,
+        awaiting: impl Fn() -> Option<Awaiting>,
+    ) -> (Change, Duration) {
         let began = Instant::now();
-        let change = poll_fn(|cx| match silence.poll_with(cx, &awaiting) {
+        let change = poll_fn(|cx| match silence.poll_with(cx, || gone, &awaiting) {
             Some(change) => Poll::Ready(change),
             None => Poll::Pending,
         });
@@ -347,6 +367,19 @@ mod tests {
         // It is told once, and answers as soon as anything arrives.
         let (change, took) = next(&mut silence, || Some(Awaiting::Answer(8))).await;
         assert_eq!((change, took), (Change::Answering, LOOK));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_address_is_gone_is_silent_at_once() {
+        let mut silence = Silence::default();
+        silence.wrote();
+        let awaiting = || Some(Awaiting::Answer(7));
+        let (change, took) = next_with(&mut silence, true, awaiting).await;
+        assert_eq!((change, took), (Change::Silent, LOOK));
+        // It is told once.
+        let again = next_with(&mut silence, true, awaiting);
+        let waited = tokio::time::timeout(Duration::from_secs(60), again).await;
+        assert!(waited.is_err());
     }
 
     #[tokio::test(start_paused = true)]

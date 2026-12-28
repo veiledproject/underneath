@@ -816,6 +816,13 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   one that sets up the path a handle of `keeping_exit` keeps are made
   before they are returned, as by `connect`.
 
+- **A large transfer beside short exchanges**: connections to one host may
+  share a path through Tor, and a large transfer on it holds the others up.
+  Give the transfer a handle of its own, such as `net.isolated("downloads")`,
+  and it takes another path. Both still share this machine's network and its
+  connection to the first relay, so the others are held up less, not left
+  untouched.
+
 - **Connecting to Tor in advance**: `Session::start()` connects the
   session to the Tor network and waits until connections through it can
   be made, as the first connection through Tor would, so the application
@@ -1669,8 +1676,9 @@ runs for a second, with nothing extra to call:
   closes a connection whose packets are lost on the way, and without more it
   would hang for many minutes. The system says what the relay has not
   acknowledged, so nothing is sent to find out. When that lasts five seconds,
-  new streams wait, and the relay and up to three others used before are tried
-  with a plain connection:
+  or one second if this machine no longer has the address the connection is
+  from, new streams wait, and the relay and up to three others used before are
+  tried with a plain connection:
 
   | What answers | What happens |
   |--------------|--------------|
