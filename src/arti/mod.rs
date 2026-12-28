@@ -34,9 +34,10 @@ use tor_config::ExplicitOrAuto;
 use tor_hscrypto::pk::{HsClientDescEncKey, HsClientDescEncSecretKey, HsId};
 use tor_keymgr::KeystoreSelector;
 use tor_keymgr::config::ArtiKeystoreKind;
+use tor_linkspec::RelayIds;
 use tor_llcrypto::pk::curve25519::StaticSecret;
 use tor_netdir::DirEvent;
-use tor_netdir::Timeliness;
+use tor_netdir::{NetDir, Timeliness};
 use tor_netdoc::doc::netstatus::ProtoStatuses;
 use tor_netdoc::types::policy::PortPolicy;
 use tor_proto::client::stream::{IpVersionPreference, StreamParameters};
@@ -1222,13 +1223,7 @@ fn launch_by<R: tor_rtcompat::Runtime>(
                 .get_or_launch_exit(netdir.as_ref().into(), &ports, isolation)
                 .await
                 .map_err(|error| error.kind())?;
-            Ok(Leave {
-                tunnel: Arc::new(tunnel),
-                chosen_for: ports.into(),
-                allows: Arc::default(),
-                directory,
-                counts,
-            })
+            Ok(Leave::new(tunnel, &ports, &netdir, counts))
         }))
     })
 }
@@ -1239,30 +1234,35 @@ struct Leave {
     tunnel: Arc<ClientDataTunnel>,
     /// The ports its exit relay was chosen for.
     chosen_for: Arc<[TargetPort]>,
-    /// What its exit relay allows over IPv4 and over IPv6. Arti says which
-    /// relay that is once a stream is open.
-    allows: Arc<std::sync::OnceLock<[Arc<PortPolicy>; 2]>>,
-    directory: Arc<dyn tor_dirmgr::DirProvider>,
+    /// Its exit relay, if Arti says which that is.
+    exit: Option<Arc<RelayIds>>,
+    /// What its exit relay allows over IPv4 and over IPv6, if the directory
+    /// has the relay.
+    allows: Option<[Arc<PortPolicy>; 2]>,
     /// Where the session counts its streams.
     counts: Arc<Counts>,
 }
 
 impl Leave {
-    /// Notes what the exit relay allows, from a stream that `ctrl` is of.
-    fn learn(&self, ctrl: &tor_proto::client::stream::ClientDataStreamCtrl) {
-        use tor_proto::client::stream::ClientStreamCtrl as _;
-        if self.allows.get().is_some() {
-            return;
-        }
-        let exit = ctrl
-            .tunnel()
-            .and_then(|tunnel| tunnel.last_hop_info().ok().flatten());
-        if let Some(exit) = exit
-            && let Ok(netdir) = self.directory.netdir(Timeliness::Timely)
-            && let Some(relay) = netdir.by_ids(&exit)
-        {
+    fn new(
+        tunnel: ClientDataTunnel,
+        chosen_for: &[TargetPort],
+        netdir: &NetDir,
+        counts: Arc<Counts>,
+    ) -> Self {
+        let built: &tor_proto::ClientTunnel = tunnel.as_ref();
+        let exit = built.last_hop_info().ok().flatten();
+        let allows = exit.as_ref().and_then(|exit| {
+            let relay = netdir.by_ids(exit)?;
             let relay = relay.low_level_details();
-            let _ = self.allows.set([relay.ipv4_policy(), relay.ipv6_policy()]);
+            Some([relay.ipv4_policy(), relay.ipv6_policy()])
+        });
+        Self {
+            tunnel: Arc::new(tunnel),
+            chosen_for: chosen_for.into(),
+            exit: exit.map(|exit| Arc::new(RelayIds::from_relay_ids(&exit))),
+            allows,
+            counts,
         }
     }
 }
@@ -1298,13 +1298,17 @@ impl circuits::Build for Exits {
         Arc::ptr_eq(&one.tunnel, &other.tunnel)
     }
 
+    fn is_same_exit(one: &Leave, other: &Leave) -> bool {
+        one.exit.is_some() && one.exit == other.exit
+    }
+
     fn is_open(&self, exit: &Leave) -> bool {
         !exit.tunnel.is_closed()
     }
 
     fn allows(&self, exit: &Leave, ports: &[TargetPort]) -> bool {
         ports.iter().all(|port| {
-            let allows = exit.allows.get().map(|[v4, v6]| {
+            let allows = exit.allows.as_ref().map(|[v4, v6]| {
                 let policy = if port.ipv6 { v6 } else { v4 };
                 policy.allows_port(port.port)
             });
@@ -2014,12 +2018,7 @@ async fn begin(
     parameters.optimistic(opens == Opens::Early);
     let opening = exit.tunnel.begin_stream(&host, port, Some(parameters));
     match tokio::time::timeout(STREAM_TIMEOUT, opening).await {
-        Ok(Ok(stream)) => {
-            if let Some(ctrl) = stream.client_stream_ctrl() {
-                exit.learn(ctrl);
-            }
-            wrapped(stream, Some(&exit.counts), opens, failed).map_err(|_| None)
-        }
+        Ok(Ok(stream)) => wrapped(stream, Some(&exit.counts), opens, failed).map_err(|_| None),
         Ok(Err(error)) => Err(Some(error.kind())),
         Err(_) => Err(None),
     }

@@ -85,6 +85,11 @@ const LATEST_LATE: Duration = Duration::from_secs(5);
 const TRIES: usize = 4;
 const MOST_TRIES: usize = 8;
 
+/// How many circuits are built for one try to find an exit relay that the stream
+/// was not tried through yet. The next may leave through any, since few relays
+/// may allow the port.
+const FOR_ANOTHER_EXIT: usize = 2;
+
 /// How long a stream goes without an answer before it is tried on the next
 /// circuit beside the first: three times as long as half of the recent ones
 /// took to open, within these limits, and the longest before any has.
@@ -115,6 +120,9 @@ pub(super) trait Build: Send + Sync + 'static {
 
     /// Returns whether both are one circuit.
     fn is_same(one: &Self::Circuit, other: &Self::Circuit) -> bool;
+
+    /// Returns whether both are known to leave through the same exit relay.
+    fn is_same_exit(one: &Self::Circuit, other: &Self::Circuit) -> bool;
 
     /// Returns whether `circuit` is open.
     fn is_open(&self, circuit: &Self::Circuit) -> bool;
@@ -424,7 +432,8 @@ impl<B: Build> Circuits<B> {
     }
 
     /// Returns a circuit of `apart` whose exit relay allows `ports`, and which
-    /// is none of `but`: one it holds, a spare, or one built for it.
+    /// is none of `but`: one it holds, a spare, or one built for it. It leaves
+    /// through another exit relay than those, if one is found soon.
     ///
     /// # Errors
     ///
@@ -445,7 +454,7 @@ impl<B: Build> Circuits<B> {
                     let waited = tokio::time::timeout_at(until, changed).await;
                     // The other may be waiting to be polled itself, so whoever
                     // finds a circuit takes it, and then it is there for both.
-                    if let Some(circuit) = self.held_or_spare(apart, ports, but) {
+                    if let Some(circuit) = self.held_or_spare(apart, ports, but, false) {
                         self.refill();
                         return Ok(circuit);
                     }
@@ -507,7 +516,7 @@ impl<B: Build> Circuits<B> {
         let now = Instant::now();
         state.tidy(now, |circuit| build.is_open(circuit));
         state.asked = Some(now);
-        if let Some(circuit) = self.holds(&state, apart, ports, but) {
+        if let Some(circuit) = self.holds(&state, apart, ports, but, false) {
             return Next::Take(circuit);
         }
         let mut sought = state.sought.iter();
@@ -527,13 +536,15 @@ impl<B: Build> Circuits<B> {
     }
 
     /// Returns a circuit that `apart` holds, suits `ports` and is none of
-    /// `but`.
+    /// `but`, nor leaves through an exit relay of theirs unless it may leave
+    /// through `any`.
     fn holds(
         &self,
         state: &State<B::Circuit>,
         apart: &Apart,
         ports: &[TargetPort],
         but: &[B::Circuit],
+        any: bool,
     ) -> Option<B::Circuit> {
         let build = &self.0.build;
         let now = Instant::now();
@@ -543,24 +554,27 @@ impl<B: Build> Circuits<B> {
                 && build.is_open(&each.circuit)
                 && build.allows(&each.circuit, ports)
                 && !but.iter().any(|other| B::is_same(&each.circuit, other))
+                && (any || is_by_another_exit::<B>(&each.circuit, but))
         })?;
         Some(held.circuit.clone())
     }
 
-    /// Returns a circuit that `apart` holds, or else takes a spare for it.
+    /// Returns a circuit that `apart` holds, or else takes a spare for it, as
+    /// [`Circuits::holds`] says.
     fn held_or_spare(
         &self,
         apart: &Apart,
         ports: &[TargetPort],
         but: &[B::Circuit],
+        any: bool,
     ) -> Option<B::Circuit> {
-        let held = self.holds(&locked(&self.0.state), apart, ports, but);
-        held.or_else(|| self.take(apart, ports))
+        let held = self.holds(&locked(&self.0.state), apart, ports, but, any);
+        held.or_else(|| self.take(apart, ports, if any { &[] } else { but }))
     }
 
-    /// Takes the spare that suits `ports` and was built the fastest, for
-    /// `apart`.
-    fn take(&self, apart: &Apart, ports: &[TargetPort]) -> Option<B::Circuit> {
+    /// Takes the spare that suits `ports`, leaves through no exit relay of
+    /// `but` and was built the fastest, for `apart`.
+    fn take(&self, apart: &Apart, ports: &[TargetPort], but: &[B::Circuit]) -> Option<B::Circuit> {
         let build = &self.0.build;
         let long_lived = build.is_long_lived(ports);
         let mut state = locked(&self.0.state);
@@ -575,6 +589,7 @@ impl<B: Build> Circuits<B> {
                     && (spare.long_lived || !long_lived)
                     && build.is_open(&spare.circuit)
                     && build.allows(&spare.circuit, ports)
+                    && is_by_another_exit::<B>(&spare.circuit, but)
             })
             .min_by_key(|(_, spare)| spare.took)
             .map(|(place, _)| place)?;
@@ -631,7 +646,8 @@ impl<B: Build> Circuits<B> {
             let mut changed = pin!(self.0.changed.notified());
             changed.as_mut().enable();
             // One that waits for the same may have taken it for both.
-            if let Some(circuit) = self.held_or_spare(apart, ports, but) {
+            let any = begun >= FOR_ANOTHER_EXIT && built.is_empty();
+            if let Some(circuit) = self.held_or_spare(apart, ports, but, any) {
                 drop(counted_on);
                 self.refill();
                 return Ok(circuit);
@@ -931,6 +947,12 @@ impl<B: Build> Drop for Sought<'_, B> {
     }
 }
 
+/// Returns whether `circuit` leaves through another exit relay than each of
+/// `but`, as far as is known.
+fn is_by_another_exit<B: Build>(circuit: &B::Circuit, but: &[B::Circuit]) -> bool {
+    !but.iter().any(|other| B::is_same_exit(circuit, other))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -968,6 +990,17 @@ mod tests {
 
         fn is_same(one: &usize, other: &usize) -> bool {
             one == other
+        }
+
+        fn is_same_exit(one: &usize, other: &usize) -> bool {
+            // The first hundred have an exit relay each. The next share theirs
+            // with one other, and all from a thousand on have the same.
+            let exit = |circuit: &usize| match *circuit {
+                0..100 => *circuit,
+                100..1000 => 100 + circuit / 2,
+                _ => 1000,
+            };
+            exit(one) == exit(other)
         }
 
         fn is_open(&self, circuit: &usize) -> bool {
@@ -1333,6 +1366,34 @@ mod tests {
         let good = circuits.on_one(&a, web(), free, attempt).await.unwrap();
         assert_ne!(good, bad);
         assert_eq!(circuits.get(&a, web(), &[]).await.unwrap(), good);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_try_leaves_through_another_exit_relay_if_one_is_found() {
+        let (circuits, numbers) = circuits(&[]);
+        numbers.begun.store(100, Ordering::SeqCst);
+        locked(&numbers.ports).resize(100, Vec::new());
+        let a = apart("a");
+        let mut tried = vec![circuits.get(&a, web(), &[]).await.unwrap()];
+        for _ in 0..3 {
+            let next = circuits.get(&a, web(), &tried).await.unwrap();
+            let same = |other: &usize| *other / 2 == next / 2;
+            assert!(!tried.iter().any(same), "{next} after {tried:?}");
+            tried.push(next);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_try_takes_the_same_exit_relay_if_there_is_no_other() {
+        let (circuits, numbers) = circuits(&[]);
+        numbers.begun.store(1000, Ordering::SeqCst);
+        locked(&numbers.ports).resize(1000, Vec::new());
+        let a = apart("a");
+        let first = circuits.get(&a, web(), &[]).await.unwrap();
+        let began = Instant::now();
+        let next = circuits.get(&a, web(), &[first]).await.unwrap();
+        assert_ne!(next, first);
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     /// The destination fails it then, and no circuit is let go for that, nor
