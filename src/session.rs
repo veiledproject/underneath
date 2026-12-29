@@ -356,6 +356,9 @@ pub(crate) struct Shared {
     /// The clients ended since the folder was last sealed and removed,
     /// whose tasks are waited for before it is.
     ended: Mutex<Vec<crate::arti::Ender>>,
+    /// Their holds on the folder: a client writes there once more as the last
+    /// of what holds it lets it go, which need not be one of its tasks.
+    held: Mutex<Vec<crate::arti::FolderHeld>>,
     /// The working folder and kept state of the running client.
     running: Mutex<Option<Running>>,
     /// Held while the session ends, so a second call to end it waits for
@@ -1339,6 +1342,7 @@ impl Session {
                 begun: Mutex::default(),
                 gauge: Mutex::default(),
                 ended: Mutex::default(),
+                held: Mutex::default(),
                 running: Mutex::default(),
                 closing: Mutex::default(),
                 obsolete: AtomicBool::new(false),
@@ -2199,7 +2203,8 @@ impl Shared {
     /// the middle of writing a file finishes that first, so they are
     /// waited for before the folder is sealed and removed: otherwise one
     /// could write into the folder as it is removed and leave it behind,
-    /// or change what is being sealed.
+    /// or change what is being sealed. So is the client itself, which writes
+    /// down its guards as it goes.
     fn end(&self) -> std::io::Result<()> {
         let _closing = crate::locked(&self.closing);
         self.trials.clear();
@@ -2221,11 +2226,17 @@ impl Shared {
     /// Waits for the tasks of the clients ended since the folder was last
     /// sealed and removed, as [`Shared::end`] says why.
     ///
-    /// Returns whether they all stopped in time.
+    /// Returns whether they all stopped in time. A client that something still
+    /// holds does not count: it writes only as it is let go, and what it wrote
+    /// last is whole.
     fn wait_for_ended(&self) -> bool {
         let ended = std::mem::take(&mut *crate::locked(&self.ended));
         // Each is waited for, even after one that did not stop.
-        ended.iter().filter(|ender| !ender.wait()).count() == 0
+        let quiet = ended.iter().filter(|ender| !ender.wait()).count() == 0;
+        for held in std::mem::take(&mut *crate::locked(&self.held)) {
+            held.wait();
+        }
+        quiet
     }
 
     /// Returns the pluggable transports the session is given. A handle that
@@ -2426,6 +2437,7 @@ impl Shared {
                 client.tor.end();
             }
             crate::locked(&self.ended).push(client.tor.ender());
+            crate::locked(&self.held).push(client.tor.folder_held());
         }
         if let Some(begun) = crate::locked(&self.begun).take() {
             begun.end();
@@ -3304,6 +3316,7 @@ impl Shared {
         // its folder. Its tasks end with it, and are waited for before the
         // folder goes.
         let ender = client.tor.ender();
+        crate::locked(&self.held).push(client.tor.folder_held());
         drop(client);
         let quiet = ender.wait();
         let quiet = self.wait_for_ended() && quiet;
@@ -5064,6 +5077,30 @@ mod tests {
             assert_eq!(starting.working.is_none(), held);
             drop(holds);
         }
+    }
+
+    /// The client writes in its folder as the last that holds it lets it go,
+    /// so the folder goes only after that.
+    #[test]
+    fn a_close_waits_for_a_client_to_be_let_go() {
+        let session = Session::new(offline("underneath-test-let-go")).unwrap();
+        let working = WorkingDir::create("underneath-test-let-go", None).unwrap();
+        let path = working.path().to_owned();
+        let client = placed(&session, &path, Way::Relays);
+        *crate::locked(&session.shared.running) = Some(Running {
+            working,
+            store: None,
+        });
+        let folder = path.clone();
+        let holding = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let there = folder.exists();
+            drop(client);
+            there
+        });
+        session.close().unwrap();
+        assert!(!path.exists());
+        assert!(holding.join().unwrap(), "the folder went before the client");
     }
 
     #[tokio::test(flavor = "multi_thread")]

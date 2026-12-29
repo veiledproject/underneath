@@ -37,6 +37,11 @@ const LOCK: &str = ".lock";
 const MOST_ENTRIES: u32 = 4096;
 const DEEPEST: u8 = 8;
 
+/// How often the removal of a run's own folder is tried, and the time between
+/// two tries: for a quarter of a second in all.
+const REMOVALS: u32 = 25;
+const REMOVE_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
+
 pub(crate) struct WorkingDir {
     path: PathBuf,
     lock: PathBuf,
@@ -162,11 +167,19 @@ fn guard(path: &Path) -> Option<File> {
 
 impl Drop for WorkingDir {
     fn drop(&mut self) {
-        if self.on_disk {
-            overwrite_all(&self.path);
+        // What is still written there keeps the folder from being removed, so
+        // it is tried again. Nothing useful can be done if it stays.
+        for _ in 0..REMOVALS {
+            if self.on_disk {
+                overwrite_all(&self.path);
+            }
+            match fs::remove_dir_all(&self.path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    std::thread::sleep(REMOVE_AGAIN);
+                }
+                _ => break,
+            }
         }
-        // Nothing useful can be done about a failure while shutting down.
-        let _ = fs::remove_dir_all(&self.path);
         // Windows cannot remove an open file, so there the lock is released
         // first. Elsewhere it is held until its file is gone, so no other
         // run takes the folder's name in the meantime.
@@ -717,6 +730,39 @@ mod tests {
         // goes with the last.
         assert!(parent.exists());
         drop(second);
+        assert!(!parent.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_still_written_in_is_removed_all_the_same() {
+        let base =
+            std::env::temp_dir().join(format!("underneath-work-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        make_private_dir(&base).unwrap();
+        let live = WorkingDir::create_in(&base, APP).unwrap();
+        let parent = live.path().parent().unwrap().to_owned();
+        let state = live.path().join(crate::state::STATE);
+        fs::create_dir(&state).unwrap();
+        let began = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writes = std::sync::Arc::clone(&began);
+        let writing = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            let mut number = 0;
+            while std::time::Instant::now() < until {
+                // As a file is replaced: written beside it, in a folder that
+                // is made if it is missing.
+                let _ = fs::create_dir(&state);
+                let _ = fs::write(state.join(number.to_string()), b"x");
+                number += 1;
+                if number == 1 {
+                    writes.wait();
+                }
+            }
+        });
+        began.wait();
+        drop(live);
+        writing.join().unwrap();
         assert!(!parent.exists());
         let _ = fs::remove_dir_all(&base);
     }

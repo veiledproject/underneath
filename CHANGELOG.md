@@ -81,6 +81,12 @@ follows Underneath's pin, as the guide's Building section says.
   seconds before it sends again. Both are set after the application's
   `Config::on_relay_socket` has run.
 
+### Fixed
+
+- A session that ends no longer leaves its working folder behind when the Tor
+  client writes there as it goes. In rare cases the folder stayed, for its user
+  alone to read, until the application's next run removed it.
+
 ## [0.2.7] - 2026-12-28
 
 ### Changed

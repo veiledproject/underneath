@@ -132,6 +132,19 @@ impl FolderHeld {
             .await
             .is_ok_and(|gone| gone.is_ok())
     }
+
+    /// Waits as [`FolderHeld::let_go`] does, but blocks, in async code too.
+    pub(crate) fn wait(mut self) -> bool {
+        let until = Instant::now() + LET_GO;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while self.0.as_mut().poll(&mut cx).is_pending() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
 }
 
 /// The circuits a stream may use: those of one isolation key since the
