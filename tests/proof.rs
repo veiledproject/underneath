@@ -387,7 +387,15 @@ async fn run(name: &str) {
                 .await
                 .expect("reachable in time")
                 .expect("reachable");
-            assert_eq!(*reached.lock().expect("the events"), [addr.host()]);
+            // The event may be told a moment after the wait is over.
+            for _ in 0..100 {
+                if !reached.lock().expect("the events").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let told = reached.lock().expect("the events").clone();
+            assert_eq!(told, [addr.host()]);
             let serving = tokio::spawn(async move {
                 let (mut stream, from) = listener.accept().await.expect("accepted");
                 assert!(from.ip().is_unspecified());
