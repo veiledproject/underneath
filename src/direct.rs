@@ -3086,15 +3086,19 @@ mod tests {
     }
 
     /// Returns whether the system does not say how the connection is, which only
-    /// QEMU may do: it does not pass the question on for every machine.
+    /// an emulator may do: QEMU does not pass the question on for every machine,
+    /// and Wine, which runs what is built with MinGW-w64, does not know it.
     fn is_not_told(near: &std::net::TcpStream) -> bool {
         let told = underneath_system::tcp::connection(near).is_some();
-        let emulated = cfg!(all(
-            target_os = "linux",
-            any(
-                target_arch = "arm",
-                target_arch = "powerpc64",
-                target_arch = "s390x"
+        let emulated = cfg!(any(
+            all(windows, target_env = "gnu"),
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "arm",
+                    target_arch = "powerpc64",
+                    target_arch = "s390x"
+                )
             )
         ));
         assert!(told || emulated);
@@ -3124,8 +3128,10 @@ mod tests {
         );
     }
 
-    /// The far end's buffer fills up, so some of what is written is not
-    /// acknowledged.
+    /// The far end's buffer fills up, so some of what is written is not sent
+    /// yet. Windows does not tell that: it counts only what is on its way, and
+    /// all of that is acknowledged.
+    #[cfg(not(windows))]
     #[test]
     fn a_connection_awaits_what_is_not_acknowledged() {
         use std::io::Write as _;

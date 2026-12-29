@@ -59,7 +59,8 @@ follows Underneath's pin, as the guide's Building section says.
   only another answers, the connection ends, with the streams on it. If the
   relay itself does, the connection ends unless it goes on within seconds. New
   streams then go on by a relay that answers. If none does, the network is gone,
-  and the connection is kept for up to a minute, so open streams outlast a short
+  and the connection is kept for up to a minute, on Windows mostly for some
+  twenty seconds, so open streams outlast a short
   outage. This also holds for bridges, except behind a transport's own
   program. It needs Linux, macOS, iOS or Windows.
 - After an outage of ten seconds or more, new streams go on within seconds of

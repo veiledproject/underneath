@@ -1699,7 +1699,8 @@ runs for a second, with nothing extra to call:
   on this end, on Linux 6.15 and later, and cannot limit the relay's. An open
   stream that only receives may therefore get nothing for about as long as the
   outage lasted once the network is back: give a read a timeout if the
-  application cannot wait that long.
+  application cannot wait that long. Windows itself may end a connection after
+  some twenty seconds without an answer, and the streams open on it with it.
 
   Any relay the client was connected to may be holding back so, without a sign
   of it, so new streams go round all of those, up to five. The one entered by
