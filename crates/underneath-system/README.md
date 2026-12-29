@@ -12,8 +12,8 @@ following a link or waiting, the identifier the system gives the
 machine, the index of a network interface, whether something sent on a TCP
 connection still waits for its other end, how far away that is and
 when the system sends again, a limit on how long the system waits to do
-that, and on Windows which accounts may open a named pipe and which
-account has connected to one.
+that, and on Windows for how long it goes on, which accounts may open a named
+pipe and which account has connected to one.
 
 Every call treats both sides as untrusted. Its inputs are checked before the
 call, its answer is written only into fixed buffers of the crate's own, and its

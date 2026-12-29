@@ -132,6 +132,9 @@ pub(crate) trait Calls {
     /// Has the system wait at most `milliseconds` before it sends anything
     /// again on the TCP connection `socket`, and returns its status.
     fn limit_resending(&self, socket: Handle, milliseconds: i32) -> i32;
+    /// Has the system send again for `seconds` before it gives the TCP
+    /// connection `socket` up, and returns its status.
+    fn keep_resending(&self, socket: Handle, seconds: i32) -> i32;
 }
 
 /// The system's own calls. On a system without one, the call answers with
@@ -654,6 +657,33 @@ impl Calls for System {
 
     #[cfg(not(target_os = "linux"))]
     fn limit_resending(&self, _socket: Handle, _milliseconds: i32) -> i32 {
+        ABSENT
+    }
+
+    #[cfg(windows)]
+    fn keep_resending(&self, socket: Handle, seconds: i32) -> i32 {
+        use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, TCP_MAXRT, setsockopt};
+
+        let Ok(size) = i32::try_from(size_of_val(&seconds)) else {
+            return ABSENT;
+        };
+        #[expect(unsafe_code, reason = "setsockopt, from a value of the crate's own")]
+        // SAFETY: `seconds` is readable for `size` bytes and outlives the
+        // call, which keeps no pointer to it. A `socket` that is not one fails
+        // the call.
+        unsafe {
+            setsockopt(
+                socket,
+                IPPROTO_TCP,
+                TCP_MAXRT,
+                (&raw const seconds).cast(),
+                size,
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn keep_resending(&self, _socket: Handle, _seconds: i32) -> i32 {
         ABSENT
     }
 }

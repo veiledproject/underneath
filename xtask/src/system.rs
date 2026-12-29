@@ -55,9 +55,12 @@ const REVIEWED: &[(&str, &[&str])] = &[
             "libc::getsockopt",
             "libc::setsockopt",
             "libc::IPPROTO_TCP",
+            "windows_sys::Win32::Networking::WinSock::IPPROTO_TCP",
             "windows_sys::Win32::Networking::WinSock::SIO_TCP_INFO",
+            "windows_sys::Win32::Networking::WinSock::TCP_MAXRT",
             "windows_sys::Win32::Networking::WinSock::TCP_INFO_v0",
             "windows_sys::Win32::Networking::WinSock::WSAIoctl",
+            "windows_sys::Win32::Networking::WinSock::setsockopt",
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid",
             "windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex",
             "windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH",
@@ -94,10 +97,10 @@ const REVIEWED: &[(&str, &[&str])] = &[
 /// opening and closing that process, this process's own pseudo-handle,
 /// and opening, reading and closing a process's token; and for a TCP
 /// connection, `getsockopt` or `WSAIoctl` and the read of what each filled,
-/// and on Linux `setsockopt`.
+/// and on Linux and on Windows `setsockopt`.
 /// Every other file holds none.
 const UNSAFE_BLOCKS: &[(&str, usize)] = &[
-    (CALLS, 21),
+    (CALLS, 22),
     (INTERFACE, 0),
     (PIPE, 0),
     (TCP, 0),

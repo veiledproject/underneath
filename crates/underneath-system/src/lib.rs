@@ -16,7 +16,8 @@
 //!   name, opening no socket;
 //! - [`tcp::connection`]: whether something sent on a TCP connection still
 //!   waits for its other end, how far away it is, and when the system sends
-//!   again; and [`tcp::limit_resending`], which limits how long it waits to;
+//!   again; [`tcp::limit_resending`], which limits how long it waits to; and
+//!   [`tcp::keep_resending`], which says how long it goes on;
 //! - [`pipe`]: on Windows, which accounts may open a named pipe, and which
 //!   account has.
 //!

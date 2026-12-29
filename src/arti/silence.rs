@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
-use underneath_system::tcp::{Awaiting, Connection, connection, limit_resending};
+use underneath_system::tcp::{Awaiting, Connection, connection, keep_resending, limit_resending};
 
 use super::entries::{Entries, Linked};
 use crate::direct::ConnectRelay;
@@ -59,6 +59,7 @@ impl Link {
         // The pause before the system sends again doubles each time, so after
         // an outage the connection could take as long again to go on.
         let _ = limit_resending(&stream, LONGEST_PAUSE);
+        let _ = keep_resending(&stream, KEPT);
         Self {
             stream,
             relay,
@@ -194,6 +195,12 @@ const SILENT: Duration = Duration::from_secs(4);
 /// It still tries for a minute, which is as long as a silent connection is
 /// kept.
 const LONGEST_PAUSE: Duration = Duration::from_secs(6);
+
+/// How long the system goes on sending again, where it would stop sooner than
+/// a silent connection is given up here. That is a minute without an answer
+/// from any relay, and as long again for the system's next try, which comes
+/// late once the pauses have grown.
+const KEPT: Duration = Duration::from_secs(120);
 
 /// A connection that went silent, as [`Entries::doubt`] takes it.
 #[derive(Default)]

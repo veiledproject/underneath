@@ -696,9 +696,11 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   the relay's address, before it connects, so the application can bind
   it to an interface, address or port, and tune it with the usual socket
   methods and those of `local`, such as `local::set_keepalive_probes`.
-  Two options are set once the connection is made, whatever the call set:
-  small data is sent at once (`TCP_NODELAY`), and on Linux 6.15 and later the
-  system waits at most six seconds before it sends again.
+  Three options are set once the connection is made, whatever the call set:
+  small data is sent at once (`TCP_NODELAY`), on Linux 6.15 and later the
+  system waits at most six seconds before it sends again, and on Windows it
+  goes on sending again for two minutes (`TCP_MAXRT`), not about twenty
+  seconds.
 
   `local::bind_to_interface` binds the socket to an interface by its
   index, on Linux, Android and Apple's systems. `local::interface_index`

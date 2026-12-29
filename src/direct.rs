@@ -3106,6 +3106,14 @@ mod tests {
     }
 
     #[test]
+    fn windows_alone_is_told_how_long_to_send_again() {
+        let (near, _far) = connected();
+        let told = underneath_system::tcp::keep_resending(&near, Duration::from_secs(120));
+        // Wine may not know the option.
+        assert!(told == cfg!(windows) || cfg!(all(windows, target_env = "gnu")));
+    }
+
+    #[test]
     fn a_connection_awaits_nothing_once_all_is_acknowledged() {
         use std::io::{Read as _, Write as _};
         use underneath_system::tcp::{Awaiting, connection};

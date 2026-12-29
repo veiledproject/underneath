@@ -106,7 +106,8 @@ pub(crate) fn connection_with(calls: &impl Calls, socket: Handle) -> Option<Conn
     })
 }
 
-/// The bounds of what [`limit_resending`] takes, which are those of Linux.
+/// The bounds of what [`limit_resending`] and [`keep_resending`] take, which
+/// are those of Linux for the first.
 const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(120);
 
@@ -137,4 +138,34 @@ pub(crate) fn limit_resending_with(calls: &impl Calls, socket: Handle, pause: Du
         return false;
     };
     calls.limit_resending(socket, milliseconds) == 0
+}
+
+/// Has the system send again for `time` what the other end of the connected
+/// TCP socket `socket` has not acknowledged, before it gives the connection up.
+///
+/// Returns whether it will. Only Windows is told, which otherwise gives up
+/// after about twenty seconds. A `time` below one second or above two minutes
+/// is refused, and part of a second is left out.
+#[cfg(windows)]
+pub fn keep_resending(socket: &impl std::os::windows::io::AsSocket, time: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket as _;
+    let socket = socket.as_socket().as_raw_socket();
+    usize::try_from(socket).is_ok_and(|socket| keep_resending_with(&System, socket, time))
+}
+
+/// Returns `false`, since only Windows is told.
+#[cfg(unix)]
+pub fn keep_resending(socket: &impl std::os::fd::AsFd, time: Duration) -> bool {
+    use std::os::fd::AsRawFd as _;
+    keep_resending_with(&System, socket.as_fd().as_raw_fd(), time)
+}
+
+pub(crate) fn keep_resending_with(calls: &impl Calls, socket: Handle, time: Duration) -> bool {
+    if !(SHORTEST_PAUSE..=LONGEST_PAUSE).contains(&time) {
+        return false;
+    }
+    let Ok(seconds) = i32::try_from(time.as_secs()) else {
+        return false;
+    };
+    calls.keep_resending(socket, seconds) == 0
 }

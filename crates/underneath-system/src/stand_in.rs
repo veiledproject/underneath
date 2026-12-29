@@ -208,6 +208,11 @@ impl Calls for Fuzzing {
         assert!((1000..=120_000).contains(&milliseconds));
         self.status() as i32
     }
+
+    fn keep_resending(&self, _socket: Handle, seconds: i32) -> i32 {
+        assert!((1..=120).contains(&seconds));
+        self.status() as i32
+    }
 }
 
 impl Fuzzing {
@@ -421,6 +426,9 @@ fn a_system_that_fails_every_call_gives_nothing() {
         fn limit_resending(&self, _: Handle, _: i32) -> i32 {
             -1
         }
+        fn keep_resending(&self, _: Handle, _: i32) -> i32 {
+            -1
+        }
     }
     assert_eq!(
         crate::file_system::in_memory_with(&Failing, Path::new("/x")),
@@ -433,6 +441,7 @@ fn a_system_that_fails_every_call_gives_nothing() {
     assert_eq!(crate::tcp::connection_with(&Failing, 3), None);
     let second = std::time::Duration::from_secs(1);
     assert!(!crate::tcp::limit_resending_with(&Failing, 3, second));
+    assert!(!crate::tcp::keep_resending_with(&Failing, 3, second));
     assert_eq!(crate::machine::from_host_uuid(&Failing), None);
     assert_eq!(crate::machine::from_machine_guid(&Failing), None);
 }
@@ -582,16 +591,22 @@ fn a_connections_answer_fits_the_room_there_was() {
 
 /// The stand-in checks each value that reaches the system.
 #[test]
-fn a_pause_is_limited_only_within_bounds() {
+fn a_connection_is_set_only_within_bounds() {
     use std::time::Duration;
     let system = Fuzzing::new(11);
     for milliseconds in [0, 1, 999, 120_001, u64::from(u32::MAX), u64::MAX] {
         let pause = Duration::from_millis(milliseconds);
         assert!(!crate::tcp::limit_resending_with(&system, 3, pause));
+        assert!(!crate::tcp::keep_resending_with(&system, 3, pause));
     }
     let limited = |milliseconds| {
         let pause = Duration::from_millis(milliseconds);
         (0..ROUNDS).any(|_| crate::tcp::limit_resending_with(&system, 3, pause))
     };
     assert!(limited(1000) && limited(120_000));
+    let kept = |seconds| {
+        let time = Duration::from_secs(seconds);
+        (0..ROUNDS).any(|_| crate::tcp::keep_resending_with(&system, 3, time))
+    };
+    assert!(kept(1) && kept(120));
 }

@@ -26,6 +26,9 @@ follows Underneath's pin, as the guide's Building section says.
 - After an outage of ten seconds or more in the first minute of a session, or
   soon after another, circuits kept failing for up to a minute. The client went
   round the relays it had, but could find only one other where it uses two.
+- On Windows, open streams ended in an outage of more than about twenty seconds,
+  when the system gave the connection to the relay up. It is kept for as long as
+  on other systems.
 
 ## [0.2.8] - 2026-12-29
 
