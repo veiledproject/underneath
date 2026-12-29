@@ -45,7 +45,7 @@ pub(crate) const REVIEWED_TOKIO: &str = "1.55";
 /// The Rust release, major and minor, that the list was reviewed against:
 /// the release of the standard library that `net::blocking` mirrors, and of the
 /// rustdoc whose JSON this module reads.
-pub(crate) const REVIEWED_RUST: &str = "1.100";
+pub(crate) const REVIEWED_RUST: &str = "1.101";
 
 /// Where a reviewed difference occurs.
 #[derive(Clone, Copy, PartialEq, Eq)]

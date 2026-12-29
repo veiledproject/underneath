@@ -693,12 +693,12 @@ mod tests {
             "FROM rust:1.100\n".to_owned(),
             "FROM rust:1.100.0\n".to_owned(),
             "FROM rust:latest\n".to_owned(),
-            format!("FROM rust:1.100.1@sha256:{digest}\n"),
+            format!("FROM rust:1.101.0@sha256:{digest}\n"),
             format!("FROM rust@sha256:{digest}\n"),
             "FROM rust:1.100.0@sha256:abc\n".to_owned(),
             format!("FROM debian:trixie@sha256:{digest}\n"),
             format!("FROM rust:1.100.0-slim-alpine@sha256:{digest}\n"),
-            format!("FROM rust:1.100.1-alpine@sha256:{digest}\n"),
+            format!("FROM rust:1.101.0-alpine@sha256:{digest}\n"),
             "FROM rust:1.100.0-alpine\n".to_owned(),
         ] {
             assert!(!image_problems(&moving, toolchain).is_empty(), "{moving}");

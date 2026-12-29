@@ -5,7 +5,7 @@
 # a byte-order mistake shows. Rust's own image of the release
 # rust-toolchain.toml names, by its digest, as `cargo xtask standalone`
 # checks.
-FROM rust:1.100.1@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+FROM rust:1.101.0@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
