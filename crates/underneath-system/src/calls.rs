@@ -84,8 +84,9 @@ pub(crate) type Handle = std::os::fd::RawFd;
 pub(crate) type Handle = usize;
 
 /// What the system answered for a TCP connection: its status, how many bytes
-/// it says it wrote, how many the fields below take, how much is not
-/// acknowledged, a count that grows as anything arrives, the round trip in
+/// it says it wrote, how many the fields below take, how many there was room
+/// for, how much is not acknowledged or not sent yet, a number that changes as
+/// the other end shows that it is there, the round trip in
 /// microseconds, how many times something was sent again, and how long the
 /// system now waits before the next time, in microseconds, zero if it does not
 /// say.
@@ -94,6 +95,7 @@ pub(crate) struct Connection {
     pub(crate) status: i32,
     pub(crate) written: u64,
     pub(crate) needed: u64,
+    pub(crate) room: u64,
     pub(crate) unacknowledged: u64,
     pub(crate) arrived: u64,
     pub(crate) round_trip: u64,
@@ -547,6 +549,7 @@ impl Calls for System {
             status,
             written: u64::from(size),
             needed: u64::try_from(needed).unwrap_or(u64::MAX),
+            room: u64::from(SIZE),
             unacknowledged: unacknowledged.saturating_add(unsent),
             arrived,
             round_trip: round_trip.saturating_mul(MICROSECONDS),
@@ -596,14 +599,21 @@ impl Calls for System {
         }
         #[expect(unsafe_code, reason = "reading the structure the call filled")]
         // SAFETY: `about` was zeroed, which is a valid value since every field
-        // is an integer or a `bool`, and the system writes a `bool` as 0 or 1.
+        // is an integer.
         let about = unsafe { about.assume_init() };
         Connection {
             status,
             written: u64::from(written),
             needed: u64::from(size),
+            room: u64::from(size),
             unacknowledged: u64::from(about.BytesInFlight),
-            arrived: about.BytesIn.wrapping_add(u64::from(about.DupAcksIn)),
+            // Nothing counts plain acknowledgements, but each that is for new
+            // data changes the round trip, which a connection that sends alone
+            // shows by nothing else.
+            arrived: about
+                .BytesIn
+                .wrapping_add(u64::from(about.DupAcksIn))
+                .wrapping_add(u64::from(about.RttUs) << 32),
             round_trip: u64::from(about.RttUs),
             resent: u64::from(about.TimeoutEpisodes),
             // This version of the structure does not say.

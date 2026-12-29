@@ -3085,6 +3085,22 @@ mod tests {
         (near, listener.accept().unwrap().0)
     }
 
+    /// Returns whether the system does not say how the connection is, which only
+    /// QEMU may do: it does not pass the question on for every machine.
+    fn is_not_told(near: &std::net::TcpStream) -> bool {
+        let told = underneath_system::tcp::connection(near).is_some();
+        let emulated = cfg!(all(
+            target_os = "linux",
+            any(
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "s390x"
+            )
+        ));
+        assert!(told || emulated);
+        !told
+    }
+
     #[test]
     fn a_connection_awaits_nothing_once_all_is_acknowledged() {
         use std::io::{Read as _, Write as _};
@@ -3092,11 +3108,12 @@ mod tests {
         let (mut near, mut far) = connected();
         near.write_all(b"hello").unwrap();
         far.read_exact(&mut [0; 5]).unwrap();
+        if is_not_told(&near) {
+            return;
+        }
         // The acknowledgement can come a moment after the bytes.
         for _ in 0..200 {
             match connection(&near).map(|told| told.awaiting) {
-                // An emulator may not pass the question on.
-                None if cfg!(target_os = "linux") => return,
                 Some(Awaiting::Nothing) => return,
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
@@ -3116,15 +3133,12 @@ mod tests {
         let (mut near, _far) = connected();
         near.set_nonblocking(true).unwrap();
         while near.write(&[0; 4096]).is_ok() {}
-        assert_ne!(
-            connection(&near).map(|told| told.awaiting),
-            Some(Awaiting::Nothing)
-        );
-        if !cfg!(target_os = "linux") {
-            assert!(matches!(
-                connection(&near).map(|told| told.awaiting),
-                Some(Awaiting::Answer(_))
-            ));
+        if is_not_told(&near) {
+            return;
         }
+        assert!(matches!(
+            connection(&near).map(|told| told.awaiting),
+            Some(Awaiting::Answer(_))
+        ));
     }
 }

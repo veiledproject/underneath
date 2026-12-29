@@ -195,6 +195,7 @@ impl Calls for Fuzzing {
             status: self.status() as i32,
             written: self.wide() as u64,
             needed: self.wide() as u64,
+            room: self.wide() as u64,
             unacknowledged: self.wide() as u64,
             arrived: self.next(),
             round_trip: self.wide() as u64,
@@ -409,6 +410,7 @@ fn a_system_that_fails_every_call_gives_nothing() {
                 status: -1,
                 written: 232,
                 needed: 8,
+                room: u64::MAX,
                 unacknowledged: 1,
                 arrived: 7,
                 round_trip: 9,
@@ -545,7 +547,8 @@ fn a_connection_is_told_only_from_a_whole_answer() {
         again.state.set(system.state.get());
         let told = crate::tcp::connection_with(&system, 3);
         let answer = again.connection(3);
-        let whole = answer.status == 0 && answer.written >= answer.needed;
+        let whole =
+            answer.status == 0 && answer.written >= answer.needed && answer.written <= answer.room;
         assert_eq!(told.is_some(), whole);
         if let Some(told) = told {
             assert_eq!(
@@ -561,6 +564,19 @@ fn a_connection_is_told_only_from_a_whole_answer() {
                     .is_none_or(|told| !told.after.is_zero() && told.after.as_secs() <= 300)
             );
         }
+    }
+}
+
+#[test]
+fn a_connections_answer_fits_the_room_there_was() {
+    for (written, whole) in [(99, false), (100, true), (512, true), (513, false)] {
+        let told = Connection {
+            written,
+            needed: 100,
+            room: 512,
+            ..Default::default()
+        };
+        assert_eq!(crate::tcp::is_whole(&told), whole, "{written}");
     }
 }
 

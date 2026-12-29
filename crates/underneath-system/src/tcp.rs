@@ -5,15 +5,18 @@ use std::time::Duration;
 
 use crate::calls::{Calls, Handle, System};
 
-/// Whether the other end of a connection has yet to acknowledge something.
+/// Whether something sent on a connection still waits for its other end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Awaiting {
-    /// Everything sent was acknowledged.
+    /// Everything written was sent and acknowledged.
     Nothing,
-    /// Something sent was not. The number changes whenever anything arrives
-    /// from the other end, an acknowledgement included, and means nothing
-    /// else.
+    /// Something written is not acknowledged, or not sent yet where the system
+    /// tells that.
+    ///
+    /// The number changes as anything arrives from the other end, and means
+    /// nothing else. On Windows, which does not count acknowledgements, it
+    /// changes with those that give a new round trip.
     Answer(u64),
 }
 
@@ -21,13 +24,16 @@ pub enum Awaiting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Connection {
-    /// Whether the other end has yet to acknowledge something.
+    /// Whether something sent still waits for the other end.
     pub awaiting: Awaiting,
-    /// How long data takes to the other end and back, as the system measured
-    /// it lately; `None` if it has not, or gives a time that cannot be.
+    /// How long data takes to the other end and back.
+    ///
+    /// It is as the system measured it lately; `None` if it has not, or gives a
+    /// time that cannot be.
     pub round_trip: Option<Duration>,
-    /// How the system sends again what is not acknowledged; `None` if it does
-    /// not say, or gives a time that cannot be.
+    /// How the system sends again what is not acknowledged.
+    ///
+    /// `None` if it does not say, or gives a time that cannot be.
     pub resending: Option<Resending>,
 }
 
@@ -70,10 +76,16 @@ pub fn connection(socket: &impl std::os::windows::io::AsSocket) -> Option<Connec
     connection_with(&System, socket)
 }
 
+/// Returns whether the system answered in full. One older than a field writes
+/// less than the whole structure, and none can have written more than there was
+/// room for.
+pub(crate) fn is_whole(told: &crate::calls::Connection) -> bool {
+    told.status == 0 && (told.needed..=told.room).contains(&told.written)
+}
+
 pub(crate) fn connection_with(calls: &impl Calls, socket: Handle) -> Option<Connection> {
     let told = calls.connection(socket);
-    // A system older than a field writes less than the whole structure.
-    if told.status != 0 || told.written < told.needed {
+    if !is_whole(&told) {
         return None;
     }
     let possible = |microseconds| {
@@ -98,17 +110,18 @@ pub(crate) fn connection_with(calls: &impl Calls, socket: Handle) -> Option<Conn
 const SHORTEST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(120);
 
-/// Has the system wait at most `pause` before it sends again what the other end
-/// of the connected TCP socket `socket` has not acknowledged, and returns
-/// whether it will. Only Linux can, from version 6.15 on. A `pause` below one
-/// second or above two minutes is refused.
+/// Limits how long the system waits before it sends again what the other end
+/// of the connected TCP socket `socket` has not acknowledged.
+///
+/// Returns whether it will wait at most `pause`. Only Linux can, from version
+/// 6.15 on. A `pause` below one second or above two minutes is refused.
 #[cfg(unix)]
 pub fn limit_resending(socket: &impl std::os::fd::AsFd, pause: Duration) -> bool {
     use std::os::fd::AsRawFd as _;
     limit_resending_with(&System, socket.as_fd().as_raw_fd(), pause)
 }
 
-/// Returns `false`: only Linux can limit the pause.
+/// Returns `false`, since only Linux can limit the pause.
 #[cfg(windows)]
 pub fn limit_resending(socket: &impl std::os::windows::io::AsSocket, pause: Duration) -> bool {
     use std::os::windows::io::AsRawSocket as _;
