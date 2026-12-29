@@ -483,11 +483,16 @@ mod tests {
     #[test]
     fn a_task_spawned_from_inside_runs_on_the_same_runtime() {
         let runtime = Builder::new_current_thread().build().unwrap();
-        let answer = runtime.block_on(async {
-            let inner = spawn(async { Handle::current().spawn(async { 7 }).await });
-            inner.await.unwrap().unwrap()
+        // A current-thread runtime runs its tasks on the thread that blocks.
+        let here = || std::thread::current().id();
+        let threads = runtime.block_on(async {
+            let inner = spawn(async move {
+                let innermost = Handle::current().spawn(async move { here() });
+                (here(), innermost.await.unwrap())
+            });
+            inner.await.unwrap()
         });
-        assert_eq!(answer, 7);
+        assert_eq!(threads, (here(), here()));
     }
 
     #[test]

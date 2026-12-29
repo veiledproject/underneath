@@ -765,7 +765,7 @@ mod tests {
             let tests = traced_tests(&text);
             assert!(tests.iter().any(|test| test.starts_with(&within)));
             assert_eq!(chosen(suite), [format!("{suite}::")]);
-            assert!(core.contains(&format!("{suite}::")));
+            assert!(core.chunks(2).any(|pair| pair == ["--skip", &within]));
         }
         assert_eq!(core.len(), 2 * OPTIONAL.len());
         assert_eq!(chosen("exits"), ["exits"]);
