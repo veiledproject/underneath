@@ -2904,8 +2904,6 @@ mod tests {
         assert_eq!(config.keystore().ctor_svc_stores().count(), 0);
     }
 
-    /// A fault of this client's own path and a fault of the service it
-    /// dials are told apart, and both from a timeout at the destination.
     /// Returns the ports that a circuit asked for with `ports` ends with, where
     /// those that no exit relay allows are `lacking`, and how often it was tried.
     async fn exits_by(ports: &[u16], lacking: &[&[u16]]) -> (Result<Vec<u16>, ArtiKind>, usize) {
@@ -2957,6 +2955,8 @@ mod tests {
         assert!(!shows(ErrorKind::NoPath) && !shows(ErrorKind::TimedOut));
     }
 
+    /// A fault of this client's own path and a fault of the service it
+    /// dials are told apart, and both from a timeout at the destination.
     #[test]
     fn a_path_is_told_from_a_service() {
         let kind = |k| failure(k).kind();

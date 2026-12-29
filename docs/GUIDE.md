@@ -1701,8 +1701,10 @@ runs for a second, with nothing extra to call:
   on this end, on Linux 6.15 and later, and cannot limit the relay's. An open
   stream that only receives may therefore get nothing for about as long as the
   outage lasted once the network is back: give a read a timeout if the
-  application cannot wait that long. Windows itself may end a connection after
-  some twenty seconds without an answer, and the streams open on it with it.
+  application cannot wait that long. On Windows, Underneath has the system go on
+  sending for two minutes, since it would otherwise end the connection, and the
+  streams open on it, after about twenty seconds. The wait there has no limit
+  that Underneath can set, so a stream that sends may take as long too.
 
   Any relay the client was connected to may be holding back so, without a sign
   of it, so new streams go round all of those, up to five. The one entered by
