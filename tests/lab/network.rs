@@ -924,7 +924,10 @@ fn node_folder(dir: &Path, node: u8) -> PathBuf {
 /// and jitter abandons ordinary builds until the session's guards are all
 /// marked down. A real network's builds take hundreds of milliseconds,
 /// which this floor stands for.
-const FLOOR: &str = "ConsensusParams cbtmintimeout=2000";
+///
+/// And clients spread their circuits over two entry relays, as the live
+/// network asks of them.
+const CONSENSUS: &str = "ConsensusParams cbtmintimeout=2000 guard-n-primary-guards-to-use=2";
 
 /// Returns the torrc of node `node`, whose folder is `folder` in the lab's
 /// folder `dir`. It holds Tor's settings for a testing network, voting
@@ -967,7 +970,7 @@ fn torrc_of(node: u8, dir: &Path, folder: &Path, authorities: &[Authority]) -> S
             "DirPort {at}:{DIR_PORT}\n\
              AuthoritativeDirectory 1\n\
              V3AuthoritativeDirectory 1\n\
-             {FLOOR}\n\
+             {CONSENSUS}\n\
              ExitPolicy reject *:*\n"
         )
     } else if node == BRIDGE {

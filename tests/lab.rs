@@ -2327,8 +2327,11 @@ fn proved(name: &str, relays: &HashSet<SocketAddr>, allowed: &Allowed) {
     network::hear_all(network.description());
     checked(&run, relays, allowed);
     let said = String::from_utf8_lossy(&run.output.stderr);
-    for figure in said.lines().filter(|line| line.starts_with("figure: ")) {
-        eprintln!("{name}: {figure}");
+    let all = std::env::var_os("UNDERNEATH_LAB_TRACE").is_some();
+    for line in said.lines() {
+        if all || line.starts_with("figure: ") {
+            eprintln!("{name}: {line}");
+        }
     }
 }
 

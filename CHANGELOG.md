@@ -23,6 +23,9 @@ follows Underneath's pin, as the guide's Building section says.
   `ErrorKind::NoPath` for the rest of the session if no exit relay allows ports
   80 and 443, as on a private network. Lookups through Tor failed there in the
   same way, at any time. Neither depends on those ports.
+- After an outage of ten seconds or more in the first minute of a session, or
+  soon after another, circuits kept failing for up to a minute. The client went
+  round the relays it had, but could find only one other where it uses two.
 
 ## [0.2.8] - 2026-12-29
 

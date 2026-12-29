@@ -158,7 +158,7 @@ struct State {
     /// The relays that have answered.
     known: HashSet<SocketAddr>,
     /// The new relays on trial, by turn, and when each answered, if it has.
-    new: HashMap<u64, Option<Instant>>,
+    new: HashMap<u64, (SocketAddr, Option<Instant>)>,
 }
 
 /// Whether there is a network, as the last connection to a relay found.
@@ -172,16 +172,21 @@ enum Network {
 }
 
 impl State {
-    /// Takes a turn for a new relay, if one is left.
-    fn take(&mut self) -> Option<u64> {
+    /// Takes a turn for `relay`, a new one, if one is left. A relay the client
+    /// goes round leaves its place to another: Tor's network asks clients to
+    /// spread their circuits over two, and those that pick one without a place
+    /// fail.
+    fn take(&mut self, relay: SocketAddr) -> Option<u64> {
         self.new
-            .retain(|_, answered| answered.is_none_or(|at| at.elapsed() < LATELY));
-        if self.new.len() >= MOST_NEW {
+            .retain(|_, (_, answered)| answered.is_none_or(|at| at.elapsed() < LATELY));
+        let relays = self.new.values().map(|(relay, _)| relay);
+        let counted = relays.filter(|relay| !self.avoided.contains(relay));
+        if counted.count() >= MOST_NEW {
             return None;
         }
         let number = self.next;
         self.next += 1;
-        self.new.insert(number, None);
+        self.new.insert(number, (relay, None));
         Some(number)
     }
 
@@ -572,7 +577,7 @@ impl Entries {
             let answered = {
                 let mut state = crate::locked(&self.0.state);
                 let free = !state.limited || state.known.contains(&relay);
-                let number = if free { None } else { state.take() };
+                let number = if free { None } else { state.take(relay) };
                 if free || number.is_some() {
                     return Ok(Turn {
                         entries: self.clone(),
@@ -581,7 +586,7 @@ impl Entries {
                         answered: false,
                     });
                 }
-                state.new.values().any(Option::is_some)
+                state.new.values().any(|(_, answered)| answered.is_some())
             };
             if answered {
                 tokio::time::sleep(GRACE).await;
@@ -613,7 +618,7 @@ impl Turn {
         state.know(self.relay);
         state.open += 1;
         if let Some(number) = self.number {
-            state.new.insert(number, Some(Instant::now()));
+            state.new.insert(number, (self.relay, Some(Instant::now())));
         }
         drop(state);
         self.entries.0.changed.notify_waiters();
@@ -890,6 +895,33 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// What the client goes round is of no use to it, so as many others may
+    /// be found in its place, and no more.
+    #[tokio::test(start_paused = true)]
+    async fn relays_gone_round_leave_their_places_to_others() {
+        let entries = Entries::default();
+        entries.limit();
+        let mut turns = Vec::new();
+        for number in 1..=3 {
+            let mut turn = entries.turn(relay(number)).await.unwrap();
+            turn.answered();
+            turns.push(turn);
+        }
+        assert!(entries.turn(relay(4)).await.is_err());
+
+        crate::locked(&entries.0.state).avoided = vec![relay(1), relay(2)];
+        for number in 4..=5 {
+            let mut turn = entries.turn(relay(number)).await.unwrap();
+            turn.answered();
+            turns.push(turn);
+        }
+        assert!(entries.turn(relay(6)).await.is_err());
+
+        // Once the client may use them again, they count again.
+        crate::locked(&entries.0.state).avoided.clear();
+        assert!(entries.turn(relay(6)).await.is_err());
     }
 
     /// Returns a client that started by one relay and has lost it.
