@@ -15,12 +15,14 @@ Each is behind a feature of the same name:
   carries Tor for a client that knows the bridge's path.
 - `meek` carries Tor in requests to a large website, which passes them on to
   the bridge.
+- `dnstt` carries Tor in questions to a DNS resolver, over HTTPS, TLS or UDP,
+  which passes them on to the bridge's server.
 
 The feature `fetch-bridges` adds the request to the service that gives
 bridges, over a stream it is given.
 
-A transport is given a stream that is already connected to the bridge,
-and returns the stream that carries Tor. The crate opens no socket, looks
+A transport is given what makes its connections to the bridge, or to the
+website or resolver in front of it, and returns the stream that carries Tor. The crate opens no socket, looks
 up no name, starts no program and reads no file, and treats everything a
 bridge sends as untrusted. Its crate documentation lists its promises.
 

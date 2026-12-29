@@ -57,13 +57,25 @@ impl Site {
     }
 
     /// Accepts a connection of TLS on `stream`, unless the client refuses.
+    #[cfg(any(feature = "webtunnel", feature = "meek", feature = "fetch-bridges"))]
     pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,
         version: &'static rustls::SupportedProtocolVersion,
     ) -> Option<TlsStream<S>> {
+        self.accept_speaking(stream, version, &[]).await
+    }
+
+    /// Accepts a connection as [`Site::accept`] does, and chooses the first
+    /// of `protocols` that the client speaks too.
+    pub(crate) async fn accept_speaking<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        version: &'static rustls::SupportedProtocolVersion,
+        protocols: &[&str],
+    ) -> Option<TlsStream<S>> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
@@ -72,6 +84,10 @@ impl Site {
                 PrivatePkcs8KeyDer::from(self.key.clone()).into(),
             )
             .unwrap();
+        config.alpn_protocols = protocols
+            .iter()
+            .map(|each| each.as_bytes().to_vec())
+            .collect();
         TlsAcceptor::from(Arc::new(config))
             .accept(stream)
             .await

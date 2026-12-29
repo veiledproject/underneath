@@ -1,9 +1,10 @@
 //! A client against a server of the tests' own, over streams in memory.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustls::version::TLS13;
-use tokio::io::duplex;
+use tokio::io::{AsyncBufReadExt as _, duplex};
 
 use super::*;
 use crate::site::Site;

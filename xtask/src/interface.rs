@@ -461,8 +461,11 @@ const GROUPS: &[Group] = &[
         feature: None,
         items: &[
             "Config::on_relay_socket",
+            "Config::on_relay_udp_socket",
             "bridge::Relay",
             "bridge::Relay::*",
+            "bridge::RelayUdpSocket",
+            "bridge::RelayUdpSocket::*",
         ],
     },
     Group {

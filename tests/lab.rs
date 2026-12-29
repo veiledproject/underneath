@@ -210,6 +210,33 @@ async fn webtunnel_named(description: &Path, destination: &str) {
     assert_eq!(fetched(&session, &named).await.trim(), ANSWER);
 }
 
+/// Reaches a bridge through each kind of resolver, and says how long it took.
+async fn dnstt(description: &Path, destination: &str) {
+    let given = |way: &str| bridge(description, &format!("bridge-dnstt-{way}"));
+    let config = on_network(description).sandboxed().bridge(given("other"));
+    let session = Session::new(config).expect("a session");
+    for way in ["https", "tls", "udp"] {
+        let began = Instant::now();
+        session.check_bridge(&given(way)).await.expect("a bridge");
+        eprintln!(
+            "figure: dnstt by {way} reaches a bridge in {:?}",
+            began.elapsed()
+        );
+    }
+    // Another key than the server's, which nothing answers to.
+    let line = given("https").line().to_owned();
+    let place = line
+        .split(' ')
+        .position(|word| word.starts_with("pubkey="))
+        .expect("a key");
+    let altered = altered(&line, place, "pubkey=".len() + 8);
+    assert_eq!(failing(&session, &altered).await, Stage::Transport);
+    // Its first resolver does not answer.
+    let began = Instant::now();
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+    eprintln!("figure: a session by dnstt starts in {:?}", began.elapsed());
+}
+
 /// Keeps the system from looking any name up, until it is dropped: only the
 /// hosts file answers.
 struct NoResolver(Vec<u8>);
@@ -948,11 +975,7 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(failing(&session, &elsewhere).await, Stage::Transport);
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
-        "dnstt" => {
-            let config = on_network(description).bridge(bridge(description, "bridge-dnstt"));
-            let session = Session::new(config).expect("a session");
-            assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
-        }
+        "dnstt" => dnstt(description, &destination).await,
         "snowflake" => {
             let transport = Transport::new(SNOWFLAKE, ["snowflake"])
                 .expect("a transport")
@@ -2441,7 +2464,7 @@ fn the_systems_resolver_is_not_asked_beside_the_applications() {
 fn proved_to_look_up(name: &str, reached: &HashSet<SocketAddr>, names: &[&str]) {
     let before = network::network().names_asked().len();
     let allowed = Allowed {
-        resolver: Some(network::system_resolver()),
+        resolvers: &[network::system_resolver()],
         ..keeping_its_state()
     };
     proved(name, reached, &allowed);
@@ -2456,16 +2479,21 @@ fn a_meek_bridge_is_reached_by_the_transport_built_in() {
     proved_to_look_up("meek", &web, &[network::WEB_NAME]);
 }
 
-/// The bridge is where the client of dnstt listens, which the application
-/// runs: the session connects to that address of the machine and no other.
+/// The session connects to the resolvers of the bridges' lines, and the
+/// system looks up the name of the one that has one.
 #[test]
 #[ignore = "needs the lab's container: cargo xtask lab"]
-fn a_bridge_behind_dnstt_is_reached_at_its_clients_address() {
+fn a_dnstt_bridge_is_reached_through_every_kind_of_resolver() {
+    let [https, tls, udp] = network::dnstt_resolvers();
+    let nobody = SocketAddr::new(tls.ip(), 9);
     let allowed = Allowed {
-        connections: &[network::DNSTT],
+        resolvers: &[network::system_resolver(), udp, nobody],
         ..keeping_its_state()
     };
-    proved("dnstt", &HashSet::from([network::DNSTT]), &allowed);
+    let before = network::network().names_asked().len();
+    proved("dnstt", &HashSet::from([https, tls]), &allowed);
+    let asked: HashSet<String> = network::network().names_asked().drain(before..).collect();
+    assert_eq!(asked, HashSet::from([network::WEB_NAME.to_owned()]));
 }
 
 /// The program makes its own connections, to a broker and a volunteer, and so

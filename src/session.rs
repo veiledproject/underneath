@@ -966,7 +966,8 @@ const AFTER_CONSENSUS: Duration = Duration::from_secs(90);
 /// like any other: reported as the exposure of its zone, the first time
 /// for each address, and refused if the session refuses that zone.
 struct OwnRelays {
-    setup: Option<RelaySetup>,
+    setup: Option<RelaySetup<crate::net::TcpSocket>>,
+    udp_setup: Option<RelaySetup<crate::bridge::RelayUdpSocket>>,
     gate: crate::gate::Gate,
     observer: Option<Observer>,
     /// The private addresses already reported to the observer.
@@ -1084,9 +1085,7 @@ impl OnlyBridges {
             at: bridges
                 .iter()
                 .filter(|bridge| !by_program(bridge))
-                .map(|bridge| {
-                    crate::arti::address_for_placeholder(bridge).unwrap_or_else(|| bridge.addr())
-                })
+                .flat_map(crate::arti::addresses_of)
                 .collect(),
             found: Mutex::default(),
             by_program: bridges.iter().any(by_program),
@@ -1175,6 +1174,7 @@ impl OwnRelays {
             // tasks. If it panics, that connection fails and the task
             // carries on, as `RelaySetup::call` sees to.
             setup: config.relay_setup.clone(),
+            udp_setup: config.relay_udp_setup.clone(),
             gate: config.gate.clone(),
             observer: config.observer.clone(),
             told: Mutex::default(),
@@ -1267,6 +1267,17 @@ impl ConnectRelay for OwnRelays {
         })
     }
 
+    fn datagrams(&self, server: std::net::SocketAddr) -> crate::direct::RelayOpening<'_> {
+        Box::pin(async move {
+            self.admit(server)?;
+            self.went.begun.fetch_add(1, Ordering::Relaxed);
+            let opened = crate::direct::relay_datagrams(server, self.udp_setup.as_ref())
+                .inspect_err(|error| self.went.note::<()>(&Err(error.kind().into())))?;
+            let went = Arc::clone(&self.went);
+            Ok(opened.once_answered(move || went.note(&Ok(()))))
+        })
+    }
+
     fn is_a_program(&self, relay: std::net::SocketAddr) -> bool {
         let only = self.only.as_ref();
         only.is_some_and(|only| only.is_a_program(relay))
@@ -1319,8 +1330,8 @@ impl Session {
     /// made to, a bridge that names a transport that is neither built in nor
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
     /// line lacks what a transport built in needs or gives it more than 510
-    /// bytes of parameters, a webtunnel or meek bridge with a placeholder for
-    /// its address and a server that is not on the Internet
+    /// bytes of parameters, a webtunnel, meek or dnstt bridge with a placeholder for
+    /// its address and a server or resolver that is not on the Internet
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), one whose
     /// server would be looked up by a session that refuses it
     /// ([`Lookup::refused`](crate::bridge::Lookup::refused)), or
@@ -1722,13 +1733,14 @@ impl Session {
     /// check a line before it uses it. It is reached as the session would
     /// reach it: the gate admits or refuses it, a connection of the crate's
     /// is set up by
-    /// [`Config::on_relay_socket`](crate::Config::on_relay_socket), and a
+    /// [`Config::on_relay_socket`](crate::Config::on_relay_socket) or
+    /// [`Config::on_relay_udp_socket`](crate::Config::on_relay_udp_socket), and a
     /// transport that is not built in needs its
     /// [`Transport`](crate::bridge::Transport) in the configuration. The Tor
     /// client is not started, and one that runs is not affected.
     ///
-    /// The name of a webtunnel or meek bridge's server is looked up if its
-    /// line has a placeholder for the address, as
+    /// The name of a webtunnel or meek bridge's server, or of a dnstt bridge's
+    /// resolver, is looked up if the line has a placeholder for the address, as
     /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) says.
     ///
     /// The bridge, and whoever watches this machine's network, sees the
@@ -5619,6 +5631,76 @@ mod tests {
             only.found(&[std::net::SocketAddr::from(([192, 0, 2, 1], port))]);
         }
         assert!(crate::locked(&only.found).len() <= MOST_FOUND);
+    }
+
+    /// A dnstt bridge is reached at the resolvers of its line, by datagrams on
+    /// a socket the application sets up, in a strict session too.
+    #[cfg(feature = "dnstt")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dnstt_bridge_is_reached_at_its_resolvers_alone() {
+        let line = |at: &str, ways: &str| -> crate::bridge::Bridge {
+            let who = "0123456789ABCDEF0123456789ABCDEF01234567";
+            format!(
+                "dnstt {at} {who} {ways} pubkey={:064x} domain=t.example.com",
+                9
+            )
+            .parse()
+            .unwrap()
+        };
+        let config = |bridge| {
+            Config::new("underneath-test-resolvers")
+                .keep(crate::Keep::Nothing)
+                .strict()
+                .bridge(bridge)
+        };
+        let bridge = line(
+            "192.0.2.4:80",
+            "udp=198.51.100.7 doh=https://dns.example.com/dns-query dot=198.51.100.8",
+        );
+        let set_up = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&set_up);
+        let config_of = config(bridge).on_relay_udp_socket(move |socket, relay| {
+            crate::locked(&seen).push(relay.addr());
+            socket.bind_to_interface(None).or_else(|error| {
+                let unsupported = error.kind() == std::io::ErrorKind::Unsupported;
+                if unsupported { Ok(()) } else { Err(error) }
+            })?;
+            Err(std::io::Error::other("the tests reach no resolver"))
+        });
+        config_of.check().unwrap();
+        let relays = relays_by(Way::Bridges, &config_of);
+        let admitted = |at: &str| relays.admit(at.parse().unwrap()).is_ok();
+        assert!(admitted("198.51.100.7:53") && admitted("198.51.100.8:853"));
+        assert!(!admitted("192.0.2.4:80") && !admitted("198.51.100.7:853"));
+        assert!(
+            relays
+                .datagrams("198.51.100.9:53".parse().unwrap())
+                .await
+                .is_err()
+        );
+        let resolver = "198.51.100.7:53".parse().unwrap();
+        assert!(relays.datagrams(resolver).await.is_err());
+        assert_eq!(*crate::locked(&set_up), [resolver]);
+        // A name of the local network is no resolver's, and an address there
+        // is the application's to give, which a strict session refuses.
+        for ways in ["udp=192.168.1.1", "dot=router", "udp=198.51.100.7,10.0.0.1"] {
+            let error = config(line("192.0.2.4:80", ways)).check().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidConfig, "{ways}");
+        }
+        let own = line("192.168.1.1:53", "udp=192.168.1.1");
+        assert!(config(own.clone()).check().is_err());
+        assert!(Config::new("underneath-test").bridge(own).check().is_ok());
+        // Without lookups, a line that names a resolver is of no use.
+        let refused = crate::bridge::Lookup::refused();
+        let named = line("192.0.2.4:80", "udp=198.51.100.7 dot=dns.example.com");
+        assert!(
+            config(named)
+                .bridge_lookup(refused.clone())
+                .check()
+                .is_err()
+        );
+        let plain = line("192.0.2.4:80", "udp=198.51.100.7");
+        assert!(config(plain).bridge_lookup(refused).check().is_ok());
     }
 
     /// Relays at IPv6 addresses fail at once on a machine without IPv6,

@@ -138,7 +138,7 @@
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
 //!   connects to its relays or bridges directly. The names of a webtunnel or
-//!   meek bridge's own server, and of the service that gives bridges, are
+//!   meek bridge's own server, of a dnstt bridge's resolver, and of the service that gives bridges, are
 //!   looked up with the system's resolver, or as [`Config::bridge_lookup`]
 //!   says. The Tor Project is asked for bridges by a session that is told to
 //!   use whatever way works ([`Reach::automatic`]), when no other does, and
@@ -248,7 +248,7 @@
 //!
 //! On a network that blocks Tor, the session reaches it through bridges.
 //! A bridge that names a transport is reached in a form a censor does not
-//! recognize. obfs4, webtunnel and meek are built in, each with the feature of
+//! recognize. obfs4, webtunnel, meek and dnstt are built in, each with the feature of
 //! its name, which is on by default. For any other, the application gives a
 //! program, as a [`Transport`](bridge::Transport):
 //!
@@ -354,7 +354,7 @@
 //!   #[underneath::main]
 //!   fn main() {}
 //!   ```
-//! - `obfs4`, `webtunnel` and `meek`, on by default: the transport of that
+//! - `obfs4`, `webtunnel`, `meek` and `dnstt`, on by default: the transport of that
 //!   name built in, for bridges whose line names it. Without it, they need a
 //!   program.
 //! - `fetch-bridges`, on by default: `Session::fetch_bridges`, which returns

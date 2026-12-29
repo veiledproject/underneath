@@ -16,6 +16,21 @@ follows Underneath's pin, as the guide's Building section says.
 
 ## [Unreleased]
 
+### Added
+
+- The dnstt transport is built in, behind the feature `dnstt`, which is on by
+  default. It carries Tor in questions to a DNS resolver, for a network that
+  lets nothing else out, and takes the lines that begin with `dnstt`. The
+  resolver is asked over HTTPS (`doh`), over TLS (`dot`) or over UDP (`udp`), and
+  a line can name up to eight, which stand in for each other while the
+  connection goes on. It works in strict and sandboxed sessions, and no program
+  is needed. The guide's Bridges section describes the line, and what each way
+  shows to the network.
+- `Config::on_relay_udp_socket` sets up the UDP sockets by which such a bridge is
+  reached, as `Config::on_relay_socket` does Tor's TCP connections. It is given a
+  `bridge::RelayUdpSocket`. An application that keeps Tor's connections to one
+  network interface needs both.
+
 ## [0.2.9] - 2026-12-29
 
 ### Fixed

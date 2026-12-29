@@ -258,9 +258,10 @@ async fn a_bridge_that_does_not_know_the_client_refuses_it() {
 /// Makes the handshake over `stream`, the one connection there is, and
 /// returns why it failed.
 async fn refused(client: crate::Client, stream: tokio::io::DuplexStream) -> Error {
-    let stream = Mutex::new(Some(stream));
-    let connect = move || std::future::ready(Ok(stream.lock().unwrap().take().unwrap()));
-    client.carry(connect).await.unwrap_err()
+    client
+        .carry(crate::Once(Mutex::new(Some(stream))))
+        .await
+        .unwrap_err()
 }
 
 /// A bridge that answers with nothing is waited for no longer than the

@@ -431,6 +431,16 @@ const OPAQUE: &[(&str, &str, &str)] = &[
         "an iterator over the transport's own strings",
     ),
     (
+        "crates/underneath-transports/src/lib.rs",
+        "stream",
+        "the future of a connection that whoever uses the trait makes",
+    ),
+    (
+        "crates/underneath-transports/src/lib.rs",
+        "datagrams",
+        "the same, of a socket for datagrams",
+    ),
+    (
         "src/error.rs",
         "source",
         "the `std::io::Error` the crate's error holds, which the crate made",

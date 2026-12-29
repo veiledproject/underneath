@@ -32,6 +32,15 @@ obfs4 = [
 webtunnel = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 # The meek transport.
 meek = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+# The dnstt transport.
+dnstt = [
+    "dep:aws-lc-rs",
+    "dep:blake2",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+    "dep:zeroize",
+]
 # A request to a web service, by which bridges are asked for.
 fetch-bridges = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 
@@ -42,11 +51,13 @@ tokio = { version = "1.55", default-features = false, features = ["io-util", "ti
 # frames nor SipHash, which masks their lengths, and no arithmetic on the
 # points and field of Curve25519, which encoding a public key takes.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"], optional = true }
+# The hash of dnstt's handshake, which aws-lc-rs has in its longer form alone.
+blake2 = { version = "0.11", default-features = false, optional = true }
 bytes = { version = "1", optional = true }
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
 fiat-crypto = { version = "0.3", default-features = false, optional = true }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
-# TLS for webtunnel, meek and the request for bridges, with the provider and the versions Underneath builds
+# TLS for webtunnel, meek, dnstt and the request for bridges, with the provider and the versions Underneath builds
 # anyway, and the authorities of the web, compiled in because the crate
 # reads no file.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
@@ -58,9 +69,12 @@ webpki-roots = { version = "1", optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
+# A resolver over HTTP/2 for the tests, from another hand than the client.
+h2 = "0.4"
+http = "1"
 # The certificates of the tests' web server.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-tokio = { version = "1.55", features = ["io-util", "macros", "rt", "test-util", "time"] }
+tokio = { version = "1.55", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -4,7 +4,7 @@
 //! A bridge is a relay that is not listed in the Tor network's directory,
 //! through which a client reaches the network where the listed relays are
 //! blocked. A pluggable transport carries connections to bridges in a form a
-//! censor does not recognize. obfs4, webtunnel and meek are built in, each
+//! censor does not recognize. obfs4, webtunnel, meek and dnstt are built in, each
 //! with the feature of its name, which is on by default; any other is a program,
 //! given as a [`Transport`]. A session given bridges with
 //! [`Config::bridge`](crate::Config::bridge) or
@@ -13,12 +13,15 @@
 //! bridge before it is used, and `Session::fetch_bridges` returns some that
 //! the Tor Project gives. A [`Relay`] is what
 //! [`Config::on_relay_socket`](crate::Config::on_relay_socket) is told of
-//! each connection to a relay.
+//! each connection to a relay, and
+//! [`Config::on_relay_udp_socket`](crate::Config::on_relay_udp_socket) of each
+//! [`RelayUdpSocket`].
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+pub use crate::direct::RelayUdpSocket;
 #[cfg(feature = "fetch-bridges")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch-bridges")))]
 pub use crate::fetch::{NotFetched, Request};
@@ -38,9 +41,9 @@ pub use crate::lookup::Lookup;
 /// learns it can have the bridge blocked. The `Debug` form shows only that
 /// this is a bridge and which transport it names, and there is no
 /// `Display` form. [`Bridge::line`] reveals the line, for an application
-/// that writes it back to where it keeps it. The TLS library that webtunnel
-/// and meek use logs the name of the bridge's web server, as the guide's
-/// Limitations say.
+/// that writes it back to where it keeps it. The TLS library that webtunnel,
+/// meek and dnstt use logs the name of the server it connects to, as the
+/// guide's Limitations say.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Bridge {
     addr: SocketAddr,
@@ -52,7 +55,7 @@ pub struct Bridge {
 impl Bridge {
     /// Returns the address in the bridge's line: where Tor's connection goes
     /// or, with a transport that is a program, where most programs connect.
-    /// That of a webtunnel or meek bridge can be a placeholder, as
+    /// That of a webtunnel, meek or dnstt bridge can be a placeholder, as
     /// [`Bridge::with_addr`] says.
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -80,7 +83,9 @@ impl Bridge {
     /// A webtunnel bridge line names its web server in `url=`, and is given
     /// out with a placeholder in `2001:db8::/32` for the address. A meek
     /// line names the website in front of its server in `front=`, and its
-    /// placeholder is in `192.0.2.0/24` or `2001:db8::/32`. The transport
+    /// placeholder is in `192.0.2.0/24` or `2001:db8::/32`, as is that of a
+    /// dnstt line, which names DNS resolvers. The address of a dnstt bridge
+    /// is that of the first resolver in its line. The transport
     /// built in then has the name looked up outside Tor, since that is how
     /// Tor is reached. The system's resolver sends that question by its own
     /// ways, which
@@ -162,8 +167,8 @@ impl std::fmt::Debug for Bridge {
 #[non_exhaustive]
 pub enum Stage {
     /// The connection to the bridge: its address does not answer, or
-    /// refuses, the name of a webtunnel or meek bridge's server has no public
-    /// address, or this machine has no network.
+    /// refuses, the name of a webtunnel or meek bridge's server or of a dnstt
+    /// bridge's resolver has no public address, or this machine has no network.
     Connection,
     /// The handshake of the bridge's pluggable transport: what is at the
     /// address does not speak it, the line's parameters are not the
@@ -230,7 +235,7 @@ impl From<BridgeError> for std::io::Error {
 /// A pluggable transport: a program the Tor client starts to carry the
 /// connections to bridges that name one of its transports.
 ///
-/// A bridge of a transport built in, which are obfs4, webtunnel and meek,
+/// A bridge of a transport built in, which are obfs4, webtunnel, meek and dnstt,
 /// needs no program. One given for it all the same is used in place of the one
 /// built in. The guide's section on bridges lists each transport, and what a
 /// program does not have that one built in does.
@@ -462,7 +467,8 @@ impl Relay {
 
     /// Returns the address connected to: a relay's from the Tor network's
     /// directory, a bridge's, or that of the service that gives bridges. A
-    /// webtunnel or meek bridge's and the service's can come from a lookup.
+    /// webtunnel or meek bridge's and the service's can come from a lookup, and
+    /// a dnstt bridge's is that of the resolver asked.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }

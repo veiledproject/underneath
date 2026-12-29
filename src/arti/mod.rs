@@ -2007,41 +2007,51 @@ pub(crate) fn check_built_in(bridge: &crate::bridge::Bridge) -> Option<Result<bo
         Ok(client) => client,
         Err(mistake) => return Some(Err(mistake.to_string())),
     };
-    // The server is then looked for by the host the line names. A name that
+    // The servers are then looked for by the hosts the line names. A name that
     // is no public one would be asked of the local network for nothing, and
     // an address there is the application's to give, through the gate.
-    if !client.is_placeholder(bridge.addr().ip()) {
-        return Some(Ok(false));
-    }
-    let Some((host, _)) = client.server() else {
-        return Some(Ok(false));
-    };
-    if !is_public_host(host) {
-        return Some(Err(
+    let placeholder = client.is_placeholder(bridge.addr().ip());
+    let servers = client.servers();
+    let mut named = servers
+        .iter()
+        // The address of the line is that of the first.
+        .skip(usize::from(!placeholder))
+        .map(|server| server.host);
+    if !named.clone().all(is_public_host) {
+        return Some(Err(if placeholder {
             "the server that a bridge line names is not on the Internet: give its address with \
              Bridge::with_addr"
-                .to_owned(),
-        ));
+        } else {
+            "a server that a bridge line names beside the first is not on the Internet"
+        }
+        .to_owned()));
     }
-    Some(Ok(host.parse::<IpAddr>().is_err()))
+    Some(Ok(named.any(|host| host.parse::<IpAddr>().is_err())))
 }
 
-/// Returns the address that `bridge` is connected to in place of a
-/// placeholder in its line, if the line gives the server's address and not
-/// its name.
-pub(crate) fn address_for_placeholder(bridge: &crate::bridge::Bridge) -> Option<SocketAddr> {
+/// Returns the addresses that `bridge` is connected to at: that of its line,
+/// and those the line gives its servers, in place of a placeholder or beside
+/// it. A server that the line names is not among them.
+pub(crate) fn addresses_of(bridge: &crate::bridge::Bridge) -> Vec<SocketAddr> {
     use arti_client::config::{ChannelMethod, HasChanMethod as _};
-    let transport = underneath_transports::Transport::named(bridge.transport()?)?;
-    let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
-    let ChannelMethod::Pluggable(target) = read.chan_method() else {
-        return None;
+    let client = || {
+        let transport = underneath_transports::Transport::named(bridge.transport()?)?;
+        let read: tor_guardmgr::bridge::BridgeConfig = bridge.line().parse().ok()?;
+        let ChannelMethod::Pluggable(target) = read.chan_method() else {
+            return None;
+        };
+        transport.client(target.settings()).ok()
     };
-    let client = transport.client(target.settings()).ok()?;
-    let (host, port) = client.server()?;
-    let address = host.parse::<IpAddr>().ok()?;
-    client
-        .is_placeholder(bridge.addr().ip())
-        .then(|| SocketAddr::new(address, port))
+    let Some(client) = client() else {
+        return vec![bridge.addr()];
+    };
+    built_in::places(&client, bridge.addr())
+        .into_iter()
+        .filter_map(|place| match place {
+            built_in::Place::At(address) => Some(address),
+            built_in::Place::Named(..) => None,
+        })
+        .collect()
 }
 
 /// Returns whether `bridge` goes by the meek built in and, if it does,
@@ -2075,7 +2085,7 @@ pub(crate) async fn through(
         bridge.addr(),
         connect,
         Default::default(),
-        Arc::default(),
+        built_in::Reached::default(),
     )
     .await
 }

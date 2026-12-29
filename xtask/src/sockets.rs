@@ -444,6 +444,17 @@ const CALLING: &[Calling] = &[
         why: "the same, for meek",
     },
     Calling {
+        file: "crates/underneath-transports/src/dnstt/ways.rs",
+        calls: &[(".connect", 1)],
+        why: "the same, for a resolver that dnstt asks",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/dnstt/tests.rs",
+        calls: &[(".accept", 1), (".poll_recv", 1), (".recv", 3)],
+        why: "the tests' own resolver, from `site.rs`, and channels of tokio's in place of \
+              datagrams",
+    },
+    Calling {
         file: "crates/underneath-transports/src/https.rs",
         calls: &[(".connect", 1), (".accept", 0)],
         why: "the same, for the request to the service that gives bridges; in its tests, the \

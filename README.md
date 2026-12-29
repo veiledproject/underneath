@@ -141,7 +141,7 @@ server could without Tor; use TLS for anything that should stay private.
   replaced while the address runs, and defences against floods of
   clients, including proof of work behind a feature.
 - **Bridges and pluggable transports**, for networks that block Tor:
-  obfs4, webtunnel and meek are built in, and others, such as snowflake, run
+  obfs4, webtunnel, meek and dnstt are built in, and others, such as snowflake, run
   as programs. A session uses the bridges it is given alone, or goes by
   whatever way works, and can ask the Tor Project for bridges when nothing
   else does. A bridge can be tried before it is used. The guide lists

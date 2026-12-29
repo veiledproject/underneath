@@ -38,7 +38,7 @@ exceptions = [
     { crate = "hashx", allow = ["LGPL-3.0-only"] },
     { crate = "dynasm", allow = ["MPL-2.0"] },
     { crate = "dynasmrt", allow = ["MPL-2.0"] },
-    # With the features `webtunnel`, `meek` and `fetch-bridges`, and in the
+    # With the features `webtunnel`, `meek`, `dnstt` and `fetch-bridges`, and in the
     # `fetch_https` example.
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]

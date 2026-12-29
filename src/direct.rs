@@ -54,6 +54,13 @@ pub(crate) trait ConnectRelay: Send + Sync + 'static {
     /// [`ConnectRelay::find_server`] returned.
     fn connect(&self, relay: SocketAddr) -> RelayConnecting<'_>;
 
+    /// Opens a socket for datagrams to and from `server` alone, which a bridge
+    /// is reached by: an address as [`ConnectRelay::connect`] takes it.
+    fn datagrams(&self, server: SocketAddr) -> RelayOpening<'_> {
+        let _ = server;
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
+
     /// Returns whether `relay` is where a transport's program listens on this
     /// machine.
     fn is_a_program(&self, relay: SocketAddr) -> bool {
@@ -69,6 +76,10 @@ pub(crate) trait ConnectRelay: Send + Sync + 'static {
         Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
     }
 }
+
+/// A socket for datagrams by which a bridge is reached, being opened.
+pub(crate) type RelayOpening<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<RelayDatagrams>> + Send + 'a>>;
 
 /// The addresses of a bridge's server, being looked up.
 pub(crate) type Finding<'a> =
@@ -246,7 +257,7 @@ pub(crate) async fn first(
 /// the application's `setup`, if it gave one.
 pub(crate) async fn relay(
     relay: SocketAddr,
-    setup: Option<&crate::config::RelaySetup>,
+    setup: Option<&crate::config::RelaySetup<crate::net::TcpSocket>>,
 ) -> std::io::Result<TcpStream> {
     // Never a Multipath TCP socket: the application's setup is lent this
     // socket and cannot substitute another, so a connection to a relay has
@@ -264,6 +275,198 @@ pub(crate) async fn relay(
     )]
     let connecting = socket.connect(relay);
     crate::runtime::on_own(connecting).await?
+}
+
+/// A UDP socket by which a bridge is about to be reached, for the application
+/// to set up with
+/// [`Config::on_relay_udp_socket`](crate::Config::on_relay_udp_socket).
+///
+/// Nothing can be sent or received on it here. The system's own handle of it is
+/// given for options that have no method, such as Android's
+/// `VpnService.protect`; connect or send nothing by it.
+#[derive(Debug)]
+pub struct RelayUdpSocket {
+    socket: socket2::Socket,
+    v6: bool,
+}
+
+impl RelayUdpSocket {
+    /// Binds the socket to `address`, one of this machine's, whichever network
+    /// it is on.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from the system, as for an address that is not this
+    /// machine's.
+    pub fn bind(&self, address: SocketAddr) -> std::io::Result<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the address the application gives a socket to a bridge's server"
+        )]
+        let bound = self.socket.bind(&address.into());
+        bound
+    }
+
+    /// Binds the socket to the network interface of index `interface`, or to
+    /// none, as [`local::bind_to_interface`](crate::local::bind_to_interface)
+    /// does for a TCP socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::ErrorKind::Unsupported` on a system that has no such
+    /// option, such as Windows, and otherwise any error from the system. The
+    /// socket is never left unbound in place of an error.
+    pub fn bind_to_interface(
+        &self,
+        interface: Option<std::num::NonZeroU32>,
+    ) -> std::io::Result<()> {
+        #[cfg(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        return bind_to_interface(&self.socket, self.v6, interface);
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
+        {
+            let _ = (self.v6, interface);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "binding a socket to an interface by its index is not supported on this system",
+            ))
+        }
+    }
+
+    /// Marks the packets of the socket with `mark` (`SO_MARK`), as
+    /// [`local::set_mark`](crate::local::set_mark) does for a TCP socket. Linux
+    /// and Android only.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from the system, such as
+    /// `io::ErrorKind::PermissionDenied` without the capability.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg_attr(docsrs, doc(cfg(any(target_os = "android", target_os = "linux"))))]
+    pub fn set_mark(&self, mark: u32) -> std::io::Result<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the mark the application gives a socket to a bridge's server"
+        )]
+        let marked = self.socket.set_mark(mark);
+        marked
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for RelayUdpSocket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for RelayUdpSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for RelayUdpSocket {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        self.socket.as_socket()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsRawSocket for RelayUdpSocket {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.socket.as_raw_socket()
+    }
+}
+
+/// A socket for datagrams to one server, by which a bridge is reached.
+pub(crate) struct RelayDatagrams {
+    socket: UdpSocket,
+    /// Told once, when the server first answers. That the socket was opened
+    /// says nothing of the server.
+    answers: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RelayDatagrams {
+    /// Has `answers` called once the server first answers.
+    pub(crate) fn once_answered(mut self, answers: impl FnOnce() + Send + 'static) -> Self {
+        self.answers.push(Box::new(answers));
+        self
+    }
+}
+
+impl underneath_transports::Datagrams for RelayDatagrams {
+    fn poll_send(&mut self, cx: &mut Context<'_>, datagram: &[u8]) -> Poll<std::io::Result<()>> {
+        self.socket.poll_send(cx, datagram).map_ok(|_| ())
+    }
+
+    fn poll_receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "from the one server the socket is connected to"
+        )]
+        let received = std::task::ready!(self.socket.poll_recv(cx, buffer));
+        if received.is_ok() {
+            for answers in self.answers.drain(..) {
+                answers();
+            }
+        }
+        Poll::Ready(received)
+    }
+}
+
+/// Opens a socket for datagrams to and from `server` alone, set up by the
+/// application's `setup`, if it gave one.
+pub(crate) fn relay_datagrams(
+    server: SocketAddr,
+    setup: Option<&crate::config::RelaySetup<RelayUdpSocket>>,
+) -> std::io::Result<RelayDatagrams> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a socket that reaches nothing until this module connects it"
+    )]
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(server),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let socket = RelayUdpSocket {
+        socket,
+        v6: server.is_ipv6(),
+    };
+    if let Some(setup) = setup {
+        setup.call(&socket, &crate::bridge::Relay::new(server))?;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the way to a bridge, by the server its line names"
+    )]
+    socket.socket.connect(&server.into())?;
+    Ok(RelayDatagrams {
+        socket: registered(socket.socket.into())?,
+        answers: Vec::new(),
+    })
 }
 
 /// Sets how `socket` probes an idle connection, as `keepalive` says.
@@ -1506,7 +1709,24 @@ pub(crate) fn tcp_bind_to_interface(
     interface: Option<std::num::NonZeroU32>,
 ) -> std::io::Result<()> {
     let v6 = socket.local_addr()?.is_ipv6();
-    let socket = socket2::SockRef::from(socket);
+    bind_to_interface(&socket2::SockRef::from(socket), v6, interface)
+}
+
+/// Does as [`tcp_bind_to_interface`] for any socket, of IPv6 if `v6` says so.
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos",
+))]
+fn bind_to_interface(
+    socket: &socket2::Socket,
+    v6: bool,
+    interface: Option<std::num::NonZeroU32>,
+) -> std::io::Result<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "the interface the application names for its own socket, or a relay's"

@@ -10,16 +10,17 @@ use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
-use underneath_transports::{Client, Stream, Transport};
+use underneath_transports::{Client, Connect, Stream, Transport};
 
 use super::entries::Entries;
 use super::silence::Link;
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
-use crate::direct::ConnectRelay;
+use crate::direct::{ConnectRelay, RelayDatagrams};
 use crate::metrics::RoundTrip;
 
 /// Returns the address Arti is given for `transport`.
@@ -63,8 +64,8 @@ pub(super) struct Carried {
 /// it only lets the connection be shared between threads, as Arti asks.
 struct Connecting {
     future: Mutex<Pin<Box<dyn Future<Output = std::io::Result<Stream>> + Send>>>,
-    /// The address it connects to, once that is known.
-    at: Arc<OnceLock<SocketAddr>>,
+    /// The address it last connected to, once there is one.
+    at: Reached,
 }
 
 /// What comes next, in the order it comes.
@@ -171,8 +172,8 @@ impl Carried {
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
                 let watched = (self.entries.clone(), self.round_trip.clone());
-                let at = Arc::new(OnceLock::new());
-                let reached = Arc::clone(&at);
+                let at = Reached::default();
+                let reached = at.clone();
                 self.stage = Stage::Connecting(Connecting {
                     future: Mutex::new(Box::pin(reach(client, bridge, connect, watched, reached))),
                     at,
@@ -187,8 +188,8 @@ impl Carried {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_mut()
                 .poll(cx);
-            if let Some(at) = connecting.at.get() {
-                reaching(*at);
+            if let Some(at) = *crate::locked(&connecting.at.0) {
+                reaching(at);
             }
             let mut reached = ready!(polled);
             // The future is done, so a read after a failure must not find it.
@@ -249,67 +250,159 @@ impl Carried {
     }
 }
 
+/// The address a bridge was last connected to at. Datagrams connect to nothing,
+/// so an address they go to is not among them.
+#[derive(Clone, Default)]
+pub(super) struct Reached(Arc<Mutex<Option<SocketAddr>>>);
+
 /// Connects to `bridge`, the address of the line `client` is made of, or to
-/// the server the line names, and returns the stream the transport carries.
-/// The address connected to is noted in `reached`, and connected to again
-/// where the transport takes more than one connection.
+/// the servers the line names, and returns the stream the transport carries.
+/// The address connected to is noted in `reached`.
 pub(super) async fn reach(
     client: Client,
     bridge: SocketAddr,
     connect: Arc<dyn ConnectRelay>,
     (entries, round_trip): (Entries, RoundTrip),
-    reached: Arc<OnceLock<SocketAddr>>,
+    reached: Reached,
 ) -> std::io::Result<Stream> {
-    let server = to_look_up(bridge, &client);
-    let connected = move || {
-        let (server, connect, reached) =
-            (server.clone(), Arc::clone(&connect), Arc::clone(&reached));
-        let (entries, round_trip) = (entries.clone(), round_trip.clone());
-        async move {
-            let (stream, at) = match (reached.get(), server) {
-                (None, Some((host, port))) => {
-                    let addresses = addresses(&*connect, &host, port).await?;
-                    let stream = crate::direct::first(&*connect, &addresses, &reached).await?;
-                    // The one of them that answered.
-                    let at = reached
-                        .get()
-                        .copied()
-                        .map_or_else(|| stream.peer_addr(), Ok)?;
-                    (stream, at)
-                }
-                (known, _) => {
-                    let at = known.copied().unwrap_or(bridge);
-                    let _ = reached.set(at);
-                    entries.check(at)?;
-                    (connect.connect(at).await?, at)
-                }
-            };
-            entries.knows(at);
-            Ok(Link::new(stream, at, entries, connect, round_trip))
-        }
+    let servers = places(&client, bridge)
+        .into_iter()
+        .map(Server::new)
+        .collect();
+    let ways = Ways {
+        servers,
+        connect,
+        entries,
+        round_trip,
+        reached,
     };
-    client.carry(connected).await
+    client.carry(ways).await
 }
 
-/// Returns the server to look for in place of `bridge`, the address of the
-/// line, if that is a placeholder and the line names a server.
-fn to_look_up(bridge: SocketAddr, client: &Client) -> Option<(String, u16)> {
-    let (host, port) = client.server()?;
-    client
-        .is_placeholder(bridge.ip())
-        .then(|| (host.to_owned(), port))
+/// Where a server of a bridge is.
+pub(super) enum Place {
+    At(SocketAddr),
+    /// To be looked up, with its port.
+    Named(String, u16),
 }
 
-/// Returns the addresses of a bridge's server: `host` itself if it is one,
-/// and what a lookup of it finds otherwise.
-async fn addresses(
-    connect: &dyn ConnectRelay,
-    host: &str,
-    port: u16,
-) -> std::io::Result<Vec<SocketAddr>> {
-    match host.parse::<IpAddr>() {
-        Ok(address) => Ok(vec![SocketAddr::new(address, port)]),
-        Err(_) => connect.find_server(host, port).await,
+/// Returns where the servers of `client` are, in their order. The first is at
+/// `bridge`, the address of the line, unless that is a placeholder and the line
+/// names it.
+pub(super) fn places(client: &Client, bridge: SocketAddr) -> Vec<Place> {
+    let mut places: Vec<Place> = client
+        .servers()
+        .into_iter()
+        .map(|server| match server.host.parse::<IpAddr>() {
+            Ok(address) => Place::At(SocketAddr::new(address, server.port)),
+            Err(_) => Place::Named(server.host.to_owned(), server.port),
+        })
+        .collect();
+    if places.is_empty() {
+        places.push(Place::At(bridge));
+    } else if !client.is_placeholder(bridge.ip())
+        && let Some(first) = places.first_mut()
+    {
+        *first = Place::At(bridge);
+    }
+    places
+}
+
+/// One server of a bridge, and what is known of where it is.
+struct Server {
+    place: Place,
+    /// The address that took the first connection, which later ones go to.
+    at: OnceLock<SocketAddr>,
+    /// The addresses a lookup found, for datagrams.
+    found: OnceLock<Vec<SocketAddr>>,
+    /// How many sockets for datagrams were opened.
+    opened: AtomicUsize,
+}
+
+impl Server {
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            at: OnceLock::new(),
+            found: OnceLock::new(),
+            opened: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Connects a transport to the servers of one bridge.
+struct Ways {
+    servers: Vec<Server>,
+    connect: Arc<dyn ConnectRelay>,
+    entries: Entries,
+    round_trip: RoundTrip,
+    reached: Reached,
+}
+
+impl Ways {
+    fn server(&self, server: usize) -> std::io::Result<&Server> {
+        let none = || Error::from(ErrorKind::InvalidInput);
+        self.servers.get(server).ok_or_else(none)
+    }
+}
+
+impl Connect for Ways {
+    type Stream = Link;
+    type Datagrams = RelayDatagrams;
+
+    async fn stream(&self, server: usize) -> std::io::Result<Link> {
+        let server = self.server(server)?;
+        let (stream, at) = match (server.at.get(), &server.place) {
+            (Some(at), _) | (None, Place::At(at)) => {
+                *crate::locked(&self.reached.0) = Some(*at);
+                self.entries.check(*at)?;
+                (self.connect.connect(*at).await?, *at)
+            }
+            (None, Place::Named(host, port)) => {
+                let addresses = self.connect.find_server(host, *port).await?;
+                let stream = crate::direct::first(&*self.connect, &addresses, &server.at).await?;
+                // The one of them that answered.
+                let at = server
+                    .at
+                    .get()
+                    .copied()
+                    .map_or_else(|| stream.peer_addr(), Ok)?;
+                *crate::locked(&self.reached.0) = Some(at);
+                (stream, at)
+            }
+        };
+        self.entries.knows(at);
+        Ok(Link::new(
+            stream,
+            at,
+            self.entries.clone(),
+            Arc::clone(&self.connect),
+            self.round_trip.clone(),
+        ))
+    }
+
+    async fn datagrams(&self, server: usize) -> std::io::Result<RelayDatagrams> {
+        let server = self.server(server)?;
+        let addresses = match (&server.place, server.found.get()) {
+            (Place::At(at), _) => vec![*at],
+            (Place::Named(..), Some(found)) => found.clone(),
+            (Place::Named(host, port), None) => {
+                let found = self.connect.find_server(host, *port).await?;
+                server.found.get_or_init(|| found).clone()
+            }
+        };
+        // Whether one answers shows only later. A socket that is opened again
+        // takes the next.
+        let opened = server.opened.fetch_add(1, Ordering::Relaxed);
+        let first = opened.checked_rem(addresses.len()).unwrap_or(0);
+        let mut failure = ErrorKind::NotFound.into();
+        for at in addresses.iter().cycle().skip(first).take(addresses.len()) {
+            match self.connect.datagrams(*at).await {
+                Ok(socket) => return Ok(socket),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
     }
 }
 
@@ -517,8 +610,84 @@ mod tests {
                 connected.iter().map(|each| each.parse().unwrap()).collect();
             assert_eq!(*crate::locked(&asked.connected), connected, "{url}");
             // An address found by a lookup is told once it has answered.
-            assert_eq!(told, at.is_ipv4().then_some(at), "{url}");
+            let known = name.is_none().then(|| connected[0]);
+            assert_eq!(told, known, "{url}");
         }
+    }
+
+    /// A line's resolvers are asked where they are, by datagrams or a
+    /// connection, and another of a resolver's addresses each time.
+    #[cfg(feature = "dnstt")]
+    #[tokio::test]
+    async fn each_resolver_of_a_line_is_asked_where_it_is() {
+        #[derive(Default)]
+        struct Asked(Mutex<Vec<String>>);
+        impl ConnectRelay for Asked {
+            fn connect(&self, relay: SocketAddr) -> crate::direct::RelayConnecting<'_> {
+                crate::locked(&self.0).push(format!("connect {relay}"));
+                Box::pin(async { Err(ErrorKind::ConnectionRefused.into()) })
+            }
+            fn datagrams(&self, server: SocketAddr) -> crate::direct::RelayOpening<'_> {
+                crate::locked(&self.0).push(format!("datagrams {server}"));
+                Box::pin(async { Err(ErrorKind::ConnectionRefused.into()) })
+            }
+            fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
+                crate::locked(&self.0).push(format!("find {server}"));
+                let found = move |last| SocketAddr::from(([192, 0, 2, last], port));
+                Box::pin(async move { Ok(vec![found(1), found(2)]) })
+            }
+        }
+        let key = format!("{:064x}", 9);
+        let line = [
+            ("doh", "https://dns.example.com/dns-query"),
+            ("udp", "198.51.100.9,dns.example.net:5353"),
+            ("pubkey", key.as_str()),
+            ("domain", "t.example.com"),
+        ];
+        let ways = |bridge: &str| {
+            let client = Transport::Dnstt.client(line).unwrap();
+            let servers = places(&client, bridge.parse().unwrap());
+            Ways {
+                servers: servers.into_iter().map(Server::new).collect(),
+                connect: Arc::new(Asked::default()),
+                entries: Entries::default(),
+                round_trip: RoundTrip::default(),
+                reached: Reached::default(),
+            }
+        };
+        let at = |ways: &Ways, server: usize| match &ways.servers[server].place {
+            Place::At(address) => address.to_string(),
+            Place::Named(host, port) => format!("{host}:{port}"),
+        };
+        let given = ways("192.0.2.4:80");
+        assert_eq!(given.servers.len(), 3);
+        assert_eq!(at(&given, 0), "dns.example.com:443");
+        assert_eq!(at(&given, 1), "198.51.100.9:53");
+        assert_eq!(at(&given, 2), "dns.example.net:5353");
+        // An address that is no placeholder is the first one's.
+        assert_eq!(at(&ways("198.51.100.1:443"), 0), "198.51.100.1:443");
+        let asked = Arc::new(Asked::default());
+        let ways = Ways {
+            connect: Arc::clone(&asked) as Arc<dyn ConnectRelay>,
+            ..given
+        };
+        assert!(ways.stream(0).await.is_err() && ways.datagrams(1).await.is_err());
+        assert!(ways.datagrams(2).await.is_err() && ways.datagrams(2).await.is_err());
+        assert!(ways.stream(3).await.is_err());
+        assert_eq!(
+            *crate::locked(&asked.0),
+            [
+                "find dns.example.com",
+                "connect 192.0.2.1:443",
+                "connect 192.0.2.2:443",
+                "datagrams 198.51.100.9:53",
+                "find dns.example.net",
+                "datagrams 192.0.2.1:5353",
+                "datagrams 192.0.2.2:5353",
+                "datagrams 192.0.2.2:5353",
+                "datagrams 192.0.2.1:5353",
+            ]
+        );
     }
 
     /// The addresses given to Arti are of no server, since none has port 0,

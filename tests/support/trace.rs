@@ -471,9 +471,10 @@ pub(crate) struct Allowed<'a> {
     pub(crate) connections: &'a [SocketAddr],
     /// Private addresses it sends datagrams to and receives them on.
     pub(crate) datagrams: &'a [SocketAddr],
-    /// The resolver the system asks for the name of a bridge's own server.
-    /// The names it is asked for are checked by whoever runs it.
-    pub(crate) resolver: Option<SocketAddr>,
+    /// The resolvers it asks: that of the system, for the name of a bridge's
+    /// own server, and one that a bridge is reached through. What they are
+    /// asked is checked by whoever runs them.
+    pub(crate) resolvers: &'a [SocketAddr],
     /// The local ports it binds Tor's relay connections to, on every
     /// interface, since those connections leave this machine.
     pub(crate) relay_ports: Option<std::ops::RangeInclusive<u16>>,
@@ -523,11 +524,11 @@ pub(crate) fn leaks(
                 ));
             }
             // The system's lookup of a bridge's server: its files, and
-            // questions to the one resolver.
+            // questions to its resolver.
             Call::ConnectDatagram(address) | Call::SendTo(address)
-                if allowed.resolver == Some(*address) => {}
+                if allowed.resolvers.contains(address) => {}
             Call::Open(path)
-                if allowed.resolver.is_some()
+                if !allowed.resolvers.is_empty()
                     && (RESOLVER_FILES.contains(&path.as_str())
                         || path == "/etc/nsswitch.conf") => {}
             Call::Raw(arguments) => {
@@ -562,7 +563,7 @@ pub(crate) fn leaks(
                 ));
             }
             Call::Datagram(arguments)
-                if allowed.datagrams.is_empty() && allowed.resolver.is_none() =>
+                if allowed.datagrams.is_empty() && allowed.resolvers.is_empty() =>
             {
                 wrong.push(format!("a socket that is not TCP: {arguments}"));
             }

@@ -14,19 +14,17 @@
 use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::RootCertStore;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
-};
-use tokio::io::{BufReader, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{BufReader, DuplexStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::http::{Answer, exchange};
+use crate::driven::Carried;
+use crate::http::{Answer, exchange, is_quiet};
 use crate::web::{self, Address};
 
 #[cfg(test)]
@@ -140,12 +138,7 @@ where
     // Nothing else shows that the server is one of meek.
     let first = session.ask(&[]).await?;
     let (near, far) = tokio::io::duplex(MOST);
-    Ok(Carried {
-        near,
-        driver: Mutex::new(Some(Box::pin(session.carry(first, far)))),
-        waiting: Arc::default(),
-        failed: None,
-    })
+    Ok(Carried::new(near, session.carry(first, far)))
 }
 
 struct Session<S> {
@@ -261,129 +254,5 @@ where
                 "the server did not answer in time",
             )),
         }
-    }
-}
-
-/// Returns whether `open` is as the last answer left it: neither ended nor
-/// with anything unasked for on it.
-async fn is_quiet<S: AsyncRead + AsyncWrite + Unpin>(open: &mut BufReader<S>) -> bool {
-    tokio::time::timeout(Duration::ZERO, open.fill_buf())
-        .await
-        .is_err()
-}
-
-/// A stream carried by requests. No task of its own makes them: they are made
-/// while the stream is read, written or flushed, and end with it. A flush or
-/// shutdown does not wait for a request to be answered, so what is written in
-/// the last moment before the stream is dropped may be lost. Tor's protocol
-/// ends its connections inside, and needs nothing of it.
-pub(super) struct Carried {
-    near: DuplexStream,
-    /// What makes the requests, until it has ended. The lock is never
-    /// contended: it only lets the stream be shared between threads.
-    driver: Mutex<Option<Driver>>,
-    /// Who is woken when the requests can go on.
-    waiting: Arc<Waiting>,
-    /// Why the requests ended, until it has been told.
-    failed: Option<Error>,
-}
-
-type Driver = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-
-/// The tasks that read and write the stream, which may be two.
-#[derive(Default)]
-struct Waiting(Mutex<[Option<Waker>; 2]>);
-
-/// Which of them polls.
-#[derive(Clone, Copy)]
-enum Side {
-    Reads,
-    Writes,
-}
-
-impl Waiting {
-    fn wait(&self, side: Side, waker: &Waker) {
-        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let [reads, writes] = &mut *waiting;
-        let place = match side {
-            Side::Reads => reads,
-            Side::Writes => writes,
-        };
-        match place {
-            Some(known) => known.clone_from(waker),
-            None => *place = Some(waker.clone()),
-        }
-    }
-}
-
-impl Wake for Waiting {
-    fn wake(self: Arc<Self>) {
-        let waiting = {
-            let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut *waiting)
-        };
-        waiting.into_iter().flatten().for_each(Waker::wake);
-    }
-}
-
-impl Carried {
-    /// Has the requests go on as far as they can.
-    fn drive(&mut self, side: Side, cx: &Context<'_>) {
-        self.waiting.wait(side, cx.waker());
-        let driver = self
-            .driver
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        let waker = Waker::from(Arc::clone(&self.waiting));
-        if let Some(running) = driver
-            && let Poll::Ready(ended) = running.as_mut().poll(&mut Context::from_waker(&waker))
-        {
-            // Its end of the stream goes with it, so both sides see an end.
-            *driver = None;
-            self.failed = ended.err();
-        }
-    }
-}
-
-impl AsyncRead for Carried {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<Result<()>> {
-        self.drive(Side::Reads, cx);
-        let before = buffer.filled().len();
-        let polled = Pin::new(&mut self.near).poll_read(cx, buffer);
-        if matches!(polled, Poll::Ready(Ok(())))
-            && buffer.filled().len() == before
-            && buffer.remaining() > 0
-            && let Some(error) = self.failed.take()
-        {
-            return Poll::Ready(Err(error));
-        }
-        polled
-    }
-}
-
-impl AsyncWrite for Carried {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<Result<usize>> {
-        let written = Pin::new(&mut self.near).poll_write(cx, data);
-        self.drive(Side::Writes, cx);
-        written
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.drive(Side::Writes, cx);
-        Pin::new(&mut self.near).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let shut = Pin::new(&mut self.near).poll_shutdown(cx);
-        self.drive(Side::Writes, cx);
-        shut
     }
 }

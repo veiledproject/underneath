@@ -257,6 +257,14 @@ impl ConnectRelay for Watched {
         })
     }
 
+    fn datagrams(&self, server: SocketAddr) -> crate::direct::RelayOpening<'_> {
+        Box::pin(async move {
+            let opened = self.progress.note(self.connect.datagrams(server).await)?;
+            let progress = Arc::clone(&self.progress);
+            Ok(opened.once_answered(move || progress.pass(Stage::Connection)))
+        })
+    }
+
     fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
         Box::pin(async move {
             self.progress

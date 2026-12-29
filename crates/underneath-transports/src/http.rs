@@ -18,10 +18,16 @@ pub(crate) struct Answer {
     pub(crate) body: Vec<u8>,
     /// Whether the connection can carry another request.
     #[cfg_attr(
-        not(feature = "meek"),
+        not(any(feature = "meek", feature = "dnstt")),
         expect(dead_code, reason = "the service is asked once on a connection")
     )]
     pub(crate) stays: bool,
+    /// How many seconds the server asks to be left alone for.
+    #[cfg_attr(
+        not(any(feature = "dnstt", all(test, feature = "meek"))),
+        expect(dead_code, reason = "only a resolver is asked again and again")
+    )]
+    pub(crate) retry_after: Option<u64>,
 }
 
 /// How the end of a body is known.
@@ -48,7 +54,7 @@ where
     stream.flush().await?;
     for _ in 0..=MOST_INTERIM {
         let read = read_head(stream).await?;
-        let (status, stays, length) = parsed(&read).ok_or_else(malformed)?;
+        let (status, stays, length, retry_after) = parsed(&read).ok_or_else(malformed)?;
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
@@ -78,9 +84,19 @@ where
             status,
             body,
             stays: stays && status != 101 && length != Length::ToTheEnd,
+            retry_after,
         });
     }
     Err(malformed())
+}
+
+/// Returns whether `open` is as the last answer left it: neither ended nor
+/// with anything unasked for on it.
+#[cfg(any(feature = "meek", feature = "dnstt"))]
+pub(crate) async fn is_quiet<S: AsyncRead + AsyncWrite + Unpin>(open: &mut BufReader<S>) -> bool {
+    tokio::time::timeout(std::time::Duration::ZERO, open.fill_buf())
+        .await
+        .is_err()
 }
 
 /// Reads an answer up to the end of its headers.
@@ -104,9 +120,9 @@ async fn read_head<S: AsyncBufRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     }
 }
 
-/// Returns the status of an answer, whether its connection stays open, and
-/// the length of its body.
-fn parsed(head: &[u8]) -> Option<(u16, bool, Length)> {
+/// Returns the status of an answer, whether its connection stays open, the
+/// length of its body, and how many seconds it asks the client to wait.
+fn parsed(head: &[u8]) -> Option<(u16, bool, Length, Option<u64>)> {
     let head = std::str::from_utf8(head).ok()?;
     let mut lines = head.lines();
     let mut status = lines.next()?.splitn(3, ' ');
@@ -122,6 +138,7 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length)> {
     let code = code.parse().ok()?;
     let mut known: Option<u64> = None;
     let mut chunked = false;
+    let mut retry_after = None;
     for line in lines.take_while(|line| !line.is_empty()) {
         let (name, value) = line.split_once(':')?;
         let value = value.trim();
@@ -140,6 +157,9 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length)> {
                 return None;
             }
             chunked = true;
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            // It can be a date too, which is left out.
+            retry_after = value.parse().ok();
         } else if name.eq_ignore_ascii_case("connection") {
             stays &= !value
                 .split(',')
@@ -153,7 +173,7 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length)> {
         (false, Some(length)) => Length::Known(length),
         (false, None) => Length::ToTheEnd,
     };
-    Some((code, stays, length))
+    Some((code, stays, length, retry_after))
 }
 
 /// Reads a body sent in pieces, and the headers that may follow it.
@@ -278,8 +298,14 @@ mod tests {
             let read = read(answer.as_bytes()).await.unwrap();
             assert_eq!((read.body.as_slice(), read.stays), (body.as_bytes(), stays));
         }
-        let missing = read(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-        assert_eq!(missing.unwrap().status, 404);
+        for (head, status, wait) in [
+            ("404 Not Found\r\nRetry-After: Fri, 1 Jan", 404, None),
+            ("429 Slow Down\r\nretry-after: 120", 429, Some(120)),
+        ] {
+            let answer = format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\n\r\n");
+            let read = read(answer.as_bytes()).await.unwrap();
+            assert_eq!((read.status, read.retry_after), (status, wait));
+        }
     }
 
     #[tokio::test]

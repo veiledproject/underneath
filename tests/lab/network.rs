@@ -64,12 +64,14 @@ const REQUESTS: &str = "requests.log";
 /// something connects to [`CUT_PORT`]: from then on it refuses them.
 const PASSING_PORT: u16 = 5001;
 
-/// The port of dnstt's server, the domain it answers for, and where its
-/// client listens for the scenario to connect.
+/// The port of dnstt's server, the domain it answers for, and the ports of the
+/// resolvers that pass questions on to it: over HTTPS, where the web server
+/// passes them on to the one after, and over TLS.
 const DNSTT_PORT: u16 = 5300;
 const DNSTT_DOMAIN: &str = "t.example.net";
-pub(crate) const DNSTT: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 7100);
+const HTTPS_RESOLVER_PORT: u16 = 8443;
+const HTTP_RESOLVER_PORT: u16 = 8053;
+const TLS_RESOLVER_PORT: u16 = 8853;
 
 /// The ports of snowflake's broker, which finds the client a volunteer, and
 /// of its server, which the volunteer passes the connection on to.
@@ -203,7 +205,13 @@ impl Network {
                 .arg(format!("--listen-address={RESOLVER}"))
                 // A host record answers the name's address and the
                 // address's name (its PTR record) alike.
-                .arg(format!("--host-record={DESTINATION_NAME},{DESTINATION_IP}")),
+                .arg(format!("--host-record={DESTINATION_NAME},{DESTINATION_IP}"))
+                // It is the resolver of a client of dnstt as well.
+                .args(["--edns-packet-max=4096", "--dns-forward-max=1000"])
+                .arg(format!(
+                    "--server=/{DNSTT_DOMAIN}/{}#{DNSTT_PORT}",
+                    address(BRIDGE)
+                )),
             &dir.join("resolver.log"),
         ));
         lifelines.push(lifelong(
@@ -368,11 +376,7 @@ impl Network {
         )
         .expect("written");
         self.describe_service(&obfs4);
-        std::fs::write(
-            self.dir.join("bridge-dnstt"),
-            format!("{DNSTT} {}", self.bridge_identity),
-        )
-        .expect("written");
+        self.describe_dnstt();
         std::fs::write(
             self.dir.join("bridge-snowflake"),
             format!(
@@ -403,6 +407,31 @@ impl Network {
             ),
         )
         .expect("written");
+    }
+
+    /// Writes the lines of the bridge behind dnstt, one for each way to ask a
+    /// resolver, and one whose first resolver does not answer.
+    fn describe_dnstt(&self) {
+        let key = std::fs::read_to_string(self.dir.join("dnstt.pub")).expect("dnstt's key");
+        let line = |ways: &str| {
+            format!(
+                "dnstt 192.0.2.4:80 {} {ways} pubkey={} domain={DNSTT_DOMAIN} cert={}",
+                self.bridge_identity,
+                key.trim(),
+                certificate_hash(&self.dir)
+            )
+        };
+        let [https, tls, udp] = dnstt_resolvers();
+        let https = format!("doh=https://{WEB_NAME}:{}/dns-query", https.port());
+        let nobody = format!("{}:9", tls.ip());
+        for (file, ways) in [
+            ("bridge-dnstt-https", https.clone()),
+            ("bridge-dnstt-tls", format!("dot={WEB_NAME}:{}", tls.port())),
+            ("bridge-dnstt-udp", format!("udp={udp}")),
+            ("bridge-dnstt-other", format!("udp={nobody} {https}")),
+        ] {
+            std::fs::write(self.dir.join(file), line(&ways)).expect("written");
+        }
     }
 
     /// Writes the lines of the bridges behind meek, and what the service that
@@ -649,8 +678,83 @@ fn reflector(dir: &Path) -> Lifelong {
     )
 }
 
+/// Returns the resolvers that pass questions on to dnstt's server: over HTTPS,
+/// over TLS and over UDP.
+pub(crate) fn dnstt_resolvers() -> [SocketAddr; 3] {
+    let at = |port| SocketAddr::new(address(BRIDGE).into(), port);
+    [
+        at(HTTPS_RESOLVER_PORT),
+        at(TLS_RESOLVER_PORT),
+        SocketAddr::new(RESOLVER.into(), 53),
+    ]
+}
+
+/// Answers questions of the DNS over HTTP/1.1, for the web server in front of
+/// it, and over TLS, by asking a server over UDP. Its arguments are the server's
+/// address and port, its own two ports, and the certificate with its key.
+const RESOLVES: &str = r#"
+import asyncio, ssl, sys
+
+server, port, http, tls, certificate, key = sys.argv[1:]
+
+class Asked(asyncio.DatagramProtocol):
+    def __init__(self):
+        self.waiting = {}
+    def datagram_received(self, data, _):
+        waits = self.waiting.pop(data[:2], None)
+        if waits and not waits.done():
+            waits.set_result(data)
+
+async def ask(question):
+    # A socket of its own, so that no two questions share a number.
+    loop = asyncio.get_running_loop()
+    socket, asked = await loop.create_datagram_endpoint(Asked, remote_addr=(server, int(port)))
+    try:
+        answer = asked.waiting[question[:2]] = loop.create_future()
+        socket.sendto(question)
+        return await asyncio.wait_for(answer, 5)
+    except asyncio.TimeoutError:
+        return question[:2] + b"\x81\x82" + question[4:]
+    finally:
+        socket.close()
+
+async def over_http(reader, writer):
+    try:
+        while True:
+            head = (await reader.readuntil(b"\r\n\r\n")).lower()
+            length = int(head.split(b"content-length:")[1].split(b"\r\n")[0])
+            answer = await ask(await reader.readexactly(length))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                         b"Content-Length: %d\r\n\r\n" % len(answer) + answer)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        writer.close()
+
+async def over_tls(reader, writer):
+    async def answer(question):
+        answer = await ask(question)
+        writer.write(len(answer).to_bytes(2, "big") + answer)
+    running = set()
+    try:
+        while True:
+            length = int.from_bytes(await reader.readexactly(2), "big")
+            task = asyncio.create_task(answer(await reader.readexactly(length)))
+            running.add(task)
+            task.add_done_callback(running.discard)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        writer.close()
+
+async def main():
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(certificate, key)
+    await asyncio.start_server(over_http, server, int(http), backlog=512)
+    await asyncio.start_server(over_tls, server, int(tls), ssl=context)
+    await asyncio.Event().wait()
+
+asyncio.run(main())
+"#;
+
 /// Starts dnstt's server, which passes what comes in questions of the DNS on
-/// to the bridge, and its client, as an application would.
+/// to the bridge, and a resolver that asks it.
 fn dnstt(dir: &Path) -> [Lifelong; 2] {
     let [key, public] = ["dnstt.key", "dnstt.pub"].map(|file| dir.join(file));
     let made = Command::new("dnstt-server")
@@ -669,14 +773,17 @@ fn dnstt(dir: &Path) -> [Lifelong; 2] {
             .args([DNSTT_DOMAIN, &bridge().to_string()]),
         &dir.join("dnstt-server.log"),
     );
-    let client = lifelong(
-        Command::new("dnstt-client")
-            .args(["-udp", &at, "-pubkey-file"])
-            .arg(&public)
-            .args([DNSTT_DOMAIN, &DNSTT.to_string()]),
-        &dir.join("dnstt-client.log"),
+    let written = dir.join("resolves.py");
+    std::fs::write(&written, RESOLVES).expect("written");
+    let resolver = lifelong(
+        Command::new("python3")
+            .arg(&written)
+            .arg(address(BRIDGE).to_string())
+            .args([DNSTT_PORT, HTTP_RESOLVER_PORT, TLS_RESOLVER_PORT].map(|port| port.to_string()))
+            .args(["web/certificate.pem", "web/key.pem"].map(|file| dir.join(file))),
+        &dir.join("resolves.log"),
     );
-    [server, client]
+    [server, resolver]
 }
 
 /// Starts what snowflake needs besides its client: the broker, one volunteer,
@@ -774,6 +881,17 @@ fn web_server(dir: &Path) -> Lifelong {
          access_log {requests} asked;\n\
          error_page 405 =200 $uri;\n\
          }}\n\
+         upstream resolver {{ server {at}:{HTTP_RESOLVER_PORT}; keepalive 512; }}\n\
+         server {{\n\
+         listen {at}:{HTTPS_RESOLVER_PORT} ssl;\n\
+         http2 on;\n\
+         ssl_certificate {folder}/certificate.pem;\n\
+         ssl_certificate_key {folder}/key.pem;\n\
+         location = /dns-query {{\n\
+         proxy_pass http://resolver;\n\
+         proxy_http_version 1.1;\n\
+         proxy_set_header Connection \"\";\n\
+         }}\n}}\n\
          server {{\n\
          listen {at}:{WEB_PORT} ssl;\n\
          ssl_certificate {folder}/certificate.pem;\n\

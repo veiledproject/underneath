@@ -19,9 +19,9 @@ type Answering = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Sen
 /// | [`Lookup::by`] | The application's own resolver, and never the system's |
 /// | [`Lookup::refused`] | Nobody: a bridge that needs a lookup is refused |
 ///
-/// There are two such names: that of the web server of a webtunnel or meek
-/// bridge whose line has a placeholder for its address, and that of the
-/// service that gives bridges, `bridges.torproject.org`. They are looked up
+/// There are three such names: that of the web server of a webtunnel or meek
+/// bridge whose line has a placeholder for its address, that of a resolver a
+/// dnstt bridge is reached through, and that of the service that gives bridges, `bridges.torproject.org`. They are looked up
 /// outside Tor, as there is no way through it yet.
 ///
 /// **No other name comes here.** A name the application connects to or looks up
@@ -59,7 +59,8 @@ struct Server {
 }
 
 /// How many servers are remembered: one for each bridge a session takes, and
-/// as many again for those it is given instead. The one found longest ago is
+/// as many again for those it is given instead. Only a dnstt bridge has more
+/// than one server. The one found longest ago is
 /// forgotten first.
 const MOST_REMEMBERED: usize = 2 * crate::reach::MOST_BRIDGES;
 
