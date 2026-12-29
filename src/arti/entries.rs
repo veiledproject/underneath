@@ -412,6 +412,8 @@ impl Entries {
     ) {
         let _doubted = Doubted::new(self, relay);
         let began = Instant::now();
+        // Whether no relay answered the last time.
+        let mut out = false;
         while began.elapsed() < PATIENCE {
             let others: Vec<SocketAddr> = {
                 let state = crate::locked(&self.0.state);
@@ -423,7 +425,8 @@ impl Entries {
             };
             let tried = Instant::now();
             // The others have as long as the relay itself.
-            let (same, other) = both(reached(vec![relay]), reached(others)).await;
+            let same = async { (reached(vec![relay]).await, Instant::now()) };
+            let ((same, answered), other) = both(same, reached(others)).await;
             {
                 let mut state = crate::locked(&self.0.state);
                 state.unanswered = same.is_none() && other.is_none();
@@ -431,7 +434,9 @@ impl Entries {
                     let since = tried.checked_sub(silent.lasted).unwrap_or(tried);
                     state.out_since.get_or_insert(since);
                 }
-                if other.is_some() && same.is_none() {
+                // The network may have returned too late for this one try.
+                let returned = std::mem::replace(&mut out, state.unanswered);
+                if other.is_some() && same.is_none() && !returned {
                     state.left_alone.insert(relay, Instant::now() + LEFT_ALONE);
                     return;
                 }
@@ -445,7 +450,7 @@ impl Entries {
                     let out = out.map_or(so_far, |since| since.elapsed().max(so_far));
                     let goes = self.avoids(relay) || out >= OUTAGE && self.go_round(relay);
                     let most = if goes { PATIENCE } else { TO_ANSWER };
-                    let has = to_answer(&silent.resends, tried, so_far, most);
+                    let has = to_answer(&silent.resends, answered, so_far, most);
                     let _ = tokio::time::timeout(most + ANSWERED_IN, has).await;
                 }
                 return;
@@ -1048,6 +1053,61 @@ mod tests {
         let took = given_up_as(&Entries::default(), silent, &[1], &[1]).await;
         sending.abort();
         took
+    }
+
+    /// The network returns while the relay is being tried, after the system
+    /// has sent again on the connection.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_sent_before_the_relay_answered_does_not_count() {
+        const RETURNS: Duration = Duration::from_millis(2500);
+        let entries = Entries::default();
+        entries.knows(relay(1));
+        let resends = Resends::default();
+        resent(&resends, 5, 6);
+        let sending = tokio::spawn({
+            let resends = resends.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                resent(&resends, 6, 6);
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                resent(&resends, 7, 6);
+            }
+        });
+        let silent = Silent {
+            lasted: SILENT,
+            resends,
+            ..Silent::default()
+        };
+        let began = Instant::now();
+        let reached = |tried: Vec<SocketAddr>| async move {
+            tokio::time::sleep(RETURNS).await;
+            (!tried.is_empty()).then_some(HERE)
+        };
+        entries.doubt_by(relay(1), silent, reached).await;
+        let took = began.elapsed();
+        let sent = Duration::from_secs(2 + 6) + ANSWERED_IN;
+        assert!(took >= sent && took <= sent + LOOK, "{took:?}");
+        sending.await.unwrap();
+    }
+
+    /// As the network returns, another relay may answer a moment earlier.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_is_tried_again_when_the_network_has_just_returned() {
+        let entries = Entries::default();
+        entries.knows(relay(1));
+        entries.knows(relay(2));
+        let began = Instant::now();
+        let reached = |tried: Vec<SocketAddr>| async move {
+            let slow = u64::from(tried.contains(&relay(1)));
+            tokio::time::sleep(TRIAL).await;
+            (began.elapsed() > TRIAL * 3 + Duration::from_secs(3 * slow)).then_some(HERE)
+        };
+        let silent = Silent {
+            lasted: SILENT,
+            ..Silent::default()
+        };
+        entries.doubt_by(relay(1), silent, reached).await;
+        assert!(entries.check(relay(1)).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

@@ -104,6 +104,10 @@ pub(crate) const PEER_PORTS: [u16; 2] = [81, 82];
 /// of the stream, and then ends its own.
 pub(crate) const ECHO_PORT: u16 = 83;
 
+/// A port of the destination that sends [`LARGE`] bytes.
+pub(crate) const LARGE_PORT: u16 = 86;
+const LARGE: u64 = 4 << 30;
+
 /// A port of the destination that ends what listens at [`passing_bridge`],
 /// with every connection it passes on.
 pub(crate) const CUT_PORT: u16 = 84;
@@ -249,6 +253,16 @@ impl Network {
                 ))
                 .arg("EXEC:cat"),
             &dir.join("destination-echo.log"),
+        ));
+        lifelines.push(lifelong(
+            Command::new("socat")
+                .arg("-U")
+                .arg(format!(
+                    "TCP-LISTEN:{LARGE_PORT},bind={},reuseaddr,fork",
+                    DESTINATION.ip()
+                ))
+                .arg(format!("EXEC:head -c {LARGE} /dev/zero")),
+            &dir.join("destination-large.log"),
         ));
         lifelines.push(lifelong(
             Command::new("socat")
@@ -511,7 +525,11 @@ while sleep 0.1; do
         tc qdisc add dev lo root handle 1: prio \
             priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
             tc qdisc add dev lo parent 1:3 netem loss 100% || exit 1
+        if [ "$first" = beside ]; then
+            tc qdisc add dev lo parent 1:1 netem limit 100000 $others || exit 1
+        fi
         while read -r from to; do
+            [ "$from" = beside ] && continue
             tc filter add dev lo protocol ip parent 1: prio 1 \
                 u32 match ip src "$from" match ip dst "$to" \
                 flowid 1:3 || exit 1
@@ -534,6 +552,13 @@ pub(crate) fn hear_all(description: &Path) {
 pub(crate) fn silence(description: &Path, silent: &HashSet<SocketAddr>) {
     let lines = silent.iter().map(|relay| format!("{0} {0}\n", relay.ip()));
     shape(description, &lines.collect::<String>());
+}
+
+/// Does as [`silence`], and treats every other packet as `netem` says.
+pub(crate) fn silence_beside(description: &Path, silent: &HashSet<SocketAddr>, netem: &str) {
+    let lines = silent.iter().map(|relay| format!("{0} {0}\n", relay.ip()));
+    let lines = lines.collect::<String>();
+    shape(description, &format!("beside {netem}\n{lines}"));
 }
 
 /// Has it drop every packet that `relays` send to the destination.

@@ -1682,7 +1682,7 @@ runs for a second, with nothing extra to call:
 
   | What answers | What happens |
   |--------------|--------------|
-  | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute |
+  | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute. If none answered the time before, the network may have come back a moment too late for this one, so both are tried once more first |
   | This relay, after less than ten seconds | The connection is kept until the system has sent again and three seconds more, or replaced at once if the system would not send within ten seconds. Where the system does not say when it sends, the connection has as long as it was silent |
   | This relay, after an outage of ten seconds or more | New streams enter by a relay the client had no connection to, for a minute. The connection has up to a minute to go on, and the streams open on it with it |
   | This relay, but this machine's address has changed | The connection is replaced, since nothing reaches it any more |
@@ -1692,7 +1692,10 @@ runs for a second, with nothing extra to call:
   each time before they send again. Underneath limits that wait to six seconds
   on this end, on Linux 6.15 and later, and cannot limit the relay's. Any relay
   the client was connected to may be holding back so, without a sign of it, so
-  new streams go round all of those, up to five. The one entered by instead is
+  new streams go round all of those, up to five. An open stream that only
+  receives may therefore get nothing for about as long as the outage lasted once
+  the network is back: give a read a timeout if the application cannot wait
+  that long. The one entered by instead is
   the next that the client prefers, and learns this machine's address as every
   entry relay does. With bridges, there may be no
   other way in, so new streams wait, and the connection is replaced if it does
@@ -2014,6 +2017,11 @@ provide.
 
 ## Limitations
 
+- **A stream can end early without an error.** An exit relay closes a stream
+  in the same way whether the server had sent everything or had given up
+  partway, as after a long outage, and a stream from an onion service may end
+  without a reason. A protocol that has to know it received everything states
+  the length or marks the end, as HTTP and TLS do.
 - The Tor client looks the user and a group of the same name up once in
   each process, as it first starts: it builds a default configuration,
   whose file checks find that group, before it takes Underneath's. On a

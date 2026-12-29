@@ -114,6 +114,7 @@ What behaves differently through Tor:
 | UDP to the Internet, so QUIC, HTTP/3, WebRTC and DNS over UDP | Fails with `Unsupported`. Use a protocol over TCP. |
 | Listening on `0.0.0.0`, `::` or a public address | Fails with `Unsupported`. Listen on an onion address, or on `127.0.0.1` for this machine only. |
 | `shutdown()` to signal the end of a request | The far end sees no end until the stream is dropped. Use a length or a delimiter. |
+| Reading to the end of a stream to get a whole file | The end can come early without an error. Check the length the protocol states. |
 | `as_raw_fd()`, `TryFrom<std::net::TcpStream>` | Not implemented. For code that needs a descriptor, use `underneath::io::system_socket(stream)`. |
 | `local_addr()`, `set_nodelay()` and other socket options, on a stream through Tor | Fail with `Unsupported`. Leave them out: data is sent as it is written. |
 | `net::blocking` through Tor inside an async runtime, `spawn_blocking` included | Fails. Use `underneath::net` there, or a thread from `std::thread::spawn`. |

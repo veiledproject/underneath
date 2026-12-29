@@ -51,7 +51,9 @@ use underneath::onion::{ClientKey, Defences, OnionKey};
 use underneath::private_network::DirectoryAuthority;
 use underneath::{Config, Error, ErrorKind, Event, Keep, Net, Reach, Session, Way};
 
-use lab::network::{self, ANSWER, CUT_PORT, DESTINATION, DESTINATION_NAME, ECHO_PORT, PEER_PORTS};
+use lab::network::{
+    self, ANSWER, CUT_PORT, DESTINATION, DESTINATION_NAME, ECHO_PORT, LARGE_PORT, PEER_PORTS,
+};
 use support::trace::{Allowed, Call, Printed, checked, traced};
 
 /// The environment variables that name the scenario a copy of this binary
@@ -1005,6 +1007,7 @@ async fn run(name: &str, description: &Path) {
         "outage" => outage(description).await,
         "silent-relay" => silent_relay(description).await,
         "silent-network" => silent_network(description).await,
+        "downloads" => downloads(description).await,
         "moved" => moved(description).await,
         "far" => far(description).await,
         "latency" => latency(description).await,
@@ -2022,6 +2025,48 @@ async fn silent_network(description: &Path) {
     ));
 }
 
+/// Reads on several streams through an outage, over links that take as long as
+/// long ones do: every one goes on, though a relay may wait to send again for
+/// as long as the outage lasted.
+async fn downloads(description: &Path) {
+    const LINKS: &str = "delay 25ms 5ms rate 40mbit";
+    const LASTS: Duration = Duration::from_secs(40);
+    let (session, _, _) = started_and_cut(description, |_| ()).await;
+    network::slow(description, LINKS);
+    session.reconnect().await.expect("reconnected");
+    let large = SocketAddr::new(DESTINATION.ip(), LARGE_PORT);
+    let mut streams = Vec::new();
+    for number in 0..8 {
+        let net = session.net().isolated(&format!("download {number}"));
+        streams.push(patiently(&session, "the server", || TcpStream::connect(&net, large)).await);
+    }
+    let (returns, returned) = tokio::sync::watch::channel(None);
+    let mut under_way = tokio::task::JoinSet::new();
+    for mut stream in streams {
+        let returned = returned.clone();
+        under_way.spawn(async move {
+            let mut data = vec![0; 16 * 1024];
+            loop {
+                let read = stream.read(&mut data).await.expect("the download goes on");
+                assert!(read > 0, "the download ended");
+                let back: Option<Instant> = *returned.borrow();
+                if let Some(back) = back {
+                    return back.elapsed();
+                }
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    network::silence_beside(description, &network::relays(), LINKS);
+    tokio::time::sleep(LASTS).await;
+    network::slow(description, LINKS);
+    returns.send_replace(Some(Instant::now()));
+    let all = tokio::time::timeout(LASTS + Duration::from_secs(20), under_way.join_all());
+    let mut took = all.await.expect("every download goes on");
+    took.sort_unstable();
+    eprintln!("figure: the downloads went on after {took:?}");
+}
+
 /// Opens isolated streams, one after another and many at once, over links that
 /// take as long and lose as much as long ones do.
 async fn far(description: &Path) {
@@ -2632,6 +2677,12 @@ mod recovery {
     #[ignore = "needs the lab's container: cargo xtask lab"]
     fn streams_go_on_soon_after_a_move_to_another_address() {
         proved("moved", &network::relays(), &keeping_its_state());
+    }
+
+    #[test]
+    #[ignore = "needs the lab's container: cargo xtask lab"]
+    fn downloads_go_on_after_an_outage() {
+        proved("downloads", &network::relays(), &keeping_its_state());
     }
 
     #[test]
