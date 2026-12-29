@@ -51,8 +51,8 @@ async fn main() -> io::Result<()> {
 ```
 
 The first connection through Tor starts the session's Tor client, which
-takes from a few seconds to a minute on a first run and less once a state
-is kept. The request is plain HTTP, which the exit relay can read, as
+mostly takes from a few seconds to a minute on a first run and less once a
+state is kept; [How a start goes](#how-a-start-goes) gives the limits. The request is plain HTTP, which the exit relay can read, as
 anyone on the path to the server could without Tor: use TLS for anything
 that should stay private. A connection to `127.0.0.1` goes directly,
 through the gate, and needs no network.
@@ -696,11 +696,12 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   the relay's address, before it connects, so the application can bind
   it to an interface, address or port, and tune it with the usual socket
   methods and those of `local`, such as `local::set_keepalive_probes`.
-  Three options are set once the connection is made, whatever the call set:
-  small data is sent at once (`TCP_NODELAY`), on Linux 6.15 and later the
-  system waits at most six seconds before it sends again, and on Windows it
-  goes on sending again for two minutes (`TCP_MAXRT`), not about twenty
-  seconds.
+  Once a connection to a relay or bridge is made and kept, Underneath asks the
+  system for more, whatever the call set: to send small data at once
+  (`TCP_NODELAY`), on Linux 6.15 and later to wait at most six seconds before
+  it sends again, and on Windows to go on sending again for two minutes
+  (`TCP_MAXRT`), not about twenty seconds. A connection for which the system
+  refuses one of these is used as it is.
 
   `local::bind_to_interface` binds the socket to an interface by its
   index, on Linux, Android and Apple's systems. `local::interface_index`
@@ -819,7 +820,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   destination that answered a moment ago. A connection to an onion
   service or a private address, one to an address (not a name) on a handle
   of `exit_allowing`, and one that sets up the path a handle of
-  `keeping_exit` keeps are made before they are returned, as by `connect`.
+  `keeping_exit` keeps are made before they are returned, as by `connect`,
+  with its tries on other paths.
 
 - **A large transfer beside short exchanges**: connections to one host may
   share a path through Tor, and a large transfer on it holds the others up.
@@ -976,8 +978,8 @@ next one of them that works is used. The way is left once none does.
 | A way in all | 5 minutes, and for kept and fetched bridges 5 more, to find those that work |
 | A fetched or kept bridge that is tried in a start | 20 seconds, or 40 if its transport is not built in |
 | A request for bridges | 30 seconds for each meek bridge to ask through, and 30 openly |
-| `Session::check_bridge` | 45 seconds |
-| The lookup of a bridge's server | 8 seconds, or 2 if the system's resolver found it before in the session |
+| `Session::check_bridge` | 45 seconds once it begins: four run at a time, and others wait |
+| The lookup of a bridge's server | 8 seconds, or 2 if the session still remembers where the system's resolver found it |
 
 A running session looks every ten seconds whether its connections bring
 anything. One that is idle makes none while its relay answers, and is never
@@ -1154,7 +1156,7 @@ reached:
 | Asked | Each time the server is connected to | Each time |
 | If the lookup fails | The addresses last found in this session are used, if there are any | The lookup fails |
 | If it is slow | They are used after two seconds. The lookup goes on, and what it finds is used the next time | It has its eight seconds |
-| Remembered | Until the session ends, or a lookup finds others | Nothing: a resolver that wants a cache keeps its own |
+| Remembered | Until the session ends, a lookup finds others, or 512 later ones take its place | Nothing: a resolver that wants a cache keeps its own |
 
 What a resolver of the application's returns is held to the same as the
 system's answer:
@@ -1627,7 +1629,7 @@ runs for a second, with nothing extra to call:
   A process that is killed or crashes starts warm next time from the last
   seal that worked, losing at most the minutes since then. One killed
   before its first seal has nothing new to start from, and a seal whose
-  directory could not be pruned keeps the guards alone. The directory is
+  directory could not be pruned leaves the directory out. The directory is
   read from a copy that SQLite makes of the client's database, which is
   itself never modified.
   [STATE.md](STATE.md) has the details.
@@ -1650,7 +1652,7 @@ runs for a second, with nothing extra to call:
   writes to standard error before it would have exited.
 
 - **The working folder is locked** for the life of the session on Unix,
-  so temporary-folder cleaners that honour a lock, including systemd's,
+  where its file system can lock a folder, so temporary-folder cleaners that honour a lock, including systemd's,
   skip it. Windows keeps a lock file beside it open, which no cleaner can
   remove while the session runs.
 
@@ -1666,19 +1668,21 @@ runs for a second, with nothing extra to call:
 
 - **A lost way into the Tor network is found again, by few relays.** Each
   relay that the client connects to learns the address it connects from, so
-  it keeps to a few: it prefers six, in order, and uses the first that works.
-  When none does:
+  it keeps to a few: it prefers six, in order, and uses the first of them that
+  work, as many as the Tor network asks clients to. When none does:
   - up to three streams at a time go ahead to find one, and the others wait
     for them;
   - at most three relays new to the client are on trial or have answered
-    within the last minute. One that fails makes room for another at once;
+    within the last minute. One that fails makes room for another at once, and
+    so does one that the client goes round after an outage, as below, up to
+    six in all;
   - while the system reports that there is no network, no stream goes ahead.
     The relays used before are tried in turn, a quarter of a second after each
     failure, so streams go on soon after the network is back.
 
   None of this holds for bridges, which the application chose, nor for the
-  relays a client starts by. A stream that has waited for a minute fails with
-  `ErrorKind::TorUnreachable`.
+  relays a client starts by. A stream that has waited for a minute for others
+  to find a relay fails with `ErrorKind::TorUnreachable`.
 
 - **A relay that goes silent is left in about ten seconds.** Neither side
   closes a connection whose packets are lost on the way, and without more it
@@ -1691,8 +1695,8 @@ runs for a second, with nothing extra to call:
   | What answers | What happens |
   |--------------|--------------|
   | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute. If there may have been no network a moment before, it may have come back too late for this one, so both are tried once more first |
-  | This relay, after less than ten seconds | The connection is kept until the system has sent again and three seconds more, or replaced at once if the system would not send within ten seconds. Where the system does not say when it sends, the connection has as long as it was silent |
-  | This relay, after an outage of ten seconds or more | New streams enter by a relay the client had no connection to, for a minute. The connection has up to a minute to go on, and the streams open on it with it |
+  | This relay, after less than ten seconds | The connection is kept until the system has sent again and three seconds more, or replaced at once if the system would not send within ten seconds. Where the system does not say when it sends, the connection has as long as it was silent, up to ten seconds, and three more |
+  | This relay, after an outage of ten seconds or more | New streams enter by a relay the client had no connection to, for a minute, or longer if the client cannot change back then. The connection has up to a minute to go on, and the streams open on it with it |
   | This relay, but this machine's address has changed | The connection is replaced, since nothing reaches it any more |
   | None | The network is gone: the connection is kept for up to a minute, and open streams go on if it comes back |
 
@@ -1701,7 +1705,7 @@ runs for a second, with nothing extra to call:
   on this end, on Linux 6.15 and later, and cannot limit the relay's. An open
   stream that only receives may therefore get nothing for about as long as the
   outage lasted once the network is back: give a read a timeout if the
-  application cannot wait that long. On Windows, Underneath has the system go on
+  application cannot wait that long. On Windows, Underneath asks the system to go on
   sending for two minutes, since it would otherwise end the connection, and the
   streams open on it, after about twenty seconds. The wait there has no limit
   that Underneath can set, so a stream that sends may take as long too.
@@ -1739,13 +1743,14 @@ runs for a second, with nothing extra to call:
   Another circuit goes through another exit relay, unless too few allow the
   port. The limits hold for each address that is tried, and a handle of
   `exit_allowing` that finds no exit for all its ports begins again without
-  them. A call that finds no circuit at all fails within a minute.
+  them. A search that finds no circuit at all fails within a minute, and a
+  stream that goes ahead to find a relay searches twice.
 
   A circuit that a connection has used is never given to another isolation
   key's, nor, on a handle without a key, to another host's. A server can see more than one connection
   arrive for one call, of which all but one close at once, as it can with any
   client that tries several addresses. One from `TcpStream::connect_early` is
-  not tried again, since its data may have been sent, nor is one that has to
+  not tried again once it was returned, since its data may have been sent, nor is one that has to
   use the exit relay of another. Connections to onion services take circuits
   of their own.
 
@@ -1787,15 +1792,15 @@ fn show(session: &Session) {
 | Field | What it says | Kind |
 |---|---|---|
 | `condition` | What the way into the Tor network is like, as below | Now |
-| `relay_connections` | How many connections to relays are open. One is usual | Now |
-| `relay_round_trip` | How long data takes to the first relay and back, as the system measures it | Last known |
+| `relay_connections` | How many connections to relays are open. One or two are usual | Now |
+| `relay_round_trip` | How long data takes to the first relay and back, as the system measures it. With several connections, that of the newest | Last known |
 | `circuits_ready` | Paths built and not used yet, for any port | Now |
 | `circuits_building` | Paths being built | Now |
 | `circuits_built`, `circuits_failed` | Paths that were built, and that could not be | Total |
 | `circuit_build_time` | How long a path takes to build | Median of the last 32 |
 | `streams_opened`, `streams_failed` | Connections through an exit relay that opened, and that failed to, one for each address tried. Not lookups, nor a call the application stopped waiting for. One opened early counts as opened once it is returned | Total |
 | `streams_retried` | How often another circuit was tried, for a connection or a lookup | Total |
-| `stream_open_time` | How long a connection to one address takes to open, with all its tries, once the session has started. Not one from `connect_early` | Median of the last 32 |
+| `stream_open_time` | How long a connection to one address takes to open, with all its tries, once the session has started. Not one that `connect_early` returned before it was confirmed | Median of the last 32 |
 | `onion_streams_opened`, `onion_streams_failed` | The same of connections to onion services | Total |
 | `onion_streams_retried` | How often an onion service was asked again, having not answered for twenty seconds | Total |
 | `onion_stream_open_time` | How long a connection to an onion service takes to open, mostly longer than another | Median of the last 32 |
@@ -1806,9 +1811,9 @@ client is started again: for a rate, take the difference of two readings. A
 time is `None` until there is something to go by. `relay_round_trip` is also
 `None` while no relay is connected, and stays `None` where the system does not
 say, as on Android and the BSDs, and behind a transport's own program. The
-circuit figures are of paths to exit relays, not of those to onion services: an
-application that uses onion services alone sees only the few built as the
-session starts.
+circuit figures are of paths to exit relays, not of those to onion services. They
+rise in an application that uses onion services alone too, since the session
+builds some ahead and replaces them as they age.
 
 | `Condition` | What it means |
 |---|---|
@@ -1852,7 +1857,8 @@ Underneath:
   is made in with `Config::working_folder`.
   Otherwise, and on other systems such as macOS and Windows, it is in the
   system's temporary folder on disk, and the files in it when the session
-  ends are overwritten before they are removed. A file the client removes
+  ends are overwritten before they are removed, as far as the system allows and
+  but for one larger than 64 MiB. A file the client removes
   itself while the session runs is not overwritten: an expired directory
   document, an obsolete state file, or a replay log of an onion service
   that is no longer needed. No RAM disk is created for it, since on macOS
@@ -1891,8 +1897,8 @@ Underneath:
   on another such system for the same application, user name and user
   id; an application there gives an identity of its own. With one given,
   the key is derived from it, the application and the week alone. A file
-  that is discarded, purged or replaced by a newer one is overwritten
-  first. A replaced file of kept onion keys is overwritten only once its
+  that is discarded or purged is overwritten first, and one replaced by a newer
+  one right after. A replaced file of kept onion keys is overwritten only once its
   folder has been flushed to disk, which Windows provides no call for.
 
 - **Nothing is kept at all if the application asks** (`Keep::Nothing`),

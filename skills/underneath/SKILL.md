@@ -79,8 +79,8 @@ async fn main() -> io::Result<()> {
 - `#[underneath::main]` and `underneath::runtime` run async code without
   naming tokio. A program that has a tokio runtime keeps it: the types
   work in any tokio runtime.
-- The first connection joins the Tor network, which takes from a few
-  seconds to a minute. Call `session.start().await?` first to wait for it
+- The first connection joins the Tor network, which mostly takes from a few
+  seconds to a minute, and can take minutes on a poor network. Call `session.start().await?` first to wait for it
   on its own. A timeout around the first connection cuts the start short,
   and the next call goes on with it: give each at least ten seconds. A start
   that gets nowhere fails by itself.
@@ -307,8 +307,8 @@ Tor Project asked. Once the relays have
 worked where the bridges did not, the next run begins with the relays. Ask
 the user first: where it is dangerous to be seen reaching for Tor, a try of
 the relays shows it.
-A start fails with `ErrorKind::TorUnreachable` when nothing works, and does
-not try again by itself: say what `Event::NotReached` gave as the reason, and
+A first start fails with `ErrorKind::TorUnreachable` when nothing works, and
+does not try again by itself: say what `Event::NotReached` gave as the reason, and
 let the user try again. An application that shows "offline" after
 `Event::Offline` clears it on `Event::Online`.
 

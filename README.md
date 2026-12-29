@@ -47,8 +47,8 @@ that the application controls, which reports it or refuses it.
   open port or port forwarding.
 - **A small footprint on the machine.** Tor's working files stay in memory
   where the system provides a place for them, unless the application
-  names a folder for them, and otherwise are overwritten before they are
-  removed. What is kept between runs is one
+  names a folder for them, and otherwise are overwritten, where the system
+  allows it, before they are removed. What is kept between runs is one
   sealed file, and a second for the onion keys an application keeps.
 
 Underneath protects the network path. What the application itself sends

@@ -65,7 +65,7 @@ impl Observer {
 #[non_exhaustive]
 pub enum Event {
     /// The session is connecting to the Tor network, which it does the first
-    /// time a connection needs it. This can take from a second to a minute.
+    /// time a connection needs it. This mostly takes from a second to a minute.
     ///
     /// Reported to the session's observer, and to the observer of the
     /// handle whose call started it.

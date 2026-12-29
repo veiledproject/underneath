@@ -98,7 +98,7 @@ impl Lookup {
     /// The system's resolver is asked. This is the default.
     ///
     /// The session remembers the addresses it last gave for a server, in
-    /// memory alone. It uses them if a later lookup of that server fails, or
+    /// memory alone, for the last 512 servers. It uses them if a later lookup of that server fails, or
     /// has no answer within two seconds.
     ///
     /// It asks by its own ways, which

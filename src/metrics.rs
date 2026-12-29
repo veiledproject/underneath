@@ -41,13 +41,12 @@ pub struct Metrics {
     pub condition: Condition,
     /// How many connections to relays are open.
     ///
-    /// One is usual, since one carries every stream, and a few while the client
-    /// starts.
+    /// One or two are usual, and a few while the client starts.
     pub relay_connections: usize,
     /// How long data takes to the relay the client enters by and back.
     ///
     /// It is as the system last measured it on the traffic of an open
-    /// connection. `None` before it has, on a system that does not say, and
+    /// connection, the newest of several. `None` before it has, on a system that does not say, and
     /// where a program carries the connection.
     pub relay_round_trip: Option<Duration>,
     /// How many circuits to exit relays are built and not used yet.
@@ -363,10 +362,11 @@ mod tests {
             };
             counts.stream(EXIT, opening).await.unwrap();
         }
-        counts
-            .stream(StreamKind::Exit { early: true }, async { Ok::<_, ()>(()) })
-            .await
-            .unwrap();
+        for _ in 0..5 {
+            let early = StreamKind::Exit { early: true };
+            let opening = async { Ok::<_, ()>(()) };
+            counts.stream(early, opening).await.unwrap();
+        }
         counts
             .stream(EXIT, async { Err::<(), _>(()) })
             .await
@@ -374,7 +374,7 @@ mod tests {
         let given_up = counts.stream(EXIT, std::future::pending::<Result<(), ()>>());
         let _ = tokio::time::timeout(Duration::from_secs(9), given_up).await;
         let metrics = counts.read(Condition::Online, Holding::default());
-        assert_eq!((metrics.streams_opened, metrics.streams_failed), (4, 1));
+        assert_eq!((metrics.streams_opened, metrics.streams_failed), (8, 1));
         assert_eq!(metrics.stream_open_time, Some(Duration::from_secs(2)));
     }
 
@@ -382,7 +382,9 @@ mod tests {
     fn a_median_is_of_the_last_times_alone() {
         let mut times = Times::default();
         assert_eq!(times.median(), None);
-        times.add(Duration::from_secs(1000));
+        for _ in 0..LAST {
+            times.add(Duration::from_secs(1000));
+        }
         for _ in 0..LAST {
             times.add(Duration::from_secs(1));
         }

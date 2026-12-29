@@ -18,17 +18,23 @@ follows Underneath's pin, as the guide's Building section says.
 
 ### Fixed
 
-- Once a session had lost every connection to a relay, as after
-  `Session::reconnect`, each connection to an onion service failed with
-  `ErrorKind::NoPath` for the rest of the session if no exit relay allows ports
-  80 and 443, as on a private network. Lookups through Tor failed there in the
-  same way, at any time. Neither depends on those ports.
+- Where no exit relay allows both ports 80 and 443, as on a private network, a
+  lookup through Tor that needed a new circuit failed with `ErrorKind::NoPath`.
+  So did connections to onion services once the session had lost every
+  connection to a relay, as after `Session::reconnect`, until a connection
+  through an exit relay worked. Neither depends on those ports.
 - After an outage of ten seconds or more in the first minute of a session, or
   soon after another, circuits kept failing for up to a minute. The client went
   round the relays it had, but could find only one other where it uses two.
+  Relays it goes round no longer count towards the limit of three new ones in a
+  minute, up to six in all.
 - On Windows, open streams ended in an outage of more than about twenty seconds,
-  when the system gave the connection to the relay up. It is kept for as long as
-  on other systems.
+  when the system gave the connection to the relay up. The system is asked to
+  keep it for two minutes.
+- On Windows, a connection to a relay could be given up after a short outage a
+  moment before the system would have sent on it again.
+- On Linux on 32-bit ARM, a ramfs was not taken for memory, so the working
+  folder could be put on disk instead.
 
 ## [0.2.8] - 2026-12-29
 
