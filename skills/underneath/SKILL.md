@@ -6,9 +6,8 @@ license: MIT OR Apache-2.0
 
 # Using Underneath
 
-Underneath has the items of `tokio::net` (as `underneath::net`) and
-`std::net` (as `underneath::net::blocking`). Every connection to the
-Internet goes through Tor, with the Tor client built in. The user of the
+Every connection to the Internet that a program makes with Underneath is
+anonymous: it goes through Tor, with the Tor client built in. The user of the
 program relies on that for their anonymity, so code that compiles and
 connects can still be wrong: one socket opened by another library, or one
 name looked up on the machine, gives the user away.
@@ -264,7 +263,8 @@ first data is safe to send twice, such as a TLS ClientHello,
 `TcpStream::connect_early` sends it along with the request to connect and saves
 about one round trip; its documentation says what it gives up. Give a large
 transfer a handle of its own, such as `net.isolated("downloads")`, so that it
-does not hold up short exchanges with the same host. `Session::metrics` says
+does not hold up short exchanges with the same host. Where the program acts
+for several users, use a key for each user's downloads. `Session::metrics` says
 how connections fare.
 
 ## Test
@@ -317,7 +317,7 @@ need be: it returns a `Metrics` with a `condition`, the bytes moved, how long
 connections take to open, and more. The totals only grow, so a rate is the
 difference of two readings. Don't open connections to measure with, and don't
 add retries for a connection that is slow to open: the library already tries
-up to three other paths before it fails.
+other paths before it fails.
 
 When the user gives a bridge while the program runs, call
 `session.set_reach(Reach::bridges([bridge])).await`. The session, its handles

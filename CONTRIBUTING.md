@@ -1,8 +1,8 @@
 # Contributing to Underneath
 
 Underneath is a networking library for Rust in which every connection is
-anonymous by default. Its `net` module mirrors `tokio::net`, and
-`net::blocking` mirrors `std::net`.
+anonymous by default. Whatever would step outside Tor's protection passes
+one gate, which the application controls.
 
 This file explains how to build and test it, how the repository is laid
 out, and which rules every change must follow. The README and
@@ -67,7 +67,7 @@ installed, and it fetches the advisory database.
 
 | Command | What it does | Needs |
 |---------|--------------|-------|
-| `cargo xtask quick [name]` | Checks a change while it is being written: `arti-boundary`, formatting, clippy and the unit tests of every crate, and prints only what fails. With a name, it runs only the unit tests whose paths contain it, such as `arti::silence`. | |
+| `cargo xtask quick [name]` | Checks a change while it is being written: `arti-boundary`, formatting, clippy and the unit tests of every crate, and prints what fails and how many tests passed. With a name, it runs only the unit tests whose paths contain it, such as `arti::silence`, and fails if none does. | |
 | `cargo xtask ci` | The steps above, which include `arti-boundary`, `standalone`, `network-audit` and `mirror`. `cargo xtask ci platform` runs only what can differ from one system to another: clippy, the documentation, the tests, with and without the optional features, and the interface catalogue; `cargo xtask ci shared` runs the rest, whose result is the same on every system. It does not run `mingw`, `linux`, `musl`, `emulated`, `proof` or `lab`, which need Docker, nor `package`, `release-check` or `release-notes`, which belong to a release. | `cargo-deny`, the oldest supported Rust |
 | `cargo xtask arti-boundary` | Checks every Rust file in the workspace, under any `cfg`: Arti is used only in the crate's private `arti` module, which exposes none of Arti's items through a re-export or a type alias, and names Arti's runtime traits and types only in the listed files; every function outside it that returns `impl` or `dyn` is listed; sockets are opened only in the `direct` module, and named elsewhere only as the reviewed list in `xtask/src/sockets.rs` allows; no socket is created from another socket or from its file descriptor by a trait conversion outside that module; every call to a banned name outside it is on the reviewed list, by file, spelling and count; programs are run only from the reviewed files; the environment is read, by the crate and its companion crates, only as the reviewed list in `xtask/src/environment.rs` allows, and never for a proxy, resolver or key-log variable; the lint against direct connections is silenced nowhere else, but on the module that holds tokio's or the standard library's side of a comparison test, and weakened by no manifest, cargo configuration, flag or macro; there is no other clippy configuration, and `clippy.toml` contains exactly the bans listed in `xtask/src/arti_boundary.rs`; `#![forbid(unsafe_code)]` is in the crate root; `underneath-system`, the one crate that may use unsafe code, names the system's declarations only as the reviewed list in `xtask/src/system.rs` allows, by file and full path, holds exactly the reviewed number of `unsafe` blocks and nothing else unsafe, writes no declaration of its own, inline assembly or unchecked operation, and keeps unsafe code denied with the lints that ask each block for a `SAFETY` comment and one operation; no code is under a `cfg` of clippy, rustfmt, miri, `debug_assertions` or `overflow_checks`; there is no `#[path]` except a test's path to its own support folder, and no `include!`; no socket crate is a direct dependency, none is renamed, and nothing is patched or replaced. | |
 | `cargo xtask standalone` | Checks that the crate stands on its own: no document or comment presents it as a version of another library; its manifest takes nothing from the workspace, by path or from a repository, except its companion crates `underneath-macros`, `underneath-system` and `underneath-transports`, which it must take by their paths and at exactly its own version, and requires exactly the release of each Arti crate that the lock file holds; each companion crate's manifest takes nothing from the workspace at all; the parts of arti-client that the crate copies or relies on are unchanged in the arti-client being built, by a digest of each (a change to the crate's own copy is for review, not for this check); its build without optional features contains no copyleft crate except the one listed, `option-ext`; and the four container images, of `container/`, `xtask/mingw/`, `xtask/musl/` and `xtask/emulated/`, name the Rust release the repository is built with, pinned by a digest in the right form (the image itself is not fetched to compare). | |
@@ -128,8 +128,9 @@ names, pinned by digest: the plain one, and the Alpine one for musl.
   socket, any resolver or `io_uring`, and any call it cannot parse, such
   as a socket of an unknown family or an address it could not read;
 - a bind to a public address, to a private address the scenario did not
-  name, or to every interface, except for the route probe and the relay
-  ports;
+  name, or to every interface, except for the route probe, the relay
+  ports, and the check that this machine still has an address, which binds a
+  TCP socket to it at any port and closes it;
 - a listen on anything but a bound private address;
 - a second opening of a file of the user database (the first opening of
   each is allowed);
@@ -212,8 +213,11 @@ does the rest. `underneath`, `underneath-macros`, `underneath-system` and
 create, move or delete a tag.
 
 1. On `main`, set the version in the four manifests, and in the crate's
-   requirements of its three companions (`=X.Y.Z`). In `CHANGELOG.md`, give the
-   version's entry its date: `## [X.Y.Z] - YYYY-MM-DD`.
+   requirements of its three companions (`=X.Y.Z`). If the minor version
+   rises, set it in the requirement of `checks/standalone/Cargo.toml` too. Run
+   `cargo metadata --format-version 1 > /dev/null`, which brings `Cargo.lock`
+   in line: `cargo xtask` does not start before that. In `CHANGELOG.md`, give
+   the version's entry its date: `## [X.Y.Z] - YYYY-MM-DD`.
 2. Run `cargo xtask release-check vX.Y.Z` and `cargo xtask package`,
    commit, and push the commit to `main`, or merge it through a pull
    request. The release refuses a tag that is not on `main`.

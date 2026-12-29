@@ -696,6 +696,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   the relay's address, before it connects, so the application can bind
   it to an interface, address or port, and tune it with the usual socket
   methods and those of `local`, such as `local::set_keepalive_probes`.
+  Two options are set once the connection is made, whatever the call set:
+  small data is sent at once (`TCP_NODELAY`), and on Linux 6.15 and later the
+  system waits at most six seconds before it sends again.
 
   `local::bind_to_interface` binds the socket to an interface by its
   index, on Linux, Android and Apple's systems. `local::interface_index`
@@ -812,9 +815,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   to send again until the connection is confirmed. Once an exit relay was
   asked, no other address and no other path is tried: it suits a
   destination that answered a moment ago. A connection to an onion
-  service or a private address, one on a handle of `exit_allowing`, and
-  one that sets up the path a handle of `keeping_exit` keeps are made
-  before they are returned, as by `connect`.
+  service or a private address, one to an address (not a name) on a handle
+  of `exit_allowing`, and one that sets up the path a handle of
+  `keeping_exit` keeps are made before they are returned, as by `connect`.
 
 - **A large transfer beside short exchanges**: connections to one host may
   share a path through Tor, and a large transfer on it holds the others up.
@@ -975,7 +978,8 @@ next one of them that works is used. The way is left once none does.
 | The lookup of a bridge's server | 8 seconds, or 2 if the system's resolver found it before in the session |
 
 A running session looks every ten seconds whether its connections bring
-anything. One that is idle makes none, and is never taken for one that fails:
+anything. One that is idle makes none while its relay answers, and is never
+taken for one that fails:
 
 | Connections are tried and bring nothing | What the session does |
 |---|---|
@@ -1171,8 +1175,7 @@ use underneath::{Config, Reach, Session};
 
 /// Asks the application's own name server.
 async fn ask_our_server(name: &str) -> std::io::Result<Vec<IpAddr>> {
-    # let _ = name;
-    # unimplemented!()
+    todo!("ask it for the addresses of {name}")
 }
 
 fn with_our_resolver() -> std::io::Result<Session> {
@@ -1652,8 +1655,8 @@ runs for a second, with nothing extra to call:
 - **Loss and recovery of Tor connectivity are reported.** Once the client
   has started, `Event::Offline` reports that it has been unable to carry
   traffic for thirty seconds, or that neither its relay nor those used before
-  answer, with a `Blockage`, and `Event::Online`, within about a second, that
-  it can again. The client keeps retrying on its own; streams and lookups
+  answer, with a `Blockage`, and `Event::Online` that it can again, within about
+  a second of the first connection that works. The client keeps retrying on its own; streams and lookups
   through Tor wait or fail in the meantime. An automatic session may go
   another way after three minutes:
   [How a start goes](#how-a-start-goes) lists the events and what each
@@ -1661,15 +1664,18 @@ runs for a second, with nothing extra to call:
 
 - **A lost way into the Tor network is found again, by few relays.** Each
   relay that the client connects to learns the address it connects from, so
-  it keeps to a few and uses the first that works. When none does:
-  - three streams go ahead to find one, and the others wait for them;
-  - no more than three relays new to the client are tried, or taken, within a
-    minute, though bridges, which the application chose, are not counted;
+  it keeps to a few: it prefers six, in order, and uses the first that works.
+  When none does:
+  - up to three streams at a time go ahead to find one, and the others wait
+    for them;
+  - at most three relays new to the client are on trial or have answered
+    within the last minute. One that fails makes room for another at once;
   - while the system reports that there is no network, no stream goes ahead.
-    A relay used before is tried four times a second, so streams go on as
-    soon as the network is back.
+    The relays used before are tried in turn, a quarter of a second after each
+    failure, so streams go on soon after the network is back.
 
-  A stream that has waited for a minute fails with
+  None of this holds for bridges, which the application chose, nor for the
+  relays a client starts by. A stream that has waited for a minute fails with
   `ErrorKind::TorUnreachable`.
 
 - **A relay that goes silent is left in about ten seconds.** Neither side
@@ -1682,7 +1688,7 @@ runs for a second, with nothing extra to call:
 
   | What answers | What happens |
   |--------------|--------------|
-  | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute. If none answered the time before, the network may have come back a moment too late for this one, so both are tried once more first |
+  | Another relay, but not this one | The connection ends, and this relay is left alone for half a minute. If there may have been no network a moment before, it may have come back too late for this one, so both are tried once more first |
   | This relay, after less than ten seconds | The connection is kept until the system has sent again and three seconds more, or replaced at once if the system would not send within ten seconds. Where the system does not say when it sends, the connection has as long as it was silent |
   | This relay, after an outage of ten seconds or more | New streams enter by a relay the client had no connection to, for a minute. The connection has up to a minute to go on, and the streams open on it with it |
   | This relay, but this machine's address has changed | The connection is replaced, since nothing reaches it any more |
@@ -1690,42 +1696,48 @@ runs for a second, with nothing extra to call:
 
   A connection is slow to go on after an outage because both ends wait longer
   each time before they send again. Underneath limits that wait to six seconds
-  on this end, on Linux 6.15 and later, and cannot limit the relay's. Any relay
-  the client was connected to may be holding back so, without a sign of it, so
-  new streams go round all of those, up to five. An open stream that only
-  receives may therefore get nothing for about as long as the outage lasted once
-  the network is back: give a read a timeout if the application cannot wait
-  that long. The one entered by instead is
-  the next that the client prefers, and learns this machine's address as every
-  entry relay does. With bridges, there may be no
-  other way in, so new streams wait, and the connection is replaced if it does
-  not go on within about ten seconds.
+  on this end, on Linux 6.15 and later, and cannot limit the relay's. An open
+  stream that only receives may therefore get nothing for about as long as the
+  outage lasted once the network is back: give a read a timeout if the
+  application cannot wait that long.
+
+  Any relay the client was connected to may be holding back so, without a sign
+  of it, so new streams go round all of those, up to five. The one entered by
+  instead is the next that the client prefers, and learns this machine's address
+  as every entry relay does. With bridges, there may be no other way in, so new
+  streams wait, and the connection is replaced if it does not go on within about
+  ten seconds.
 
   A session that has lost its connection so, and has nothing to open, tries
-  the relays used before again every ten seconds, so that it can say when it
-  is back. A suspended one does not.
+  up to three of the relays used before again every ten seconds, so that it can
+  say when it is back. A suspended one does not.
 
   Streams on a connection that ends fail, as they do when any relay goes away.
   Android and the BSDs do not say what is acknowledged in a form Underneath
   reads, and a transport's own program holds its connection itself; there,
   a silent relay is noticed only when the system gives the connection up.
 
-- **A connection waits for no single path.** Each host's connections go on
-  paths of their own, called circuits, and one takes a second or more to
+- **A connection waits for no single path.** By default, each host's
+  connections go on paths of their own, called circuits, and one takes a second or more to
   build. So the session builds some before they are needed, and goes round
   those that are slow or fail:
 
   | What happens | What the session does |
   |---|---|
-  | A connection needs a circuit | It takes one built ahead, the fastest to build first, and another is built in its place. Two to ten are kept, by how many were used in the last minute, until an hour after the last connection |
-  | A circuit takes half as long again to build as they mostly do | A second is begun beside it. The first to be ready is taken, and the other kept for later |
-  | The exit relay does not answer for three times as long as connections mostly take to open, between two and five seconds | The connection is tried through another exit relay as well, and the first to answer is used |
-  | The exit relay fails, refuses the port, finds no address for the name or cannot reach the server | The connection is tried through another, up to four in all, each begun within ten seconds of the first |
+  | A connection needs a circuit | It takes one built ahead, the fastest to build first, and another is built in its place. Two to ten are kept for ports 80 and 443, by how many were used in the last minute, and one for each of up to four other sets of ports used lately, until an hour after the last connection |
+  | A circuit takes half as long again to build as they mostly do, between 750 milliseconds and five seconds | A second is begun beside it. The first to be ready is taken, and the other kept for later |
+  | The exit relay does not answer for three times as long as connections mostly take to open, between two and five seconds | The connection is tried on another circuit as well, and the first to answer is used |
+  | The exit relay fails, refuses the port, finds no address for the name or cannot reach the server | The connection is tried on another circuit, up to four in all. None is asked for later than ten seconds after the first |
   | The path itself goes away, as all do when the first relay does | The connection is tried on the next one, which is not counted as one of the four, up to eight in all |
   | The server refuses the connection | The call fails at once: another exit relay would not change it |
 
-  A circuit that a connection has used is never given to another host's, or
-  to another isolation key's. A server can see more than one connection
+  Another circuit goes through another exit relay, unless too few allow the
+  port. The limits hold for each address that is tried, and a handle of
+  `exit_allowing` that finds no exit for all its ports begins again without
+  them. A call that finds no circuit at all fails within a minute.
+
+  A circuit that a connection has used is never given to another isolation
+  key's, nor, on a handle without a key, to another host's. A server can see more than one connection
   arrive for one call, of which all but one close at once, as it can with any
   client that tries several addresses. One from `TcpStream::connect_early` is
   not tried again, since its data may have been sent, nor is one that has to
@@ -1745,26 +1757,26 @@ runs for a second, with nothing extra to call:
 ### Metrics
 
 `Session::metrics` returns a `Metrics`: how the session's connections fare at
-that moment, for an application that shows it. It never waits and starts
-nothing, so it can be read every second. The figures come from the traffic
+that moment, for an application that shows it. It reads what the session knows,
+waits for no network and starts nothing, so it can be read every second. The figures come from the traffic
 that passes anyway; nothing is sent to measure.
 
 ```rust,no_run
-# fn show(session: &underneath::Session) {
-use underneath::Condition;
+use underneath::{Condition, Session};
 
-let metrics = session.metrics();
-let state = match metrics.condition {
-    Condition::Online => "connected",
-    Condition::Starting => "connecting",
-    Condition::Stalled | Condition::Offline => "connection lost, trying again",
-    _ => "not connected",
-};
-println!("{state}: {} bytes received", metrics.bytes_received);
-if let Some(round_trip) = metrics.relay_round_trip {
-    println!("the first relay is {} ms away", round_trip.as_millis());
+fn show(session: &Session) {
+    let metrics = session.metrics();
+    let state = match metrics.condition {
+        Condition::Online => "connected",
+        Condition::Starting => "connecting",
+        Condition::Stalled | Condition::Offline => "connection lost, trying again",
+        _ => "not connected",
+    };
+    println!("{state}: {} bytes received", metrics.bytes_received);
+    if let Some(round_trip) = metrics.relay_round_trip {
+        println!("the first relay is {} ms away", round_trip.as_millis());
+    }
 }
-# }
 ```
 
 | Field | What it says | Kind |
@@ -1772,29 +1784,30 @@ if let Some(round_trip) = metrics.relay_round_trip {
 | `condition` | What the way into the Tor network is like, as below | Now |
 | `relay_connections` | How many connections to relays are open. One is usual | Now |
 | `relay_round_trip` | How long data takes to the first relay and back, as the system measures it | Last known |
-| `circuits_ready` | Paths built and not used yet | Now |
+| `circuits_ready` | Paths built and not used yet, for any port | Now |
 | `circuits_building` | Paths being built | Now |
 | `circuits_built`, `circuits_failed` | Paths that were built, and that could not be | Total |
 | `circuit_build_time` | How long a path takes to build | Median of the last 32 |
-| `streams_opened`, `streams_failed` | Connections through an exit relay that opened, and that failed to. Not lookups, nor a call the application stopped waiting for | Total |
-| `streams_retried` | How often another exit relay was tried, for a connection or a lookup | Total |
-| `stream_open_time` | How long a connection takes to open, from the call to the answer. Not one opened early | Median of the last 32 |
+| `streams_opened`, `streams_failed` | Connections through an exit relay that opened, and that failed to, one for each address tried. Not lookups, nor a call the application stopped waiting for. One opened early counts as opened once it is returned | Total |
+| `streams_retried` | How often another circuit was tried, for a connection or a lookup | Total |
+| `stream_open_time` | How long a connection to one address takes to open, with all its tries, once the session has started. Not one from `connect_early` | Median of the last 32 |
 | `onion_streams_opened`, `onion_streams_failed` | The same of connections to onion services | Total |
 | `onion_streams_retried` | How often an onion service was asked again, having not answered for twenty seconds | Total |
 | `onion_stream_open_time` | How long a connection to an onion service takes to open, mostly longer than another | Median of the last 32 |
-| `bytes_received`, `bytes_sent` | What came from relays and went to them, with all that Tor itself sends | Total |
+| `bytes_received`, `bytes_sent` | What came from relays and went to them, with all that Tor itself sends, but not what a bridge's transport adds | Total |
 
 A total counts from the start of the session and never falls, also when the Tor
 client is started again: for a rate, take the difference of two readings. A
 time is `None` until there is something to go by. `relay_round_trip` is also
-`None` while no relay is connected, and stays `None` where the system does not say, as on Android and the BSDs, and behind a
-transport's own program. The circuit figures are of paths to exit relays, not
-of those to onion services: an application that uses onion services alone sees
-next to none.
+`None` while no relay is connected, and stays `None` where the system does not
+say, as on Android and the BSDs, and behind a transport's own program. The
+circuit figures are of paths to exit relays, not of those to onion services: an
+application that uses onion services alone sees only the few built as the
+session starts.
 
 | `Condition` | What it means |
 |---|---|
-| `NotStarted` | The session has not started, or has stopped |
+| `NotStarted` | The session has not started, or has stopped, or a change of its way failed and nothing tries again until the next connection |
 | `Starting` | It is connecting to the Tor network |
 | `Online` | It carries traffic, as far as it knows |
 | `Stalled` | The relay went silent, and the session is finding out whether it or the network is gone. New connections wait, for a few seconds mostly |
@@ -1957,7 +1970,9 @@ A separate proof runs each scenario through the live Tor network under
   socket, and any `io_uring`;
 - a socket bound to a public address, to a private address the scenario
   did not name, or to every interface, except for the route probe for
-  datagrams and the local ports a scenario assigns to relay connections;
+  datagrams, the local ports a scenario assigns to relay connections, and the
+  check that this machine still has the address of a silent connection to a
+  relay, whose socket neither connects nor listens;
 - a listener on anything but the private address it was bound to;
 - a second opening of a file of the user database (the first opening of
   each is the Tor client's single lookup of the user and their group at
@@ -1985,7 +2000,7 @@ receive.
 
 A lab repeats this on a private Tor network, for what the live network cannot
 show the same way to everyone. In a container with no other network, the
-distribution's C Tor runs three directory authorities, five exit relays and a
+distribution's C Tor runs three directory authorities, fourteen exit relays and a
 bridge with an obfs4 port and the Tor Project's webtunnel and meek servers
 behind a web server, alongside a destination for the exits, a stand-in for the
 service that gives bridges, a resolver that gives the exits the destination's
@@ -2142,7 +2157,7 @@ It is tested on every platform below, and supported on those alone:
 |---|---|---|
 | Linux, glibc | x86_64, arm64 | the platform checks, on a machine of each; the shared checks, on x86_64 |
 | Linux, musl | x86_64, arm64 | the offline tests of the workspace, with every feature and SQLite built in, in Alpine, on a machine of each |
-| Linux, glibc | armv7, ppc64le, s390x | the offline tests of the crate and of `underneath-transports`, with SQLite built in, under emulation, except the few the emulator cannot run |
+| Linux, glibc | armv7, ppc64le, s390x | the offline tests of the crate, of `underneath-transports` and of `underneath-system`, with SQLite built in, under emulation, except the few the emulator cannot run |
 | macOS | arm64, x86_64 | the platform checks, on a machine of each |
 | Windows | x86_64, arm64 | the platform checks, on a machine of each, with SQLite built in; on x86_64, also built and linted with MinGW-w64 and tested under Wine |
 
