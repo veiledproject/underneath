@@ -114,10 +114,11 @@ impl TcpStream {
     /// handle with one, the key's streams share its circuits.
     ///
     /// Through Tor, an exit relay that fails the connection or does not answer
-    /// is gone round: the connection is tried through others, up to four in
-    /// all. The destination may then see more than one connection, of which
-    /// all but the one returned close at once. If the destination refuses, no
-    /// other is tried.
+    /// is gone round: the connection to an address is tried on other circuits,
+    /// up to four in all, not counting those that are lost under it, and
+    /// through other exit relays where enough allow the port. The destination
+    /// may then see more than one connection, of which all but the one returned
+    /// close at once. If the destination refuses, no other is tried.
     ///
     /// # Errors
     ///
@@ -151,9 +152,10 @@ impl TcpStream {
     ///   `connect` takes another path.
     ///
     /// A stream may also be connected already when this returns it. It
-    /// always is to an onion service or a private address, and on a handle
-    /// of [`Net::exit_allowing`], and it is where a connection sets up the
-    /// path that a handle of [`Net::keeping_exit`] keeps.
+    /// always is to an onion service or a private address, and to an address,
+    /// not a name, on a handle of [`Net::exit_allowing`], and it is where a
+    /// connection sets up the path that a handle of [`Net::keeping_exit`]
+    /// keeps.
     ///
     /// # Errors
     ///

@@ -19,11 +19,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
-use underneath_system::tcp::{Awaiting, Connection, Resending, connection, limit_resending};
+use underneath_system::tcp::{Awaiting, Connection, connection, limit_resending};
 
 use super::entries::{Entries, Linked};
 use crate::direct::ConnectRelay;
-use crate::metrics::Counts;
+use crate::metrics::RoundTrip;
 
 /// A connection to a relay or a bridge that fails once its other end has
 /// gone silent and is of no more use.
@@ -32,7 +32,7 @@ pub(super) struct Link {
     relay: SocketAddr,
     entries: Entries,
     connect: Arc<dyn ConnectRelay>,
-    counts: Arc<Counts>,
+    round_trip: RoundTrip,
     silence: Silence,
     resends: Resends,
     /// Finds out about the connection while it is silent, and is done once
@@ -49,7 +49,7 @@ impl Link {
         relay: SocketAddr,
         entries: Entries,
         connect: Arc<dyn ConnectRelay>,
-        counts: Arc<Counts>,
+        round_trip: RoundTrip,
     ) -> Self {
         // What is written is whole already, and small data is not to wait for
         // an acknowledgement of what came before. With a transport, the length
@@ -65,7 +65,7 @@ impl Link {
             _linked: entries.link(relay),
             entries,
             connect,
-            counts,
+            round_trip,
             silence: Silence::default(),
             resends: Resends::default(),
             doubt: None,
@@ -75,15 +75,15 @@ impl Link {
     /// Fails once the connection is to be given up, and has the task woken
     /// when it is.
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        while let Some(change) = self
-            .silence
-            .poll(cx, &self.stream, &self.counts, &self.resends)
+        while let Some(change) =
+            self.silence
+                .poll(cx, &self.stream, &self.round_trip, &self.resends)
         {
             if let Some(doubt) = self.doubt.take() {
                 doubt.abort();
             }
             if change == Change::Answering {
-                self.entries.answers();
+                self.entries.answers(self.relay);
             } else {
                 let (entries, relay) = (self.entries.clone(), self.relay);
                 let connect = Arc::clone(&self.connect);
@@ -101,10 +101,31 @@ impl Link {
             && Pin::new(doubt).poll(cx).is_ready()
         {
             self.doubt = None;
+            // What the system knows now counts, not what it did when last
+            // looked at.
+            if self
+                .silence
+                .goes_on(|| Silence::awaited(&self.stream, &self.round_trip, &self.resends))
+            {
+                self.entries.answers(self.relay);
+                return Ok(());
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "the relay went silent",
             ));
+        }
+        Ok(())
+    }
+
+    /// Does as [`Link::check`] before something is written, and has the
+    /// connection looked at from here on, since that is to be acknowledged.
+    fn check_to_write(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        // First, since it may find that what was written before is no longer
+        // awaited, and look no more.
+        self.check(cx)?;
+        if self.silence.wrote() {
+            self.check(cx)?;
         }
         Ok(())
     }
@@ -135,8 +156,7 @@ impl AsyncWrite for Link {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.silence.wrote();
-        self.check(cx)?;
+        self.check_to_write(cx)?;
         Pin::new(&mut self.stream).poll_write(cx, data)
     }
 
@@ -145,8 +165,7 @@ impl AsyncWrite for Link {
         cx: &mut Context<'_>,
         data: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        self.silence.wrote();
-        self.check(cx)?;
+        self.check_to_write(cx)?;
         Pin::new(&mut self.stream).poll_write_vectored(cx, data)
     }
 
@@ -165,9 +184,6 @@ impl AsyncWrite for Link {
 
 /// How often a connection that awaits an acknowledgement is looked at.
 const LOOK: Duration = Duration::from_secs(1);
-
-/// How late something may be noticed for that.
-pub(super) const SEEN_IN: Duration = LOOK;
 
 /// How long nothing may arrive while an acknowledgement is awaited. The
 /// system has sent the data again several times by then, on all but the
@@ -192,7 +208,14 @@ pub(super) struct Silent {
 /// When the system last sent again what a connection's other end did not
 /// acknowledge, kept up to date while something is awaited.
 #[derive(Clone, Default)]
-pub(super) struct Resends(Arc<Mutex<Option<Resent>>>);
+pub(super) struct Resends(Arc<Mutex<Resending>>);
+
+#[derive(Default)]
+struct Resending {
+    last: Option<Resent>,
+    /// When the connection was last looked at.
+    looked: Option<Instant>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Resent {
@@ -200,6 +223,8 @@ pub(super) struct Resent {
     times: u64,
     /// When the last time was seen.
     pub(super) at: Instant,
+    /// When the connection was looked at before that, and it had not yet.
+    pub(super) after_look: Option<Instant>,
     /// How long after that the next one comes.
     after: Duration,
 }
@@ -214,17 +239,21 @@ impl Resent {
 impl Resends {
     /// Returns the last time, or `None` where the system does not say.
     pub(super) fn last(&self) -> Option<Resent> {
-        *crate::locked(&self.0)
+        crate::locked(&self.0).last
     }
 
-    pub(super) fn note(&self, told: Option<Resending>) {
-        let mut last = crate::locked(&self.0);
-        *last = told.map(|Resending { times, after, .. }| Resent {
-            times,
-            at: last
-                .filter(|last| last.times == times)
-                .map_or_else(Instant::now, |last| last.at),
-            after,
+    pub(super) fn note(&self, told: Option<underneath_system::tcp::Resending>) {
+        let mut state = crate::locked(&self.0);
+        let now = Instant::now();
+        let before = state.looked.replace(now);
+        state.last = told.map(|told| {
+            let same = state.last.filter(|last| last.times == told.times);
+            Resent {
+                times: told.times,
+                at: same.map_or(now, |last| last.at),
+                after_look: same.map_or(before, |last| last.after_look),
+                after: told.after,
+            }
         });
     }
 }
@@ -250,11 +279,45 @@ struct Silence {
 }
 
 impl Silence {
-    /// Notes that something was written, which is to be acknowledged.
-    fn wrote(&mut self) {
-        if self.look.is_none() {
+    /// Notes that something is written, which is to be acknowledged. Returns
+    /// whether that is what has the connection looked at.
+    fn wrote(&mut self) -> bool {
+        let looks = self.look.is_some();
+        if !looks {
             self.look = Some(Box::pin(tokio::time::sleep(LOOK)));
         }
+        !looks
+    }
+
+    /// Returns whether anything has arrived since the connection went silent,
+    /// or nothing is awaited any more. It is then silent no longer.
+    fn goes_on(&mut self, awaiting: impl Fn() -> Option<Awaiting>) -> bool {
+        let arrived = match awaiting() {
+            Some(Awaiting::Answer(arrived)) => Some(arrived),
+            _ => None,
+        };
+        if arrived.is_some() && arrived == self.seen.map(|(before, _)| before) {
+            return false;
+        }
+        self.seen = arrived.map(|arrived| (arrived, Instant::now()));
+        self.silent = false;
+        true
+    }
+
+    /// Returns what the system says is awaited on `stream`, and notes the rest
+    /// of what it says.
+    fn awaited(stream: &TcpStream, noted: &RoundTrip, resends: &Resends) -> Option<Awaiting> {
+        let Connection {
+            awaiting,
+            round_trip,
+            resending,
+            ..
+        } = connection(stream)?;
+        resends.note(resending);
+        if let Some(round_trip) = round_trip {
+            noted.note(round_trip);
+        }
+        Some(awaiting)
     }
 
     /// Looks at `stream` when it is time to, returns a change if there is
@@ -263,23 +326,11 @@ impl Silence {
         &mut self,
         cx: &mut Context<'_>,
         stream: &TcpStream,
-        counts: &Counts,
+        round_trip: &RoundTrip,
         resends: &Resends,
     ) -> Option<Change> {
         let gone = || stream.local_addr().is_ok_and(crate::direct::is_gone);
-        self.poll_with(cx, gone, || {
-            let Connection {
-                awaiting,
-                round_trip,
-                resending,
-                ..
-            } = connection(stream)?;
-            resends.note(resending);
-            if let Some(round_trip) = round_trip {
-                counts.round_trip(round_trip);
-            }
-            Some(awaiting)
-        })
+        self.poll_with(cx, gone, || Self::awaited(stream, round_trip, resends))
     }
 
     /// Does as [`Silence::poll`], where `gone` says whether the machine has lost
@@ -367,6 +418,22 @@ mod tests {
         // It is told once, and answers as soon as anything arrives.
         let (change, took) = next(&mut silence, || Some(Awaiting::Answer(8))).await;
         assert_eq!((change, took), (Change::Answering, LOOK));
+    }
+
+    /// An acknowledgement that came since the last look counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_goes_on_if_anything_arrived_since() {
+        for (now, goes_on) in [
+            (Some(Awaiting::Answer(7)), false),
+            (Some(Awaiting::Answer(8)), true),
+            (Some(Awaiting::Nothing), true),
+        ] {
+            let mut silence = Silence::default();
+            silence.wrote();
+            next(&mut silence, || Some(Awaiting::Answer(7))).await;
+            assert_eq!(silence.goes_on(|| now), goes_on);
+            assert_eq!(silence.silent, !goes_on);
+        }
     }
 
     #[tokio::test(start_paused = true)]

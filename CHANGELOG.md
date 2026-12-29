@@ -21,30 +21,34 @@ follows Underneath's pin, as the guide's Building section says.
 - `Session::metrics` says how a session's connections fare, for an application
   that shows it: a `Metrics` with a `Condition`, the paths ready and built, how
   long paths and connections take, those to onion services apart from the
-  others, how far away the first relay is, and the bytes moved. Nothing is sent to measure, and no figure names a server or a
-  relay. The guide's new section "Metrics" describes each.
+  others, how far away the first relay is, and the bytes moved. Nothing is sent
+  to measure, and no figure names a server or a relay. The guide's new section
+  "Metrics" describes each.
 
 ### Changed
 
 - A connection to a host the session has not reached lately mostly begins at
-  once. It takes a circuit built before it was needed, of which two to ten are
-  kept ready, by how many are used. Before, it often waited for one to be
-  built, a second or more.
+  once. It takes a circuit built before it was needed. Two to ten are kept
+  ready for web ports, by how many are used, and some for other ports used
+  lately. Before, it often waited for one to be built, a second or more.
 - A connection no longer waits for one slow or failing path. When a circuit is
   late, a second is built beside it. When an exit relay fails, or does not
-  answer within two to five seconds, the connection or lookup is tried through
-  another, up to four begun within ten seconds. An answer that is the server's
-  own, such as a refused connection, still ends the call at once.
+  answer within two to five seconds, the connection or lookup is tried on
+  another circuit, through another exit relay where there is one, up to four
+  times in all. No further one is asked for once ten seconds have passed. The
+  destination may see more than one connection for one call. An answer that is
+  the server's own, such as a refused connection, still ends the call at once.
 - A client whose relays all fail at once goes to few others. A stream that
-  needs a circuit then waits until one of the first three has built one, and
-  no more than three new relays are tried, or taken, within a minute, not
-  counting those the client starts by. Before, each circuit under way could
-  go to a relay of its own, and every such relay learns where the client is.
-  With bridges, only the first of the two holds.
+  needs a circuit then waits while three others look for a relay that works,
+  and at most three new relays are on trial or have answered within the last
+  minute, not counting those the client starts by. Before, each circuit under
+  way could go to a relay of its own, and every such relay learns where the
+  client is. Bridges, which the application chose, are not limited.
 - Streams go on soon after a network that was gone is back. While the system
-  reports none, they wait, for up to a minute, and a relay the client has
-  used before is tried four times a second. Before, the Tor client could
-  leave its relays alone for half a minute or more after it was back.
+  reports none, they wait, for up to a minute, and the relays the client has
+  used before are tried in turn, a quarter of a second apart. Before, the Tor
+  client could leave its relays alone for half a minute or more after it was
+  back. This does not hold with bridges.
 - The Tor client prefers six relays to enter by, in order, not three. It still
   uses the first that works, and goes on at full speed when the first three
   fail.
@@ -52,25 +56,29 @@ follows Underneath's pin, as the guide's Building section says.
   Streams on it hung until the application gave up, and new ones were still
   put on it. Now, once nothing it was sent is acknowledged for five seconds,
   new streams wait while it and up to three relays used before are tried. If
-  one answers, the connection ends, with the streams on it, and new streams go
-  on by a relay that answers. If none does, the network is gone, and the
-  connection is kept for up to a minute, so open streams outlast a short
+  only another answers, the connection ends, with the streams on it. If the
+  relay itself does, the connection ends unless it goes on within seconds. New
+  streams then go on by a relay that answers. If none does, the network is gone,
+  and the connection is kept for up to a minute, so open streams outlast a short
   outage. This also holds for bridges, except behind a transport's own
   program. It needs Linux, macOS, iOS or Windows.
-- After an outage of ten seconds or more, new streams are served within about a
-  second of the network's return. The relay can take as long as the outage
+- After an outage of ten seconds or more, new streams go on within seconds of
+  the network's return. The relay can take as long as the outage
   lasted to send again on an open connection, so new streams enter by another
   relay for a minute, while the open ones have up to a minute to go on where
   they are. With bridges, new streams wait for the connection instead.
-- Streams go on within about two seconds of the machine's move to another
-  network, such as from Wi-Fi to a mobile one. A connection whose address the
-  machine no longer has is replaced at once, not first waited on as silent.
+- Streams go on within seconds of the machine's move to another network, such
+  as from Wi-Fi to a mobile one. A connection whose address the machine no
+  longer has is looked into after one second, not five, and replaced once a
+  relay answers.
 - `Event::Offline` is reported within about twenty seconds of the network
-  going silent, and `Event::Online` within about a second of its return. They
-  took up to forty and ten seconds, and a silent network was not noticed until
-  the system gave a connection up.
+  going silent, and `Event::Online` within about a second of the first
+  connection that works again. They took up to forty and ten seconds, and a
+  silent network was not noticed until the system gave a connection up.
 - Small data to a relay is sent at once, not held back until what came before
-  it is acknowledged.
+  it is acknowledged, and on Linux 6.15 and later the system waits at most six
+  seconds before it sends again. Both are set after the application's
+  `Config::on_relay_socket` has run.
 
 ## [0.2.7] - 2026-12-28
 

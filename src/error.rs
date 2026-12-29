@@ -78,8 +78,8 @@ pub enum ErrorKind {
     /// does not allow that address or port.
     ///
     /// [`TcpStream::connect`](crate::net::TcpStream::connect) has then tried
-    /// others already, up to four in all. A connection that has to use one
-    /// exit relay, or was returned early, tried only its own.
+    /// others already where it could, up to four in all. A connection that has
+    /// to use one exit relay, or was returned early, tried only its own.
     ExitRefused,
     /// The connection through Tor took too long: the destination, or the
     /// relay that connects to it, did not answer in time.

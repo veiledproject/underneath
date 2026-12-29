@@ -9,7 +9,7 @@
 //! A key without a circuit takes the spare that was built the fastest, or
 //! waits for the next to be built. A circuit that is late is not waited for
 //! alone: another is begun beside it, and the one that comes second is a
-//! spare. So nothing that is built is wasted, and what a caller that gave up
+//! spare. So little that is built is wasted, and what a caller that gave up
 //! had asked for serves the next one.
 //!
 //! What is measured is what happens anyway: how long the circuits that are
@@ -66,9 +66,13 @@ const MOST_RACED: usize = 2;
 /// streams go on.
 const MOST_OF_ONE: usize = 32;
 
-/// How long a caller waits for the circuit that another of its key seeks: as
-/// long as Arti takes at most to build one.
-const JOINED_FOR: Duration = Duration::from_secs(60);
+/// How long a caller seeks a circuit, or waits for the one that another of its
+/// key seeks: as long as Arti takes at most to build one. Without it, builds
+/// that fail in turns, each while another is under way, would go on for ever.
+const SOUGHT_FOR: Duration = Duration::from_secs(60);
+
+/// For how many keys circuits are sought at once. Past it, a caller fails.
+const MOST_SOUGHT: usize = 4096;
 
 /// How many keys hold circuits. Past it, the one that got its circuit
 /// longest ago lets it go, and its next stream takes another.
@@ -176,6 +180,9 @@ struct Shared<B: Build> {
 }
 
 struct State<C> {
+    /// Changes when every circuit is let go of, so that one begun before is
+    /// not taken in after.
+    era: u64,
     held: HashMap<Apart, Vec<Held<C>>>,
     spares: Vec<Spare<C>>,
     /// The keys for which a caller seeks a circuit.
@@ -209,6 +216,7 @@ struct Seeking {
 struct Held<C> {
     circuit: C,
     since: Instant,
+    long_lived: bool,
 }
 
 /// A circuit that no stream has used.
@@ -265,10 +273,12 @@ enum Came<T, C> {
 enum Next<C> {
     Take(C),
     /// Another caller seeks a circuit for the same key, and says here if it
-    /// fails.
-    Join(Arc<OnceLock<ErrorKind>>),
+    /// fails, which goes for this one too if it asks for the same ports.
+    Join(Arc<OnceLock<ErrorKind>>, bool),
     /// None does, so this one is to, and says here if it fails.
     Seek(Arc<OnceLock<ErrorKind>>),
+    /// Too many seek one already.
+    Fail,
 }
 
 impl<B: Build> Circuits<B> {
@@ -277,6 +287,7 @@ impl<B: Build> Circuits<B> {
             build,
             counts,
             state: Mutex::new(State {
+                era: 0,
                 held: HashMap::new(),
                 spares: Vec::new(),
                 sought: Vec::new(),
@@ -297,8 +308,10 @@ impl<B: Build> Circuits<B> {
     /// Returns how many circuits are ready, and how many are being built.
     pub(super) fn count(&self) -> (usize, usize) {
         let state = locked(&self.0.state);
+        let now = Instant::now();
         let ready = state.spares.iter();
-        let ready = ready.filter(|spare| self.0.build.is_open(&spare.circuit));
+        let ready = ready
+            .filter(|spare| now - spare.built < SPARE_FOR && self.0.build.is_open(&spare.circuit));
         (ready.count(), state.building)
     }
 
@@ -440,20 +453,24 @@ impl<B: Build> Circuits<B> {
     ///
     /// # Errors
     ///
-    /// Fails once every circuit built for it has.
+    /// Fails once every circuit built for it has, or none was in [`SOUGHT_FOR`].
     pub(super) async fn get(
         &self,
         apart: &Apart,
         ports: &[TargetPort],
         but: &[B::Circuit],
     ) -> Result<B::Circuit, Error> {
-        let until = Instant::now() + JOINED_FOR;
+        let until = Instant::now() + SOUGHT_FOR;
         loop {
             let mut changed = pin!(self.0.changed.notified());
             changed.as_mut().enable();
             match self.next(apart, ports, but) {
                 Next::Take(circuit) => return Ok(circuit),
-                Next::Join(failed) => {
+                Next::Fail => {
+                    let many = std::io::Error::other("too many connections wait for a circuit");
+                    return Err(Error::io(ErrorKind::Failed, many));
+                }
+                Next::Join(failed, is_same) => {
                     let waited = tokio::time::timeout_at(until, changed).await;
                     // The other may be waiting to be polled itself, so whoever
                     // finds a circuit takes it, and then it is there for both.
@@ -461,7 +478,7 @@ impl<B: Build> Circuits<B> {
                         self.refill();
                         return Ok(circuit);
                     }
-                    if let Some(kind) = failed.get() {
+                    if let Some(kind) = failed.get().filter(|_| is_same) {
                         return Err(Error::new(*kind));
                     }
                     if waited.is_err() {
@@ -473,7 +490,7 @@ impl<B: Build> Circuits<B> {
                         shared: &self.0,
                         failed: &failed,
                     };
-                    let sought = self.seek(apart, ports, but).await;
+                    let sought = self.seek(apart, ports, but, until).await;
                     if let Err(error) = &sought {
                         let _ = failed.set(error.kind());
                     }
@@ -518,6 +535,7 @@ impl<B: Build> Circuits<B> {
             let mut state = locked(&self.0.state);
             state.held.clear();
             state.spares.clear();
+            state.era += 1;
         }
         self.0.abandoned.notify_waiters();
     }
@@ -538,7 +556,11 @@ impl<B: Build> Circuits<B> {
             other.apart == *apart && ports.iter().all(|port| other.ports.contains(port))
         });
         if let Some(same) = same {
-            return Next::Join(Arc::clone(&same.failed));
+            let is_same = same.ports.iter().all(|port| ports.contains(port));
+            return Next::Join(Arc::clone(&same.failed), is_same);
+        }
+        if state.sought.len() >= MOST_SOUGHT {
+            return Next::Fail;
         }
         let failed = Arc::default();
         state.sought.push(Seeking {
@@ -561,10 +583,12 @@ impl<B: Build> Circuits<B> {
         any: bool,
     ) -> Option<B::Circuit> {
         let build = &self.0.build;
+        let long_lived = build.is_long_lived(ports);
         let now = Instant::now();
         let mut held = state.held.get(apart)?.iter();
         let held = held.find(|each| {
             now - each.since < USED_FOR
+                && (each.long_lived || !long_lived)
                 && build.is_open(&each.circuit)
                 && build.allows(&each.circuit, ports)
                 && !but.iter().any(|other| B::is_same(&each.circuit, other))
@@ -582,16 +606,23 @@ impl<B: Build> Circuits<B> {
         but: &[B::Circuit],
         any: bool,
     ) -> Option<B::Circuit> {
-        let held = self.holds(&locked(&self.0.state), apart, ports, but, any);
-        held.or_else(|| self.take(apart, ports, if any { &[] } else { but }))
+        // Under one lock, so that two callers of a key take one between them.
+        let mut state = locked(&self.0.state);
+        let held = self.holds(&state, apart, ports, but, any);
+        held.or_else(|| self.take(&mut state, apart, ports, if any { &[] } else { but }))
     }
 
     /// Takes the spare that suits `ports`, leaves through no exit relay of
     /// `but` and was built the fastest, for `apart`.
-    fn take(&self, apart: &Apart, ports: &[TargetPort], but: &[B::Circuit]) -> Option<B::Circuit> {
+    fn take(
+        &self,
+        state: &mut State<B::Circuit>,
+        apart: &Apart,
+        ports: &[TargetPort],
+        but: &[B::Circuit],
+    ) -> Option<B::Circuit> {
         let build = &self.0.build;
         let long_lived = build.is_long_lived(ports);
-        let mut state = locked(&self.0.state);
         let now = Instant::now();
         state.tidy(now, |circuit| build.is_open(circuit));
         let fastest = state
@@ -607,7 +638,11 @@ impl<B: Build> Circuits<B> {
             })
             .min_by_key(|(_, spare)| spare.took)
             .map(|(place, _)| place)?;
-        let circuit = state.spares.swap_remove(fastest).circuit;
+        let Spare {
+            circuit,
+            long_lived,
+            ..
+        } = state.spares.swap_remove(fastest);
         if !state.held.contains_key(apart) && state.held.len() >= MOST_HELD {
             let oldest = state
                 .held
@@ -626,24 +661,27 @@ impl<B: Build> Circuits<B> {
         held.push(Held {
             circuit: circuit.clone(),
             since: now,
+            long_lived,
         });
         Some(circuit)
     }
 
     /// Takes a spare for `apart`, or has a circuit built, and another once
-    /// that is late.
+    /// that is late, up to `last`.
     async fn seek(
         &self,
         apart: &Apart,
         ports: &[TargetPort],
         but: &[B::Circuit],
+        last: Instant,
     ) -> Result<B::Circuit, Error> {
         {
             let mut state = locked(&self.0.state);
             // As many as could matter.
-            if state.taken.len() < MOST_SPARES {
-                state.taken.push_back(Instant::now());
+            if state.taken.len() >= MOST_SPARES {
+                state.taken.pop_front();
             }
+            state.taken.push_back(Instant::now());
             if !are_common(ports) {
                 state.others.retain(|(others, _)| others != ports);
                 if state.others.len() >= OTHERS {
@@ -652,7 +690,10 @@ impl<B: Build> Circuits<B> {
                 state.others.push((ports.to_vec(), Instant::now()));
             }
         }
+        // What is built becomes a spare even if this caller gives up.
+        self.have_looked_after();
         let mut built: Vec<JoinHandle<Result<(), Error>>> = Vec::new();
+        let mut failed = None;
         let mut counted_on = None;
         let mut begun = 0;
         let mut late = None;
@@ -667,6 +708,9 @@ impl<B: Build> Circuits<B> {
                 return Ok(circuit);
             }
             let now = Instant::now();
+            if now >= last {
+                return Err(failed.unwrap_or_else(|| Error::new(ErrorKind::TimedOut)));
+            }
             // One being built ahead serves as well, unless another caller
             // already counts on it.
             if counted_on.is_none() && begun == 0 {
@@ -689,6 +733,7 @@ impl<B: Build> Circuits<B> {
             }
             // One wait is enough once there are as many as may be.
             let until = late.filter(|at| *at > now && built.len() < MOST_RACED);
+            let until = until.map_or(last, |at| at.min(last));
             let ended = std::future::poll_fn(|cx| {
                 if changed.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(None);
@@ -701,21 +746,18 @@ impl<B: Build> Circuits<B> {
                 });
                 ended.map_or(Poll::Pending, |ended| Poll::Ready(Some(ended)))
             });
-            let ended = match until {
-                Some(at) => tokio::time::timeout_at(at, ended).await.unwrap_or(None),
-                None => ended.await,
-            };
+            let ended = tokio::time::timeout_at(until, ended).await.unwrap_or(None);
             let Some((place, ended)) = ended else {
                 continue;
             };
             drop(built.swap_remove(place));
             // One that was built may have gone to another caller, whose own
             // is then on its way.
-            if let Ok(Err(error)) = ended
-                && built.is_empty()
-                && counted_on.is_none()
-            {
-                return Err(error);
+            if let Ok(Err(error)) = ended {
+                if built.is_empty() && counted_on.is_none() {
+                    return Err(error);
+                }
+                failed = Some(error);
             }
         }
     }
@@ -733,10 +775,15 @@ impl<B: Build> Circuits<B> {
         } else {
             ports
         };
-        let going = Going::new(&self.0, &ports, purpose)?;
+        let going = Going::new(&self.0, &mut locked(&self.0.state), &ports, purpose)?;
+        Some(self.begin(ports, going))
+    }
+
+    /// Builds a circuit that allows `ports`, which `going` counts.
+    fn begin(&self, ports: Vec<TargetPort>, going: Going<B>) -> JoinHandle<Result<(), Error>> {
         let weak = Arc::downgrade(&self.0);
         let shared = Arc::clone(&self.0);
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let began = Instant::now();
             let long_lived = shared.build.is_long_lived(&ports);
             let built = {
@@ -763,8 +810,9 @@ impl<B: Build> Circuits<B> {
             };
             let built = built.map(|circuit| {
                 let mut state = locked(&shared.state);
-                // Those that callers wait for come on top.
-                if state.spares.len() < MOST_SPARES + MOST_BUILT {
+                // One begun before all were let go of may lead over what was
+                // left then. Those that callers wait for come on top.
+                if state.era == going.era && state.spares.len() < MOST_SPARES + MOST_BUILT {
                     state.spares.push(Spare {
                         circuit,
                         built: Instant::now(),
@@ -776,13 +824,13 @@ impl<B: Build> Circuits<B> {
             drop(going);
             shared.changed.notify_waiters();
             built
-        }))
+        })
     }
 
     /// Has as many spares built as there should be, and looked after.
     fn refill(&self) {
         let common = COMMON.map(TargetPort::ipv4);
-        let missing: Vec<Vec<TargetPort>> = {
+        let begun: Vec<_> = {
             let build = &self.0.build;
             if build.is_asleep() {
                 return;
@@ -807,21 +855,35 @@ impl<B: Build> Circuits<B> {
                     || expected.any(|ports| build.allows(&spare.circuit, ports))
             });
             let there = |ports: &[TargetPort]| {
+                let long_lived = build.is_long_lived(ports);
                 let built = state.spares.iter();
-                let built = built.filter(|spare| build.allows(&spare.circuit, ports));
+                let built = built.filter(|spare| {
+                    (spare.long_lived || !long_lived) && build.allows(&spare.circuit, ports)
+                });
                 let ahead = state.ahead.iter().filter(|others| *others == ports);
                 built.count() + ahead.count()
             };
             let others = state.others.iter().map(|(ports, _)| ports);
             let others = others.filter(|ports| there(ports) == 0).cloned();
             let missing = state.wanted(now).saturating_sub(there(&common));
-            others
+            let missing: Vec<_> = others
                 .chain(std::iter::repeat_n(common.to_vec(), missing))
-                .collect()
+                .collect();
+            // Counted under the same lock, or two callers would build the same.
+            let begun = missing.into_iter().map_while(|ports| {
+                let going = Going::new(&self.0, &mut state, &ports, Purpose::Ahead)?;
+                Some((ports, going))
+            });
+            begun.collect()
         };
-        for ports in missing {
-            drop(self.build(ports, Purpose::Ahead));
+        for (ports, going) in begun {
+            drop(self.begin(ports, going));
         }
+        self.have_looked_after();
+    }
+
+    /// Has the spares looked after, unless they are.
+    fn have_looked_after(&self) {
         if !std::mem::replace(&mut locked(&self.0.state).looked_after, true) {
             tokio::spawn(look_after(Arc::downgrade(&self.0)));
         }
@@ -868,13 +930,19 @@ enum Purpose {
 /// A circuit being built, counted until it is done or has failed.
 struct Going<B: Build> {
     shared: Weak<Shared<B>>,
+    /// The era it was begun in.
+    era: u64,
     /// Its ports, if no caller asked for it.
     ahead: Option<Vec<TargetPort>>,
 }
 
 impl<B: Build> Going<B> {
-    fn new(shared: &Arc<Shared<B>>, ports: &[TargetPort], purpose: Purpose) -> Option<Self> {
-        let mut state = locked(&shared.state);
+    fn new(
+        shared: &Arc<Shared<B>>,
+        state: &mut State<B::Circuit>,
+        ports: &[TargetPort],
+        purpose: Purpose,
+    ) -> Option<Self> {
         if state.building >= MOST_BUILT {
             return None;
         }
@@ -883,6 +951,7 @@ impl<B: Build> Going<B> {
         state.ahead.extend(ahead.clone());
         Some(Self {
             shared: Arc::downgrade(shared),
+            era: state.era,
             ahead,
         })
     }
@@ -1169,6 +1238,75 @@ mod tests {
         assert_eq!(numbers.begun.load(Ordering::SeqCst), 1);
     }
 
+    /// Each fails while the next is under way, so none is ever the last.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_gives_up_though_another_is_always_being_built() {
+        let (circuits, numbers) = circuits(&[(12_000, true); 100]);
+        numbers.asleep.store(true, Ordering::SeqCst);
+        let began = Instant::now();
+        let error = circuits.get(&apart("a"), web(), &[]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NoPath);
+        assert_eq!(began.elapsed(), SOUGHT_FOR);
+        assert_eq!(locked(&circuits.0.state).sought.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_keys_that_circuits_are_sought_for_are_bounded() {
+        let (circuits, _) = circuits(&[]);
+        let seeking = |number: usize| Seeking {
+            apart: apart(&number.to_string()),
+            ports: Vec::new(),
+            failed: Arc::default(),
+        };
+        locked(&circuits.0.state).sought = (0..MOST_SOUGHT).map(seeking).collect();
+        let error = circuits.get(&apart("a"), web(), &[]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Failed);
+        locked(&circuits.0.state).sought.pop();
+        assert!(circuits.get(&apart("a"), web(), &[]).await.is_ok());
+    }
+
+    /// Fewer relays allow what the other asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_asks_for_less_does_not_fail_with_the_other() {
+        let (circuits, numbers) = circuits(&[(1000, true)]);
+        numbers.asleep.store(true, Ordering::SeqCst);
+        let more = [TargetPort::ipv4(443), TargetPort::ipv4(6000)];
+        let a = apart("a");
+        let (one, two) = tokio::join!(circuits.get(&a, &more, &[]), circuits.get(&a, web(), &[]));
+        assert!(one.is_err());
+        assert!(two.is_ok());
+    }
+
+    /// A circuit that was built as all were let go of comes too late.
+    #[tokio::test(start_paused = true)]
+    async fn none_from_before_is_taken_in_once_all_are_let_go_of() {
+        let (circuits, _) = circuits(&[]);
+        let ports = web().to_vec();
+        let going = Going::new(
+            &circuits.0,
+            &mut locked(&circuits.0.state),
+            &ports,
+            Purpose::Asked,
+        );
+        circuits.leave_all();
+        let built = circuits.begin(ports, going.unwrap());
+        built.await.unwrap().unwrap();
+        let state = locked(&circuits.0.state);
+        assert!(state.spares.is_empty() && state.building == 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spare_that_nobody_waited_for_goes_in_the_end() {
+        let (circuits, _) = circuits(&[]);
+        let a = apart("a");
+        let gave_up = tokio::time::timeout(LATE / 10, circuits.get(&a, web(), &[]));
+        assert!(gave_up.await.is_err());
+        settled().await;
+        assert!(circuits.count().0 > 0);
+        tokio::time::sleep(EXPECTED_FOR + 2 * LOOK_AFTER).await;
+        assert!(locked(&circuits.0.state).spares.is_empty());
+    }
+
     /// Whoever sought it first may be polled no more.
     #[tokio::test(start_paused = true)]
     async fn a_caller_set_aside_holds_up_no_other() {
@@ -1337,6 +1475,22 @@ mod tests {
         let long = [TargetPort::ipv4(22)];
         let circuit = circuits.get(&apart("a"), &long, &[]).await.unwrap();
         assert_eq!(circuit, FEWEST_SPARES);
+        // Nor one of its own key's.
+        let web = circuits.get(&apart("b"), web(), &[]).await.unwrap();
+        locked(&numbers.ports)[web].extend(long);
+        assert_ne!(circuits.get(&apart("b"), &long, &[]).await.unwrap(), web);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_demand_is_that_of_the_last_streams() {
+        let (circuits, _) = circuits(&[]);
+        for key in 0..3 * MOST_SPARES {
+            let key = apart(&key.to_string());
+            circuits.get(&key, web(), &[]).await.unwrap();
+            tokio::time::sleep(DEMAND_OVER / 20).await;
+        }
+        let state = locked(&circuits.0.state);
+        assert_eq!(state.wanted(Instant::now()), MOST_SPARES);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1359,6 +1513,7 @@ mod tests {
             let held = Held {
                 circuit: 0,
                 since: Instant::now(),
+                long_lived: false,
             };
             let key = apart(&format!("more {key}"));
             locked(&circuits.0.state).held.insert(key, vec![held]);

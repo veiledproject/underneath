@@ -593,6 +593,10 @@ impl Config {
     /// or listen on the socket. If `setup` fails, that connection fails and
     /// Tor tries another relay.
     ///
+    /// Two options are set after it, once the connection is made: small data is
+    /// sent at once (`TCP_NODELAY`), and on Linux 6.15 and later the system
+    /// waits at most six seconds before it sends again.
+    ///
     /// It also sets up the connection to the service that gives bridges, and
     /// is given its address as a relay's.
     ///

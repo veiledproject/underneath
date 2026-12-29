@@ -21,7 +21,7 @@ use super::silence::Link;
 use super::trial::{Progress, Watched};
 use crate::bridge::Stage;
 use crate::direct::ConnectRelay;
-use crate::metrics::Counts;
+use crate::metrics::{Counts, RoundTrip};
 
 /// How long a trial connection to a relay may take.
 const TRIAL: Duration = Duration::from_secs(10);
@@ -119,6 +119,7 @@ struct Held {
     relay: Option<SocketAddr>,
     /// Whether it is connected. One by a transport built in is held before.
     made: bool,
+    round_trip: RoundTrip,
     cut: oneshot::Sender<()>,
     gone: oneshot::Receiver<()>,
 }
@@ -148,10 +149,14 @@ impl Relays {
         }
     }
 
-    /// Returns how many connections to relays are open.
-    pub(super) fn count(&self) -> usize {
+    /// Returns how many connections to relays are open, and the round trip of
+    /// the last one made of those it is known of.
+    pub(super) fn count(&self) -> (usize, Option<Duration>) {
         let open = crate::locked(&self.open);
-        open.connections.values().filter(|held| held.made).count()
+        let made = || open.connections.iter().filter(|(_, held)| held.made);
+        let known = made().filter_map(|(number, held)| Some((number, held.round_trip.last()?)));
+        let last = known.max_by_key(|(number, _)| *number);
+        (made().count(), last.map(|(_, round_trip)| round_trip))
     }
 
     /// Returns whether a relay went silent, and what became of it is not known
@@ -207,7 +212,13 @@ impl Relays {
 
     /// Holds `stream`, which `attempt` connected to `relay`, for as long as
     /// Arti does.
-    fn hold(&self, attempt: Attempt, relay: Option<SocketAddr>, stream: Carrier) -> RelayStream {
+    fn hold(
+        &self,
+        attempt: Attempt,
+        relay: Option<SocketAddr>,
+        stream: Carrier,
+        round_trip: RoundTrip,
+    ) -> RelayStream {
         let (cut, cuts) = oneshot::channel();
         let (going, gone) = oneshot::channel();
         let mut open = crate::locked(&self.open);
@@ -217,6 +228,7 @@ impl Relays {
         let held = Held {
             relay,
             made,
+            round_trip,
             cut,
             gone,
         };
@@ -358,7 +370,10 @@ pub(crate) struct RelayStream {
 impl RelayStream {
     /// Counts what was `written`, and returns it.
     fn wrote(&self, written: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
-        if let Poll::Ready(Ok(bytes)) = written {
+        // What a transport built in is asked on this machine goes nowhere.
+        if let Poll::Ready(Ok(bytes)) = written
+            && self.listed.made
+        {
             self.counts.sent(bytes);
         }
         written
@@ -388,6 +403,7 @@ impl futures_io::AsyncRead for RelayStream {
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
         let mut read = tokio::io::ReadBuf::new(buffer);
+        let was_made = self.listed.made;
         let this = &mut *self;
         let polled = match &mut this.stream {
             Carrier::Direct(stream) => {
@@ -404,7 +420,9 @@ impl futures_io::AsyncRead for RelayStream {
         let arrived = read.filled().len();
         if arrived > 0 {
             this.attempt.arrived(arrived);
-            this.counts.received(arrived);
+            if was_made {
+                this.counts.received(arrived);
+            }
         }
         polled.map_ok(|()| arrived)
     }
@@ -502,14 +520,15 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
     {
         Box::pin(async move {
             if let Some(transport) = super::built_in::at(*address) {
+                let round_trip = RoundTrip::default();
                 let carried = Carried::new(
                     transport,
                     Arc::clone(&self.connect),
-                    (self.entries.clone(), Arc::clone(&self.counts)),
+                    (self.entries.clone(), round_trip.clone()),
                     self.progress.clone(),
                 );
                 let attempt = Attempt::new(&self.open, None);
-                return Ok(self.hold(attempt, None, Carrier::BuiltIn(carried)));
+                return Ok(self.hold(attempt, None, Carrier::BuiltIn(carried), round_trip));
             }
             // Before the attempt begins: one that waited in vain says nothing
             // about the network.
@@ -525,26 +544,25 @@ impl tor_rtcompat::NetStreamProvider<SocketAddr> for Relays {
                 // relay alone for longer.
                 Entries::pause().await;
             };
-            // How far away a program on this machine is says nothing, and nor
-            // does what was measured before it.
-            let counts = if self.connect.is_a_program(*address) {
-                self.counts.round_trip(Duration::ZERO);
-                Arc::default()
+            let round_trip = RoundTrip::default();
+            // How far away a program on this machine is says nothing.
+            let measured = if self.connect.is_a_program(*address) {
+                RoundTrip::default()
             } else {
-                Arc::clone(&self.counts)
+                round_trip.clone()
             };
             let link = Link::new(
                 stream,
                 *address,
                 self.entries.clone(),
                 Arc::clone(&self.connect),
-                counts,
+                measured,
             );
             if let Some(progress) = &self.progress {
                 // No transport comes in between.
                 progress.pass(Stage::Transport);
             }
-            Ok(self.hold(attempt, Some(*address), Carrier::Direct(link)))
+            Ok(self.hold(attempt, Some(*address), Carrier::Direct(link), round_trip))
         })
     }
 

@@ -5,8 +5,8 @@
 //! is sent to measure, and nothing is recorded anywhere else.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::locked;
@@ -14,9 +14,10 @@ use crate::locked;
 /// How a [`Session`](crate::Session) fares at one moment, from
 /// [`Session::metrics`](crate::Session::metrics).
 ///
-/// The counts begin with the session and only grow, also when its Tor client is
+/// The totals begin with the session and only grow, also when its Tor client is
 /// started again, so the difference of two readings is what happened between
-/// them. Connections outside Tor are in none of the figures.
+/// them. The connections to relays, and the circuits ready and being built, are
+/// those of the moment. Connections outside Tor are in none of the figures.
 ///
 /// No figure names a destination, a relay or an exit relay. Kept over time,
 /// they still show when the application was in use and how much it moved, so
@@ -38,15 +39,21 @@ use crate::locked;
 pub struct Metrics {
     /// What the session's way into the Tor network is like.
     pub condition: Condition,
-    /// How many connections to relays are open. One is usual, since one
-    /// carries every stream, and a few while the client starts.
+    /// How many connections to relays are open.
+    ///
+    /// One is usual, since one carries every stream, and a few while the client
+    /// starts.
     pub relay_connections: usize,
-    /// How long data takes to the relay the client enters by and back, as the
-    /// system last measured it on the traffic itself. `None` before it has, on
-    /// a system that does not say, and where a program carries the connection.
+    /// How long data takes to the relay the client enters by and back.
+    ///
+    /// It is as the system last measured it on the traffic of an open
+    /// connection. `None` before it has, on a system that does not say, and
+    /// where a program carries the connection.
     pub relay_round_trip: Option<Duration>,
-    /// How many circuits to exit relays are built and not used yet. A
-    /// connection that finds one begins at once.
+    /// How many circuits to exit relays are built and not used yet.
+    ///
+    /// A connection that finds one whose exit relay allows its port begins at
+    /// once.
     pub circuits_ready: usize,
     /// How many circuits to exit relays are being built.
     pub circuits_building: usize,
@@ -54,38 +61,54 @@ pub struct Metrics {
     pub circuits_built: u64,
     /// How many circuits to exit relays could not be built.
     pub circuits_failed: u64,
-    /// How long a circuit to an exit relay takes to build: the median of the
-    /// last ones. `None` before there was one.
+    /// How long a circuit to an exit relay takes to build.
+    ///
+    /// It is the median of the last ones. `None` before there was one.
     pub circuit_build_time: Option<Duration>,
-    /// How many connections through an exit relay were opened. One from
+    /// How many connections through an exit relay were opened.
+    ///
+    /// One from
     /// [`TcpStream::connect_early`](crate::net::TcpStream::connect_early)
     /// counts once it is returned, whatever becomes of it. Lookups are not
     /// counted.
     pub streams_opened: u64,
-    /// How many connections through an exit relay failed to open, without those
-    /// the application stopped waiting for.
+    /// How many connections through an exit relay failed to open.
+    ///
+    /// Each address that a call tries counts for itself. Those the application
+    /// stopped waiting for are not counted.
     pub streams_failed: u64,
-    /// How many times a connection or a lookup was tried again through another
-    /// exit relay, because one failed it or did not answer.
+    /// How many times a connection or a lookup was tried on another circuit.
+    ///
+    /// This is because an exit relay failed it or did not answer, or a circuit
+    /// was lost. The other goes through another exit relay where there is one.
     pub streams_retried: u64,
-    /// How long a connection through an exit relay takes to open: the median of
-    /// the last ones, without those opened early. `None` before there was one.
+    /// How long a connection through an exit relay takes to open.
+    ///
+    /// It is the median of the last ones, each with all its tries on one
+    /// address, and without the time the session took to start. Those from
+    /// [`TcpStream::connect_early`](crate::net::TcpStream::connect_early) are
+    /// left out. `None` before there was one.
     pub stream_open_time: Option<Duration>,
     /// How many connections to onion services were opened.
     pub onion_streams_opened: u64,
-    /// How many connections to onion services failed to open, without those the
-    /// application stopped waiting for.
+    /// How many connections to onion services failed to open.
+    ///
+    /// Those the application stopped waiting for are not counted.
     pub onion_streams_failed: u64,
     /// How many times an onion service was asked again beside the first
     /// attempt, because it had not answered.
     pub onion_streams_retried: u64,
-    /// How long a connection to an onion service takes to open: the median of
-    /// the last ones. It is mostly longer than through an exit relay. `None`
-    /// before there was one.
+    /// How long a connection to an onion service takes to open.
+    ///
+    /// It is the median of the last ones, and mostly longer than through an
+    /// exit relay. `None` before there was one.
     pub onion_stream_open_time: Option<Duration>,
-    /// How many bytes came from relays, all that Tor itself sends included.
+    /// How many bytes came from relays.
+    ///
+    /// All that Tor itself sends is included, and what a bridge's transport
+    /// adds is not.
     pub bytes_received: u64,
-    /// How many bytes went to relays, all that Tor itself sends included.
+    /// How many bytes went to relays, counted as those received are.
     pub bytes_sent: u64,
 }
 
@@ -94,21 +117,25 @@ pub struct Metrics {
 #[non_exhaustive]
 pub enum Condition {
     /// The session has not started, or has stopped.
+    ///
+    /// So it is, too, once a change of its way to the Tor network has failed and
+    /// nothing tries again until the next connection.
     NotStarted,
     /// It is connecting to the Tor network.
     Starting,
     /// It carries traffic, as far as it knows.
     Online,
-    /// The relay it enters by has gone silent, and it is finding out whether
-    /// the relay or the network is gone. New connections wait meanwhile, for a
-    /// few seconds mostly.
+    /// The relay it enters by has gone silent.
+    ///
+    /// The session is finding out whether the relay or the network is gone.
+    /// New connections wait meanwhile, for a few seconds mostly.
     Stalled,
     /// It cannot carry traffic, and keeps trying, as
     /// [`Event::Offline`](crate::Event::Offline) reported.
     Offline,
-    /// It was put to sleep by
-    /// [`Session::suspend`](crate::Session::suspend). The next connection
-    /// wakes it.
+    /// It was put to sleep by [`Session::suspend`](crate::Session::suspend).
+    ///
+    /// The next connection wakes it.
     Suspended,
 }
 
@@ -166,8 +193,6 @@ pub(crate) struct Counts {
     onions: Streams,
     received: AtomicU64,
     sent: AtomicU64,
-    /// In microseconds; zero before it is known.
-    round_trip: AtomicU64,
     building: Mutex<Times>,
 }
 
@@ -175,8 +200,28 @@ pub(crate) struct Counts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Holding {
     pub(crate) relay_connections: usize,
+    pub(crate) relay_round_trip: Option<Duration>,
     pub(crate) circuits_ready: usize,
     pub(crate) circuits_building: usize,
+}
+
+/// The round trip of one connection to a relay, as it was last measured.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RoundTrip(
+    /// In microseconds; zero before it is known.
+    Arc<AtomicU64>,
+);
+
+impl RoundTrip {
+    pub(crate) fn note(&self, round_trip: Duration) {
+        let micros = u64::try_from(round_trip.as_micros()).unwrap_or(u64::MAX);
+        self.0.store(micros, Ordering::Relaxed);
+    }
+
+    pub(crate) fn last(&self) -> Option<Duration> {
+        let micros = self.0.load(Ordering::Relaxed);
+        (micros > 0).then(|| Duration::from_micros(micros))
+    }
 }
 
 fn add(count: &AtomicU64, more: u64) {
@@ -225,12 +270,6 @@ impl Counts {
         add(&self.sent, bytes as u64);
     }
 
-    /// Notes the round trip to the relay that the client enters by.
-    pub(crate) fn round_trip(&self, round_trip: Duration) {
-        let micros = u64::try_from(round_trip.as_micros()).unwrap_or(u64::MAX);
-        self.round_trip.store(micros, Ordering::Relaxed);
-    }
-
     /// Counts the stream that `opening` opens as its `kind`, and its time
     /// unless it is early. One that its caller gives up on is not counted.
     pub(crate) async fn stream<T, E>(
@@ -259,12 +298,10 @@ impl Counts {
     /// `holding` that much.
     pub(crate) fn read(&self, condition: Condition, holding: Holding) -> Metrics {
         let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        let round_trip = count(&self.round_trip);
         Metrics {
             condition,
             relay_connections: holding.relay_connections,
-            relay_round_trip: (holding.relay_connections > 0 && round_trip > 0)
-                .then(|| Duration::from_micros(round_trip)),
+            relay_round_trip: holding.relay_round_trip,
             circuits_ready: holding.circuits_ready,
             circuits_building: holding.circuits_building,
             circuits_built: count(&self.circuits_built),
@@ -354,33 +391,10 @@ mod tests {
     }
 
     #[test]
-    fn a_round_trip_is_told_only_while_connected() {
-        let counts = Counts::default();
-        let connected = Holding {
-            relay_connections: 1,
-            ..Holding::default()
-        };
-        assert_eq!(
-            counts.read(Condition::Online, connected).relay_round_trip,
-            None
-        );
-        counts.round_trip(Duration::from_millis(40));
-        assert_eq!(
-            counts.read(Condition::Online, connected).relay_round_trip,
-            Some(Duration::from_millis(40))
-        );
-        // As once a transport's program carries the connection.
-        counts.round_trip(Duration::ZERO);
-        assert_eq!(
-            counts.read(Condition::Online, connected).relay_round_trip,
-            None
-        );
-        counts.round_trip(Duration::from_millis(40));
-        assert_eq!(
-            counts
-                .read(Condition::Offline, Holding::default())
-                .relay_round_trip,
-            None
-        );
+    fn a_round_trip_is_told_once_it_is_measured() {
+        let round_trip = RoundTrip::default();
+        assert_eq!(round_trip.last(), None);
+        round_trip.clone().note(Duration::from_millis(40));
+        assert_eq!(round_trip.last(), Some(Duration::from_millis(40)));
     }
 }

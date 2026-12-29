@@ -332,6 +332,8 @@ pub(crate) struct Fares {
     pub(crate) blockage: Option<crate::Blockage>,
     /// The bytes that have arrived from relays.
     pub(crate) arrived: u64,
+    /// What it has.
+    pub(crate) holding: Holding,
 }
 
 impl Gauge {
@@ -390,11 +392,17 @@ impl Tor {
                 return Fares::default();
             };
             let status = client.bootstrap_status();
+            let (relay_connections, relay_round_trip) = connected.count();
             Fares {
                 fraction: status.as_frac(),
                 ready: status.ready_for_traffic(),
                 blockage: status.blocked().map(|why| blockage_of(&why.kind())),
                 arrived: connected.arrived(),
+                holding: Holding {
+                    relay_connections,
+                    relay_round_trip,
+                    ..Holding::default()
+                },
             }
         }));
         // Watched from before it starts: its directory is created as the
@@ -481,7 +489,7 @@ impl Tor {
         self.relays
             .go_round_by(Box::new(move |relays: &[SocketAddr]| {
                 let goes = around::go(&client, &config, relays);
-                // Every circuit so far enters by one of the relays.
+                // Any circuit so far may enter by one of the relays.
                 if goes
                     && !relays.is_empty()
                     && let Some(circuits) = circuits()
@@ -764,7 +772,6 @@ impl Tor {
     {
         let apart = self.apart(isolation);
         self.enter(&apart, ports).await?;
-        self.wake();
         self.unless_ended(async {
             self.circuits
                 .on_one(&apart, ports, || self.enter(&apart, ports), &attempt)
@@ -927,11 +934,18 @@ impl Tor {
         self.wake();
         let key = (isolation.to_owned(), Toward::Address(address.ip()));
         let kept = self.kept_tunnels().get(&key, Instant::now());
-        if let Some(exit) = kept.filter(|exit| !exit.tunnel.is_closed())
-            && let Ok(stream) = self.begin(&exit, &Leading::Address(address), opens).await?
-        {
-            self.kept_tunnels().used(&key, Instant::now());
-            return Ok(stream);
+        if let Some(exit) = kept.filter(|exit| !exit.tunnel.is_closed()) {
+            match self.begin(&exit, &Leading::Address(address), opens).await? {
+                Ok(stream) => {
+                    self.kept_tunnels().used(&key, Instant::now());
+                    return Ok(stream);
+                }
+                // It would refuse another exit relay too.
+                Err(Some(ArtiKind::RemoteConnectionRefused)) => {
+                    return Err(Error::new(ErrorKind::ConnectionRefused));
+                }
+                Err(_) => {}
+            }
         }
         self.connect(isolation, address, opens).await
     }
@@ -1100,15 +1114,22 @@ impl Tor {
             let entered = self.relays.enter().await;
             entered.map_err(|error| Error::io(ErrorKind::TorUnreachable, error))
         };
-        if let entries::Enter::First(scout) = self.unless_ended(entering).await? {
-            self.wake();
-            // One that is not to be had fails the stream, which asks again.
-            let built = self.unless_ended(self.circuits.get(apart, ports, &[]));
-            if built.await.is_ok() {
-                scout.found();
-            }
+        let entered = self.unless_ended(entering).await?;
+        self.wake();
+        let entries::Enter::First(scout) = entered else {
+            return Ok(());
+        };
+        // It asks a second time before it makes room for the next, which would
+        // otherwise go ahead beside it.
+        let mut built = self
+            .unless_ended(self.circuits.get(apart, ports, &[]))
+            .await;
+        if built.is_err() {
+            built = self
+                .unless_ended(self.circuits.get(apart, ports, &[]))
+                .await;
         }
-        Ok(())
+        built.map(|_| scout.found())
     }
 
     /// Opens a stream to `leading` on the circuit `exit`, as [`begin`] does, unless
@@ -1170,8 +1191,10 @@ impl Tor {
     /// Returns what the client has now.
     pub(crate) fn holding(&self) -> Holding {
         let (circuits_ready, circuits_building) = self.circuits.count();
+        let (relay_connections, relay_round_trip) = self.relays.count();
         Holding {
-            relay_connections: self.relays.count(),
+            relay_connections,
+            relay_round_trip,
             circuits_ready,
             circuits_building,
         }

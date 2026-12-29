@@ -10,16 +10,18 @@
 //!
 //! So while no relay is known to work, only a few streams go ahead, as
 //! scouts, and the others wait for one of them. While there is no network,
-//! none does: a relay the client has entered by before is tried until it is
-//! reached. Circuits that Arti builds of itself are held to a number of new
-//! relays, which is the limit whatever else happens.
+//! none does: the relays the client has entered by before are tried in turn
+//! until one is reached. Circuits that Arti builds of itself are held to a
+//! number of new relays on trial or lately found to answer, whatever else
+//! happens. A client that goes by bridges is held to none of this.
 //!
 //! After an outage, a connection to a relay may take as long again to go on.
-//! New streams then go round every relay the client was connected to, by
-//! another, while the connections are kept for the streams open on them.
+//! New streams then go round the relays the client was connected to, up to
+//! [`MOST_AVOIDED`], by another, while the connections are kept for the streams
+//! open on them.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
@@ -28,7 +30,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::silence::{Resends, SEEN_IN, Silent};
+use super::silence::{Resends, Silent};
 use crate::combinators::both;
 use crate::direct::ConnectRelay;
 
@@ -86,6 +88,11 @@ const MOST_AVOIDED: usize = super::PREFERRED_RELAYS as usize - 1;
 /// How often a silent connection is looked at in that time.
 const LOOK: Duration = Duration::from_millis(250);
 
+/// How long after a trial began an answer comes late: the system sends the
+/// first packet of a connection again after a second, so one that is answered
+/// only then may have been lost for want of a network.
+const LATE_ANSWER: Duration = Duration::from_millis(900);
+
 /// How many relays that answered are remembered before they are forgotten.
 const MOST_KNOWN: usize = 1024;
 
@@ -98,6 +105,9 @@ struct Shared {
     state: Mutex<State>,
     /// `None` for a client that cannot go round a relay.
     go_round: OnceLock<Box<dyn GoRound>>,
+    /// Held while the client is told which relays to go round, so that it is
+    /// told in the order that was decided.
+    turning: Mutex<()>,
     /// Woken when any of it changes in a way that something waits for.
     changed: Notify,
 }
@@ -137,6 +147,10 @@ struct State {
     /// Whether no relay answers, neither one that went silent nor another that
     /// was tried since.
     unanswered: bool,
+    /// When a relay last showed that it answers.
+    heard: Option<Instant>,
+    /// Which of the known relays are tried next.
+    tried_next: usize,
     /// When the relays were last tried for that.
     looked_again: Option<Instant>,
     /// The number of the next turn.
@@ -178,6 +192,26 @@ impl State {
         self.known.insert(relay);
     }
 
+    /// Notes that a relay answers.
+    fn hear(&mut self) {
+        self.unanswered = false;
+        self.heard = Some(Instant::now());
+    }
+
+    /// Returns the relays that have answered, but for `but`, beginning with
+    /// others each time: all of one kind may be out of reach, such as those
+    /// over IPv6.
+    fn in_turn(&mut self, but: Option<SocketAddr>) -> Vec<SocketAddr> {
+        let known = self.known.iter().copied();
+        let mut relays: Vec<SocketAddr> = known.filter(|each| Some(*each) != but).collect();
+        if !relays.is_empty() {
+            let first = self.tried_next % relays.len();
+            relays.rotate_left(first);
+            self.tried_next = (first + MOST_NEW) % relays.len();
+        }
+        relays
+    }
+
     /// Returns whether Arti could put a new circuit on a connection in doubt.
     fn is_in_doubt(&self) -> bool {
         let mut doubted = self.doubted.iter();
@@ -189,6 +223,23 @@ impl State {
         if !self.is_in_doubt() {
             self.out_since = None;
         }
+    }
+}
+
+impl Shared {
+    /// Has the client enter by `relays` again, and returns whether it does.
+    fn come_back_to(&self, relays: &[SocketAddr]) -> bool {
+        let _turning = crate::locked(&self.turning);
+        let mut avoided = crate::locked(&self.state).avoided.clone();
+        avoided.retain(|other| !relays.contains(other));
+        let goes = self
+            .go_round
+            .get()
+            .is_none_or(|go_round| go_round.go_round(&avoided));
+        if goes {
+            crate::locked(&self.state).avoided = avoided;
+        }
+        goes
     }
 }
 
@@ -243,7 +294,8 @@ impl Entries {
         }
         if state.network == Network::Gone && !state.known.is_empty() {
             state.network = Network::Tried;
-            let relays = state.known.iter().copied().take(MOST_NEW).collect();
+            // While nothing is reached, no relay learns of this.
+            let relays = state.in_turn(None);
             return Next::Try(Trying(self.clone()), relays);
         }
         if state.scouts >= MOST_SCOUTS {
@@ -266,7 +318,7 @@ impl Entries {
             Network::Gone | Network::Tried => was,
         };
         if connected.is_ok() {
-            state.unanswered = false;
+            state.hear();
         }
         let changed = state.network != was;
         let again = no_network && state.limited && !state.works && state.known.contains(&relay);
@@ -281,12 +333,14 @@ impl Entries {
     pub(super) fn knows(&self, bridge: SocketAddr) {
         let mut state = crate::locked(&self.0.state);
         state.know(bridge);
-        state.unanswered = false;
+        state.hear();
     }
 
-    /// Notes that a relay answers again on a connection that was silent.
-    pub(super) fn answers(&self) {
-        crate::locked(&self.0.state).unanswered = false;
+    /// Notes that `relay` answers again on a connection that was silent.
+    pub(super) fn answers(&self, relay: SocketAddr) {
+        let mut state = crate::locked(&self.0.state);
+        state.hear();
+        state.left_alone.remove(&relay);
     }
 
     /// Returns whether no relay answers, though the system may see a network.
@@ -335,50 +389,46 @@ impl Entries {
         let Some(go_round) = self.0.go_round.get() else {
             return false;
         };
+        let turning = crate::locked(&self.0.turning);
         let (added, avoided) = {
-            let mut state = crate::locked(&self.0.state);
+            let state = crate::locked(&self.0.state);
             if state.avoided.contains(&relay) {
                 return true;
             }
+            let mut avoided = state.avoided.clone();
             let mut added = Vec::new();
-            for each in std::iter::once(relay).chain(state.linked.clone()) {
-                let is_there = state.avoided.contains(&each);
-                if !is_there && state.avoided.len() < MOST_AVOIDED {
-                    state.avoided.push(each);
+            for each in std::iter::once(relay).chain(state.linked.iter().copied()) {
+                if !avoided.contains(&each) && avoided.len() < MOST_AVOIDED {
+                    avoided.push(each);
                     added.push(each);
                 }
             }
-            if added.is_empty() {
-                return false;
-            }
-            (added, state.avoided.clone())
+            (added, avoided)
         };
-        let goes = go_round.go_round(&avoided);
-        let entries = Arc::downgrade(&self.0);
-        let back = move || {
-            let Some(shared) = entries.upgrade() else {
-                return;
-            };
-            let avoided = {
-                let mut state = crate::locked(&shared.state);
-                state.avoided.retain(|other| !added.contains(other));
-                state.avoided.clone()
-            };
-            if let Some(go_round) = shared.go_round.get() {
-                go_round.go_round(&avoided);
-            }
-        };
-        if goes {
-            crate::locked(&self.0.state).settle();
-            self.0.changed.notify_waiters();
-            tokio::spawn(async move {
-                tokio::time::sleep(ROUND_FOR).await;
-                back();
-            });
-        } else {
-            back();
+        if added.is_empty() || !go_round.go_round(&avoided) {
+            return false;
         }
-        goes
+        {
+            // Streams go ahead only now that no circuit from before is left.
+            let mut state = crate::locked(&self.0.state);
+            state.avoided = avoided;
+            state.settle();
+        }
+        drop(turning);
+        self.0.changed.notify_waiters();
+        let entries = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ROUND_FOR).await;
+                let Some(shared) = entries.upgrade() else {
+                    return;
+                };
+                if shared.come_back_to(&added) {
+                    return;
+                }
+            }
+        });
+        true
     }
 
     /// Finds out what became of a silent connection to `relay`, while streams
@@ -395,56 +445,65 @@ impl Entries {
         silent: Silent,
         connect: Arc<dyn ConnectRelay>,
     ) {
-        self.doubt_by(relay, silent, |relays| {
+        let reached = |relays: Vec<SocketAddr>| {
             let connect = Arc::clone(&connect);
             async move { reached(&*connect, &relays).await }
-        })
-        .await;
+        };
+        let gone = |address| crate::direct::is_gone(SocketAddr::new(address, 0));
+        self.doubt_by(relay, silent, reached, gone).await;
     }
 
-    /// Does as [`Entries::doubt`], with `reached` saying from which address
-    /// any of the relays it is given takes a connection, if one does.
-    async fn doubt_by<F: Future<Output = Option<IpAddr>>>(
+    /// Does as [`Entries::doubt`], with `reached` saying whether any of the
+    /// relays it is given takes a connection, and `gone` whether this machine
+    /// has lost an address.
+    async fn doubt_by<F: Future<Output = bool>>(
         &self,
         relay: SocketAddr,
         silent: Silent,
         reached: impl Fn(Vec<SocketAddr>) -> F,
+        gone: impl Fn(IpAddr) -> bool,
     ) {
         let _doubted = Doubted::new(self, relay);
         let began = Instant::now();
-        // Whether no relay answered the last time.
+        // Whether there may have been no network in the last trial or this one,
+        // and whether another trial was made for that.
         let mut out = false;
+        let mut confirmed = false;
         while began.elapsed() < PATIENCE {
-            let others: Vec<SocketAddr> = {
-                let state = crate::locked(&self.0.state);
-                let known = state.known.iter().copied();
-                known
-                    .filter(|other| *other != relay)
-                    .take(MOST_NEW)
-                    .collect()
-            };
+            let mut others = crate::locked(&self.0.state).in_turn(Some(relay));
+            others.truncate(MOST_NEW);
             let tried = Instant::now();
             // The others have as long as the relay itself.
             let same = async { (reached(vec![relay]).await, Instant::now()) };
-            let ((same, answered), other) = both(same, reached(others)).await;
+            let other = async { (reached(others).await, tried.elapsed()) };
+            let ((same, answered), (other, took)) = both(same, other).await;
             {
                 let mut state = crate::locked(&self.0.state);
-                state.unanswered = same.is_none() && other.is_none();
-                if state.unanswered {
+                // A trial begun before another connection went on says less
+                // than that.
+                let is_out = !same && !other && state.heard.is_none_or(|at| at < tried);
+                if is_out {
+                    state.unanswered = true;
                     let since = tried.checked_sub(silent.lasted).unwrap_or(tried);
                     state.out_since.get_or_insert(since);
+                    confirmed = false;
+                } else if same || other {
+                    state.hear();
                 }
-                // The network may have returned too late for this one try.
-                let returned = std::mem::replace(&mut out, state.unanswered);
-                if other.is_some() && same.is_none() && !returned {
-                    state.left_alone.insert(relay, Instant::now() + LEFT_ALONE);
-                    return;
+                out |= is_out || state.out_since.is_some() || took >= LATE_ANSWER;
+                if other && !same {
+                    // The network may have returned too late for this one try.
+                    if confirmed || !out {
+                        state.left_alone.insert(relay, Instant::now() + LEFT_ALONE);
+                        return;
+                    }
+                    confirmed = true;
                 }
             }
-            if let Some(from) = same {
-                // The machine's address is another one than when the connection
-                // was made, so nothing reaches it any more.
-                if silent.from.is_none_or(|was| was == from) {
+            if same {
+                // Nothing reaches a connection from an address that this
+                // machine has lost.
+                if !silent.from.is_some_and(&gone) {
                     let so_far = silent.lasted.saturating_add(began.elapsed());
                     let out = crate::locked(&self.0.state).out_since;
                     let out = out.map_or(so_far, |since| since.elapsed().max(so_far));
@@ -463,7 +522,7 @@ impl Entries {
     /// were, nothing else tries them, and it is time to. An idle client opens
     /// no connection, and so would not find out that it could.
     pub(super) fn look_again(&self, connect: Arc<dyn ConnectRelay>) {
-        self.look_again_by(|relays| async move { reached(&*connect, &relays).await.is_some() });
+        self.look_again_by(|relays| async move { reached(&*connect, &relays).await });
     }
 
     /// Does as [`Entries::look_again`], with `reached` saying whether any of
@@ -482,13 +541,15 @@ impl Entries {
                 return;
             }
             state.looked_again = Some(now);
-            state.known.iter().copied().take(MOST_NEW).collect()
+            let mut relays = state.in_turn(None);
+            relays.truncate(MOST_NEW);
+            relays
         };
         let entries = self.clone();
         let reached = reached(relays);
         tokio::spawn(async move {
             if reached.await {
-                entries.answers();
+                crate::locked(&entries.0.state).hear();
             }
         });
     }
@@ -622,8 +683,8 @@ async fn to_answer(resends: &Resends, since: Instant, silent: Duration, most: Du
         let Some(last) = resends.last() else {
             return tokio::time::sleep_until(since + silent.min(most)).await;
         };
-        // One seen this soon may have been sent before the relay answered.
-        let surely = last.at > since + SEEN_IN;
+        // One not seen between two looks after that may have been sent before.
+        let surely = last.after_look.is_some_and(|look| look >= since);
         if surely || last.next() > since + most {
             if last.at > since {
                 tokio::time::sleep_until(last.at + ANSWERED_IN).await;
@@ -634,29 +695,25 @@ async fn to_answer(resends: &Resends, since: Instant, silent: Duration, most: Du
     }
 }
 
-/// Returns from which address of this machine any of `relays` takes a
-/// connection, tried all at once, if one does.
-async fn reached(connect: &dyn ConnectRelay, relays: &[SocketAddr]) -> Option<IpAddr> {
+/// Returns whether any of `relays` takes a connection, tried all at once.
+async fn reached(connect: &dyn ConnectRelay, relays: &[SocketAddr]) -> bool {
     let mut trials: Vec<_> = relays.iter().map(|relay| connect.connect(*relay)).collect();
     let any = std::future::poll_fn(|cx| {
-        let mut one = None;
+        let mut one = false;
         trials.retain_mut(|trial| match trial.as_mut().poll(cx) {
             Poll::Ready(tried) => {
-                one = one.or(tried.ok().map(|stream| {
-                    let from = stream.local_addr();
-                    from.map_or(Ipv4Addr::UNSPECIFIED.into(), |from| from.ip())
-                }));
+                one |= tried.is_ok();
                 false
             }
             Poll::Pending => true,
         });
-        if one.is_some() || trials.is_empty() {
+        if one || trials.is_empty() {
             Poll::Ready(one)
         } else {
             Poll::Pending
         }
     });
-    tokio::time::timeout(TRIAL, any).await.ok().flatten()
+    tokio::time::timeout(TRIAL, any).await.unwrap_or(false)
 }
 
 /// Returns whether a connection failed for want of a network, not for
@@ -708,12 +765,16 @@ impl Drop for Scout {
 struct Trying(Entries);
 
 impl Trying {
-    /// Tries `relays` in turn until a failure is not for want of a network.
+    /// Tries `relays` in turn until a failure is not for want of a network, or
+    /// another connection found that there is one.
     async fn until_reached(self, connect: &dyn ConnectRelay, relays: &[SocketAddr]) {
         for relay in relays.iter().cycle() {
             // One that nothing answers may be gone itself: a scout finds out.
             let tried = tokio::time::timeout(TRIAL, connect.connect(*relay)).await;
             let tried = tried.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+            if crate::locked(&self.0.0.state).network != Network::Tried {
+                return;
+            }
             self.0.went(*relay, &tried);
             if !tried.is_err_and(|error| is_no_network(&error)) {
                 return;
@@ -986,15 +1047,15 @@ mod tests {
         }
         let began = Instant::now();
         let answering: Vec<SocketAddr> = answering.iter().copied().map(relay).collect();
-        entries
-            .doubt_by(relay(1), silent, |tried| {
-                let any = tried.iter().any(|each| answering.contains(each));
-                async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    any.then_some(HERE)
-                }
-            })
-            .await;
+        let reached = |tried: Vec<SocketAddr>| {
+            let any = tried.iter().any(|each| answering.contains(each));
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                any
+            }
+        };
+        let gone = |address| address != HERE;
+        entries.doubt_by(relay(1), silent, reached, gone).await;
         began.elapsed()
     }
 
@@ -1019,7 +1080,13 @@ mod tests {
         assert!(entries.check(relay(1)).is_ok());
     }
 
-    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200));
+    /// The one address this machine has.
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 200));
+
+    /// Says that the machine has every address.
+    fn there(_: IpAddr) -> bool {
+        false
+    }
 
     /// Notes that the system has sent again `times` times, and does so next
     /// `after` seconds after the last.
@@ -1039,7 +1106,12 @@ mod tests {
             async move {
                 let mut pause = after;
                 for times in 6..100 {
-                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    for _ in 1..pause {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        // Looked at, with nothing sent since.
+                        resent(&resends, times - 1, pause);
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     pause = (2 * pause).min(1000);
                     resent(&resends, times, pause);
                 }
@@ -1069,7 +1141,9 @@ mod tests {
             async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 resent(&resends, 6, 6);
-                tokio::time::sleep(Duration::from_secs(6)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                resent(&resends, 6, 6);
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 resent(&resends, 7, 6);
             }
         });
@@ -1081,9 +1155,9 @@ mod tests {
         let began = Instant::now();
         let reached = |tried: Vec<SocketAddr>| async move {
             tokio::time::sleep(RETURNS).await;
-            (!tried.is_empty()).then_some(HERE)
+            !tried.is_empty()
         };
-        entries.doubt_by(relay(1), silent, reached).await;
+        entries.doubt_by(relay(1), silent, reached, there).await;
         let took = began.elapsed();
         let sent = Duration::from_secs(2 + 6) + ANSWERED_IN;
         assert!(took >= sent && took <= sent + LOOK, "{took:?}");
@@ -1100,14 +1174,157 @@ mod tests {
         let reached = |tried: Vec<SocketAddr>| async move {
             let slow = u64::from(tried.contains(&relay(1)));
             tokio::time::sleep(TRIAL).await;
-            (began.elapsed() > TRIAL * 3 + Duration::from_secs(3 * slow)).then_some(HERE)
+            began.elapsed() > TRIAL * 3 + Duration::from_secs(3 * slow)
         };
         let silent = Silent {
             lasted: SILENT,
             ..Silent::default()
         };
-        entries.doubt_by(relay(1), silent, reached).await;
+        entries.doubt_by(relay(1), silent, reached, there).await;
         assert!(entries.check(relay(1)).is_ok());
+    }
+
+    /// The same, where another connection saw the outage, and where it ended
+    /// within the first trial.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_is_tried_twice_when_there_may_have_been_no_network() {
+        for (seen_out, other_takes) in [(true, 100), (false, 1100)] {
+            let entries = Entries::default();
+            entries.knows(relay(1));
+            entries.knows(relay(2));
+            let _another = seen_out.then(|| {
+                crate::locked(&entries.0.state).out_since = Some(Instant::now());
+                Doubted::new(&entries, relay(3))
+            });
+            let trials = std::sync::atomic::AtomicU32::new(0);
+            let reached = |tried: Vec<SocketAddr>| {
+                use std::sync::atomic::Ordering;
+                let is_same = tried.contains(&relay(1));
+                let before = trials.fetch_add(u32::from(is_same), Ordering::SeqCst);
+                async move {
+                    let takes = if is_same { 3000 } else { other_takes };
+                    tokio::time::sleep(Duration::from_millis(takes)).await;
+                    !is_same || before > 0
+                }
+            };
+            let silent = Silent {
+                lasted: SILENT,
+                ..Silent::default()
+            };
+            entries.doubt_by(relay(1), silent, reached, there).await;
+            assert!(entries.check(relay(1)).is_ok());
+        }
+    }
+
+    /// The connection of another relay goes on while this one is being tried.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_trial_does_not_say_that_no_relay_answers() {
+        let entries = Entries::default();
+        let doubting = tokio::spawn({
+            let entries = entries.clone();
+            async move {
+                let reached = |_| async {
+                    tokio::time::sleep(TRIAL).await;
+                    false
+                };
+                let silent = Silent::default();
+                entries.doubt_by(relay(1), silent, reached, there).await;
+            }
+        });
+        tokio::time::sleep(TRIAL / 2).await;
+        entries.answers(relay(2));
+        tokio::time::sleep(TRIAL / 2 + AGAIN / 2).await;
+        assert!(!entries.unanswered());
+        doubting.abort();
+    }
+
+    /// The task may be polled late, and see only then what was sent before.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_seen_late_is_not_taken_for_sent_late() {
+        let resends = Resends::default();
+        resent(&resends, 5, 6);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let answered = Instant::now();
+        let waiting = tokio::spawn({
+            let resends = resends.clone();
+            async move { to_answer(&resends, answered, SILENT, PATIENCE).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        resent(&resends, 6, 6);
+        tokio::time::sleep(Duration::from_millis(4700)).await;
+        assert!(!waiting.is_finished());
+        resent(&resends, 7, 6);
+        tokio::time::sleep(ANSWERED_IN + LOOK).await;
+        assert!(waiting.is_finished());
+    }
+
+    /// Streams wait until the client goes another way.
+    #[tokio::test(start_paused = true)]
+    async fn streams_wait_until_the_client_goes_round_a_relay() {
+        let entries = Entries::default();
+        let _doubted = Doubted::new(&entries, relay(1));
+        let worked = Arc::new(OnceLock::new());
+        entries.go_round_by(Box::new({
+            let (entries, worked) = (entries.clone(), Arc::clone(&worked));
+            move |_: &[SocketAddr]| {
+                let _ = worked.set(entries.work());
+                true
+            }
+        }));
+        assert!(entries.go_round(relay(1)));
+        assert_eq!(worked.get(), Some(&false));
+        assert!(entries.work());
+    }
+
+    /// The client is asked again if it does not come back to a relay.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_is_come_back_to_in_the_end() {
+        let entries = Entries::default();
+        let refuses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        entries.go_round_by(Box::new({
+            let refuses = Arc::clone(&refuses);
+            move |_: &[SocketAddr]| !refuses.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        assert!(entries.go_round(relay(1)));
+        refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(ROUND_FOR + LOOK).await;
+        assert!(entries.avoids(relay(1)));
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(ROUND_FOR).await;
+        assert!(!entries.avoids(relay(1)));
+    }
+
+    /// Those tried may all be out of reach, though the network is there.
+    #[tokio::test(start_paused = true)]
+    async fn the_relays_are_tried_only_until_another_connection_is_made() {
+        let entries = without_a_relay().await;
+        let gone: std::io::Result<()> = Err(std::io::ErrorKind::NetworkUnreachable.into());
+        entries.went(relay(1), &gone);
+        let trying = tokio::spawn({
+            let entries = entries.clone();
+            async move { entries.enter(&Way(u32::MAX.into())).await }
+        });
+        settle().await;
+        assert!(!trying.is_finished());
+        entries.went(relay(9), &Ok(()));
+        tokio::time::sleep(2 * AGAIN).await;
+        let _scout = scout(trying.await.unwrap());
+    }
+
+    #[test]
+    fn the_relays_known_are_tried_in_turn() {
+        let mut state = State::default();
+        for number in 1..=7 {
+            state.know(relay(number));
+        }
+        let mut tried = HashSet::new();
+        for _ in 0..3 {
+            let relays = state.in_turn(None);
+            assert_eq!(relays.len(), 7);
+            tried.extend(relays.into_iter().take(MOST_NEW));
+        }
+        assert_eq!(tried.len(), 7);
+        assert!(!state.in_turn(Some(relay(1))).contains(&relay(1)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1184,8 +1401,10 @@ mod tests {
                     lasted,
                     ..Silent::default()
                 };
-                let reached = |_| async { Some(HERE) };
-                entries.doubt_by(relay(number), silent, reached).await;
+                let reached = |_| async { true };
+                entries
+                    .doubt_by(relay(number), silent, reached, there)
+                    .await;
             })
         };
         let first = doubt(1, Duration::from_secs(40));
@@ -1238,10 +1457,12 @@ mod tests {
                     let answers = answers.load(std::sync::atomic::Ordering::SeqCst);
                     async move {
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        answers.then_some(HERE)
+                        answers
                     }
                 };
-                entries.doubt_by(relay(number), silent, reached).await;
+                entries
+                    .doubt_by(relay(number), silent, reached, there)
+                    .await;
             })
         };
         let first = doubt(1);
@@ -1274,7 +1495,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_connection_from_an_address_that_is_gone_is_given_up() {
-        for (from, kept) in [(HERE, true), (Ipv4Addr::LOCALHOST.into(), false)] {
+        for (from, kept) in [(HERE, true), (IpAddr::from([192, 0, 2, 201]), false)] {
             let silent = Silent {
                 lasted: SILENT,
                 from: Some(from),
@@ -1292,7 +1513,7 @@ mod tests {
             let took = given_up(&entries, known, &[]).await;
             assert!(took >= PATIENCE, "{took:?}");
             assert!(entries.unanswered());
-            entries.answers();
+            entries.answers(relay(1));
             assert!(!entries.unanswered());
             assert!(entries.check(relay(1)).is_ok());
         }

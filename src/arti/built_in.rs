@@ -20,7 +20,7 @@ use super::silence::Link;
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
 use crate::direct::ConnectRelay;
-use crate::metrics::Counts;
+use crate::metrics::RoundTrip;
 
 /// Returns the address Arti is given for `transport`.
 pub(super) fn address_of(transport: Transport) -> Option<SocketAddr> {
@@ -47,7 +47,7 @@ pub(super) struct Carried {
     transport: Transport,
     connect: Arc<dyn ConnectRelay>,
     entries: Entries,
-    counts: Arc<Counts>,
+    round_trip: RoundTrip,
     /// What Arti has written and is not yet answered.
     asked: Vec<u8>,
     /// The answer Arti has not yet read.
@@ -85,14 +85,14 @@ impl Carried {
     pub(super) fn new(
         transport: Transport,
         connect: Arc<dyn ConnectRelay>,
-        (entries, counts): (Entries, Arc<Counts>),
+        (entries, round_trip): (Entries, RoundTrip),
         progress: Option<Arc<Progress>>,
     ) -> Self {
         Self {
             transport,
             connect,
             entries,
-            counts,
+            round_trip,
             asked: Vec::new(),
             answer: Vec::new(),
             parameters: Vec::new(),
@@ -170,7 +170,7 @@ impl Carried {
                     .client(parameters.iter().map(|(key, value)| (&**key, &**value)))
                     .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
                 let connect = Arc::clone(&self.connect);
-                let watched = (self.entries.clone(), Arc::clone(&self.counts));
+                let watched = (self.entries.clone(), self.round_trip.clone());
                 let at = Arc::new(OnceLock::new());
                 let reached = Arc::clone(&at);
                 self.stage = Stage::Connecting(Connecting {
@@ -257,14 +257,14 @@ pub(super) async fn reach(
     client: Client,
     bridge: SocketAddr,
     connect: Arc<dyn ConnectRelay>,
-    (entries, counts): (Entries, Arc<Counts>),
+    (entries, round_trip): (Entries, RoundTrip),
     reached: Arc<OnceLock<SocketAddr>>,
 ) -> std::io::Result<Stream> {
     let server = to_look_up(bridge, &client);
     let connected = move || {
         let (server, connect, reached) =
             (server.clone(), Arc::clone(&connect), Arc::clone(&reached));
-        let (entries, counts) = (entries.clone(), Arc::clone(&counts));
+        let (entries, round_trip) = (entries.clone(), round_trip.clone());
         async move {
             let (stream, at) = match (reached.get(), server) {
                 (None, Some((host, port))) => {
@@ -285,7 +285,7 @@ pub(super) async fn reach(
                 }
             };
             entries.knows(at);
-            Ok(Link::new(stream, at, entries, connect, counts))
+            Ok(Link::new(stream, at, entries, connect, round_trip))
         }
     };
     client.carry(connected).await

@@ -351,6 +351,8 @@ pub(crate) struct Shared {
     /// Ends the client that a start in progress has begun, so a stop
     /// reaches it before it is fully a client.
     begun: Mutex<Option<crate::arti::Ender>>,
+    /// Shows how the client that a start in progress has begun fares.
+    gauge: Mutex<Weak<crate::arti::Gauge>>,
     /// The clients ended since the folder was last sealed and removed,
     /// whose tasks are waited for before it is.
     ended: Mutex<Vec<crate::arti::Ender>>,
@@ -1335,6 +1337,7 @@ impl Session {
                 me: me.clone(),
                 client: Mutex::default(),
                 begun: Mutex::default(),
+                gauge: Mutex::default(),
                 ended: Mutex::default(),
                 running: Mutex::default(),
                 closing: Mutex::default(),
@@ -1439,9 +1442,9 @@ impl Session {
     /// Returns how the session's connections fare now, for an application that
     /// shows it.
     ///
-    /// It is cheap and never waits, so an application may read it every second
-    /// or so. It does not start the session, and nothing is sent to find
-    /// anything out. For what changes rarely, such as going offline, the
+    /// It reads what the session knows and waits for no network, so an
+    /// application may read it every second or so. It does not start the
+    /// session, and nothing is sent to find anything out. For what changes rarely, such as going offline, the
     /// session also [reports events](crate::Config::on_event).
     pub fn metrics(&self) -> crate::Metrics {
         use crate::Condition;
@@ -1451,9 +1454,9 @@ impl Session {
             None if shared.may_start().is_err() => Condition::NotStarted,
             // Between two clients, as while it changes its way.
             None if shared.offline.load(Ordering::SeqCst) => Condition::Offline,
-            None if shared.left.load(Ordering::SeqCst)
-                || shared.starts.load(Ordering::SeqCst) > 0
-                || shared.changes.load(Ordering::SeqCst) > 0 =>
+            None if shared.starts.load(Ordering::SeqCst) > 0
+                || shared.changes.load(Ordering::SeqCst) > 0
+                || shared.starting_later.load(Ordering::SeqCst) =>
             {
                 Condition::Starting
             }
@@ -1463,8 +1466,14 @@ impl Session {
             Some(client) if client.tor.is_stalled() => Condition::Stalled,
             Some(_) => Condition::Online,
         };
-        let holding = client.map(|client| client.tor.holding());
-        shared.counts.read(condition, holding.unwrap_or_default())
+        let holding = client.map_or_else(
+            || {
+                let gauge = crate::locked(&shared.gauge).upgrade();
+                gauge.map(|gauge| gauge.read().holding).unwrap_or_default()
+            },
+            |client| client.tor.holding(),
+        );
+        shared.counts.read(condition, holding)
     }
 
     /// Returns the way by which the session reaches the Tor network,
@@ -3896,7 +3905,8 @@ impl Shared {
         // With a kept state a client is started before it has connected to
         // anything. That a way works shows only once it has.
         let until_connected = matches!(reach.mode, Mode::Automatic { .. });
-        let gauge = crate::arti::Gauge::default();
+        let gauge = Arc::new(crate::arti::Gauge::default());
+        *crate::locked(&self.gauge) = Arc::downgrade(&gauge);
         let relays = Arc::new(OwnRelays::by(way, ways.bridges, &self.reach, &self.config));
         let connect = Arc::clone(&relays) as Arc<dyn ConnectRelay>;
         let mut starting = Box::pin(Tor::start(
@@ -5132,6 +5142,13 @@ mod tests {
         session.stop();
         assert_eq!(fares(), Condition::NotStarted);
         drop(client);
+
+        // One whose client was left, with none started since, does nothing.
+        let session = Session::new(offline("underneath-test-metrics-left")).unwrap();
+        session.shared.left.store(true, Ordering::SeqCst);
+        assert_eq!(session.metrics().condition, Condition::NotStarted);
+        session.shared.starting_later.store(true, Ordering::SeqCst);
+        assert_eq!(session.metrics().condition, Condition::Starting);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
