@@ -21,10 +21,11 @@ on:
 permissions:
   contents: read # to check out the repository
 
-# One release at a time, and none cancelled halfway.
+# One release at a time, and none cancelled, halfway or while it waits.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always

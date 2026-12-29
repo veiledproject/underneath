@@ -15,9 +15,11 @@ permissions:
   contents: read # to check out the repository
 
 concurrency:
-  # Runs on schedule, on demand and of a release are never cancelled.
+  # Runs on schedule, on demand and of a release are never cancelled, whether
+  # they run or wait: without the queue, a third would replace the second.
   group: proof-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,8 +45,10 @@ jobs:
       # The container's downloads and builds, in a folder the cache keeps,
       # by the toolchain and the images, then the lock file. Only `main`
       # saves. A cache of another toolchain or image is not restored, since
-      # its builds were made with other compilers and libraries.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # its builds were made with other compilers and libraries. A release,
+      # which a pushed tag starts, restores none.
+      - if: github.event_name != 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/container-cache
