@@ -9,7 +9,8 @@ use crate::calls::{Calls, Handle, System};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Awaiting {
-    /// Everything written was sent and acknowledged.
+    /// Everything written was acknowledged, as far as the system tells: Windows
+    /// does not count what it has yet to send.
     Nothing,
     /// Something written is not acknowledged, or not sent yet where the system
     /// tells that.
@@ -143,7 +144,7 @@ pub(crate) fn limit_resending_with(calls: &impl Calls, socket: Handle, pause: Du
 /// Has the system send again for `time` what the other end of the connected
 /// TCP socket `socket` has not acknowledged, before it gives the connection up.
 ///
-/// Returns whether it will. Only Windows is told, which otherwise gives up
+/// Returns whether the system takes that. Only Windows is told, which otherwise gives up
 /// after about twenty seconds. A `time` below one second or above two minutes
 /// is refused, and part of a second is left out.
 #[cfg(windows)]

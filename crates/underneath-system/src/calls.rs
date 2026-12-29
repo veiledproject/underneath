@@ -162,7 +162,10 @@ impl Calls for System {
         let about = unsafe { about.assume_init() };
         Statfs {
             status,
-            kind: i128::from(about.f_type),
+            kind: crate::file_system::kind_from(
+                i128::from(about.f_type),
+                size_of_val(&about.f_type),
+            ),
             block_size: i128::from(about.f_bsize),
             available: u128::from(about.f_bavail),
             total: u128::from(about.f_blocks),

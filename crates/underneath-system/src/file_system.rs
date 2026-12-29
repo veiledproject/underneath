@@ -61,7 +61,8 @@ pub(crate) fn in_memory_with(calls: &impl Calls, path: &Path) -> Option<Memory> 
 /// Returns `path` as the system takes it, if it passes the checks
 /// [`in_memory`] states.
 fn checked_path(path: &Path) -> Option<std::ffi::CString> {
-    if !path.is_absolute()
+    if path.as_os_str().len() > LONGEST_PATH
+        || !path.is_absolute()
         || path
             .components()
             .any(|component| component == Component::ParentDir)
@@ -69,9 +70,6 @@ fn checked_path(path: &Path) -> Option<std::ffi::CString> {
         return None;
     }
     let bytes = path_bytes(path)?;
-    if bytes.is_empty() || bytes.len() > LONGEST_PATH {
-        return None;
-    }
     // Refuses a NUL byte anywhere in the path.
     std::ffi::CString::new(bytes).ok()
 }
@@ -90,6 +88,13 @@ fn path_bytes(path: &Path) -> Option<Vec<u8>> {
 #[cfg(not(unix))]
 fn path_bytes(path: &Path) -> Option<Vec<u8>> {
     path.to_str().map(|text| text.as_bytes().to_vec())
+}
+
+/// Returns the type a file system reports, `kind`, from a field of `size` bytes.
+/// Where the field is signed and has 32 bits, ramfs's type is a negative number.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn kind_from(kind: i128, size: usize) -> i128 {
+    if size == 4 { kind & 0xffff_ffff } else { kind }
 }
 
 /// Returns what the fields of a `statfs` say, if they are within reason:
@@ -142,6 +147,18 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
         let path = Path::new(std::ffi::OsStr::from_bytes(b"/dev/shm\0/x"));
         assert!(checked_path(path).is_none());
+    }
+
+    #[test]
+    fn a_type_is_the_same_from_a_signed_field() {
+        assert_eq!(
+            kind_from(i128::from(0x8584_58f6_u32.cast_signed()), 4),
+            RAMFS_MAGIC
+        );
+        assert_eq!(kind_from(TMPFS_MAGIC, 4), TMPFS_MAGIC);
+        assert_eq!(kind_from(RAMFS_MAGIC, 8), RAMFS_MAGIC);
+        let negative = i128::from(0x8584_58f6_u32.cast_signed());
+        assert_eq!(interpret(kind_from(negative, 8), 0, 0, 0), None);
     }
 
     #[test]

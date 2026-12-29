@@ -79,13 +79,13 @@
 //!   (`a_tokens_user_is_read_only_from_within_what_was_written`, and
 //!   `stand_in.rs`).
 //! - **What a connection awaits comes only from a whole answer**
-//!   (`a_connection_is_told_only_from_a_whole_answer`), and only a pause
-//!   within bounds is set (`a_pause_is_limited_only_within_bounds`).
+//!   (`a_connection_is_told_only_from_a_whole_answer`), and only a time
+//!   within bounds is set (`a_connection_is_set_only_within_bounds`).
 //! - **The machine's identifier is the system's**, the same text as
 //!   `ioreg` prints on macOS and `reg` on Windows, so a value kept under it
 //!   is found again (`tests/promises.rs`).
-//! - **Every wait is bounded**: asking macOS for the hardware UUID waits
-//!   at most a second.
+//! - **No wait of the crate's own**: asking macOS for the hardware UUID, the
+//!   one call that takes a time to wait, is given a second.
 //! - **No state and no threads**: every call is made on the caller's
 //!   thread and leaves nothing behind.
 

@@ -54,6 +54,8 @@ struct Fuzzing {
     /// The interface names and aliases the crate passed on.
     names: RefCell<Vec<CString>>,
     aliases: RefCell<Vec<Vec<u16>>>,
+    /// What a connection was last to be set to.
+    set: Cell<Option<i32>>,
 }
 
 impl Fuzzing {
@@ -63,6 +65,7 @@ impl Fuzzing {
             paths: RefCell::default(),
             names: RefCell::default(),
             aliases: RefCell::default(),
+            set: Cell::default(),
         }
     }
 
@@ -206,11 +209,13 @@ impl Calls for Fuzzing {
 
     fn limit_resending(&self, _socket: Handle, milliseconds: i32) -> i32 {
         assert!((1000..=120_000).contains(&milliseconds));
+        self.set.set(Some(milliseconds));
         self.status() as i32
     }
 
     fn keep_resending(&self, _socket: Handle, seconds: i32) -> i32 {
         assert!((1..=120).contains(&seconds));
+        self.set.set(Some(seconds));
         self.status() as i32
     }
 }
@@ -256,9 +261,11 @@ impl Fuzzing {
 #[test]
 fn a_file_system_is_reported_only_from_an_answer_within_reason() {
     let system = Fuzzing::new(1);
+    let folder = Path::new(if cfg!(windows) { r"C:\shm" } else { "/dev/shm" });
+    let mut given = [false; 2];
     for _ in 0..ROUNDS {
         let before = system.state.get();
-        let found = crate::file_system::in_memory_with(&system, Path::new("/dev/shm"));
+        let found = crate::file_system::in_memory_with(&system, folder);
         // The same answer, drawn again, to judge what was made of it.
         let again = Fuzzing::new(0);
         again.state.set(before);
@@ -266,10 +273,12 @@ fn a_file_system_is_reported_only_from_an_answer_within_reason() {
         match found {
             None => {}
             Some(crate::file_system::Memory::Ramfs) => {
+                given[0] = true;
                 assert_eq!(answer.status, 0);
                 assert_eq!(answer.kind, 0x8584_58f6);
             }
             Some(crate::file_system::Memory::Tmpfs { free }) => {
+                given[1] = true;
                 assert_eq!(answer.status, 0);
                 assert_eq!(answer.kind, 0x0102_1994);
                 assert!((1..=1 << 20).contains(&answer.block_size));
@@ -281,6 +290,8 @@ fn a_file_system_is_reported_only_from_an_answer_within_reason() {
             }
         }
     }
+    assert_eq!(system.paths.borrow().len(), ROUNDS as usize);
+    assert!(given[0], "no answer was whole");
 }
 
 #[test]
@@ -431,7 +442,10 @@ fn a_system_that_fails_every_call_gives_nothing() {
         }
     }
     assert_eq!(
-        crate::file_system::in_memory_with(&Failing, Path::new("/x")),
+        crate::file_system::in_memory_with(
+            &Failing,
+            Path::new(if cfg!(windows) { r"C:\x" } else { "/x" })
+        ),
         None
     );
     assert_eq!(crate::interface::from_name(&Failing, "en0"), None);
@@ -599,14 +613,24 @@ fn a_connection_is_set_only_within_bounds() {
         assert!(!crate::tcp::limit_resending_with(&system, 3, pause));
         assert!(!crate::tcp::keep_resending_with(&system, 3, pause));
     }
-    let limited = |milliseconds| {
-        let pause = Duration::from_millis(milliseconds);
-        (0..ROUNDS).any(|_| crate::tcp::limit_resending_with(&system, 3, pause))
-    };
-    assert!(limited(1000) && limited(120_000));
-    let kept = |seconds| {
-        let time = Duration::from_secs(seconds);
-        (0..ROUNDS).any(|_| crate::tcp::keep_resending_with(&system, 3, time))
-    };
-    assert!(kept(1) && kept(120));
+    for out in [
+        Duration::from_nanos(999_999_999),
+        Duration::from_nanos(120_000_000_001),
+    ] {
+        assert!(!crate::tcp::limit_resending_with(&system, 3, out));
+        assert!(!crate::tcp::keep_resending_with(&system, 3, out));
+    }
+    assert_eq!(system.set.take(), None);
+    // Each reaches the system as it is, and is set only if the system says so.
+    for (milliseconds, seconds) in [(1000, 1), (1999, 1), (119_999, 119), (120_000, 120)] {
+        let time = Duration::from_millis(milliseconds);
+        let mut done = [false; 2];
+        for _ in 0..100 {
+            done[0] |= crate::tcp::limit_resending_with(&system, 3, time);
+            assert_eq!(system.set.take(), i32::try_from(milliseconds).ok());
+            done[1] |= crate::tcp::keep_resending_with(&system, 3, time);
+            assert_eq!(system.set.take(), Some(seconds));
+        }
+        assert_eq!(done, [true; 2]);
+    }
 }

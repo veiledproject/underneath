@@ -59,14 +59,20 @@ pub(crate) fn from_name(calls: &impl Calls, name: &str) -> Option<u32> {
 
 /// Returns `name` if it passes the checks of a Unix interface name.
 fn checked_name(name: &str) -> Option<&str> {
-    let fits = (1..=LONGEST_NAME).contains(&name.len());
+    if !(1..=LONGEST_NAME).contains(&name.len()) {
+        return None;
+    }
     let safe = !name.bytes().any(|byte| byte == 0 || byte == b'/') && name != "." && name != "..";
-    (fits && safe).then_some(name)
+    safe.then_some(name)
 }
 
 /// Returns `alias` as NUL-terminated UTF-16, if it passes the checks of a
 /// Windows interface alias.
 fn checked_alias(alias: &str) -> Option<Vec<u16>> {
+    // No unit takes more than three bytes.
+    if alias.len() > 3 * ALIAS_UNITS {
+        return None;
+    }
     let units: Vec<u16> = alias.encode_utf16().collect();
     if units.is_empty() || units.len() > ALIAS_UNITS || units.contains(&0) {
         return None;

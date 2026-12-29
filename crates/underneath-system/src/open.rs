@@ -58,12 +58,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_flags_are_distinct_single_bits() {
+    fn the_flags_are_the_systems_distinct_single_bits() {
         let (Some(follow), Some(waiting)) = (NO_FOLLOW, NO_WAITING) else {
             panic!("both flags are known here");
         };
         assert_eq!(follow.count_ones(), 1);
         assert_eq!(waiting.count_ones(), 1);
         assert_ne!(follow, waiting);
+        assert_eq!((follow, waiting), (libc::O_NOFOLLOW, libc::O_NONBLOCK));
     }
 }

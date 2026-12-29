@@ -9,8 +9,9 @@ use crate::calls::{Calls, System};
 /// On macOS it is the hardware UUID, which `gethostuuid` gives, written in
 /// upper case with hyphens, as `ioreg` prints `IOPlatformUUID`. On Windows
 /// it is `MachineGuid` under `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography`,
-/// from the 64-bit view of the registry, as stored, which must be a GUID of
-/// 36 characters without braces. The call waits at most a second.
+/// from the 64-bit view of the registry, as stored but for spaces around it,
+/// which must be a GUID of 36 characters without braces. On macOS the call
+/// waits at most a second.
 pub fn identifier() -> Option<String> {
     identifier_with(&System)
 }
