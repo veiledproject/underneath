@@ -214,6 +214,18 @@ pub struct Error {
     source: Option<std::io::Error>,
 }
 
+/// Why there is no path where no exit relay fits.
+#[derive(Debug)]
+struct NoExit;
+
+impl std::fmt::Display for NoExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no exit relay fits")
+    }
+}
+
+impl std::error::Error for NoExit {}
+
 impl Error {
     pub(crate) fn new(kind: ErrorKind) -> Self {
         Self {
@@ -229,6 +241,17 @@ impl Error {
             endpoint: None,
             source: Some(source),
         }
+    }
+
+    /// Returns the failure of a circuit for which no exit relay fits.
+    pub(crate) fn no_exit() -> Self {
+        Self::io(ErrorKind::NoPath, std::io::Error::other(NoExit))
+    }
+
+    /// Returns whether it is one of [`Error::no_exit`].
+    pub(crate) fn is_no_exit(&self) -> bool {
+        let source = self.source.as_ref().and_then(std::io::Error::get_ref);
+        source.is_some_and(<dyn std::error::Error + Send + Sync>::is::<NoExit>)
     }
 
     /// Returns the failure of a configuration that cannot be used, because

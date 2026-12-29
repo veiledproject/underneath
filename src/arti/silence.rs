@@ -89,7 +89,8 @@ impl Link {
                 let (entries, relay) = (self.entries.clone(), self.relay);
                 let connect = Arc::clone(&self.connect);
                 let silent = Silent {
-                    lasted: SILENT,
+                    // What is not acknowledged was sent before the first look.
+                    lasted: LOOK + SILENT,
                     from: self.stream.local_addr().map(|from| from.ip()).ok(),
                     resends: self.resends.clone(),
                 };

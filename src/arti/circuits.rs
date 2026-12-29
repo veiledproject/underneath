@@ -210,7 +210,7 @@ struct State<C> {
 struct Seeking {
     apart: Apart,
     ports: Vec<TargetPort>,
-    failed: Arc<OnceLock<ErrorKind>>,
+    failed: Arc<OnceLock<Why>>,
 }
 
 /// A circuit that is one key's.
@@ -275,11 +275,35 @@ enum Next<C> {
     Take(C),
     /// Another caller seeks a circuit for the same key, and says here if it
     /// fails, which goes for this one too if it asks for the same ports.
-    Join(Arc<OnceLock<ErrorKind>>, bool),
+    Join(Arc<OnceLock<Why>>, bool),
     /// None does, so this one is to, and says here if it fails.
-    Seek(Arc<OnceLock<ErrorKind>>),
+    Seek(Arc<OnceLock<Why>>),
     /// Too many seek one already.
     Fail,
+}
+
+/// Why a search failed, for the others that waited for it.
+#[derive(Clone, Copy)]
+struct Why {
+    kind: ErrorKind,
+    no_exit: bool,
+}
+
+impl Why {
+    fn of(error: &Error) -> Self {
+        Self {
+            kind: error.kind(),
+            no_exit: error.is_no_exit(),
+        }
+    }
+
+    fn again(self) -> Error {
+        if self.no_exit {
+            Error::no_exit()
+        } else {
+            Error::new(self.kind)
+        }
+    }
 }
 
 impl<B: Build> Circuits<B> {
@@ -479,8 +503,8 @@ impl<B: Build> Circuits<B> {
                         self.refill();
                         return Ok(circuit);
                     }
-                    if let Some(kind) = failed.get().filter(|_| is_same) {
-                        return Err(Error::new(*kind));
+                    if let Some(why) = failed.get().filter(|_| is_same) {
+                        return Err(why.again());
                     }
                     if waited.is_err() {
                         return Err(Error::new(ErrorKind::TimedOut));
@@ -493,7 +517,7 @@ impl<B: Build> Circuits<B> {
                     };
                     let sought = self.seek(apart, ports, but, until).await;
                     if let Err(error) = &sought {
-                        let _ = failed.set(error.kind());
+                        let _ = failed.set(Why::of(error));
                     }
                     return sought;
                 }
@@ -1026,7 +1050,7 @@ impl<B: Build> Drop for CountedOn<'_, B> {
 /// A key's place among those a circuit is sought for.
 struct Sought<'a, B: Build> {
     shared: &'a Shared<B>,
-    failed: &'a Arc<OnceLock<ErrorKind>>,
+    failed: &'a Arc<OnceLock<Why>>,
 }
 
 impl<B: Build> Drop for Sought<'_, B> {
@@ -1061,7 +1085,9 @@ mod tests {
         /// end.
         takes: Vec<(u64, bool)>,
         begun: AtomicUsize,
-        /// The ports of each.
+        /// The ports each was asked for.
+        asked: Mutex<Vec<Vec<TargetPort>>>,
+        /// The ports each allows.
         ports: Mutex<Vec<Vec<TargetPort>>>,
         closed: Mutex<Vec<usize>>,
         asleep: AtomicBool,
@@ -1073,6 +1099,7 @@ mod tests {
 
         async fn build(&self, ports: Vec<TargetPort>) -> Result<usize, Error> {
             let number = self.begun.fetch_add(1, Ordering::SeqCst);
+            locked(&self.asked).push(ports.clone());
             let ports = if ports.is_empty() {
                 COMMON.map(TargetPort::ipv4).to_vec()
             } else {
@@ -1082,7 +1109,7 @@ mod tests {
             let (takes, fails) = self.takes.get(number).copied().unwrap_or((1000, false));
             tokio::time::sleep(Duration::from_millis(takes)).await;
             if fails {
-                return Err(Error::new(ErrorKind::NoPath));
+                return Err(Error::no_exit());
             }
             Ok(number)
         }
@@ -1251,6 +1278,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_caller_that_waited_for_another_learns_that_no_exit_fits() {
+        let (circuits, numbers) = circuits(&[(1000, true)]);
+        numbers.asleep.store(true, Ordering::SeqCst);
+        let a = apart("a");
+        let one = circuits.get(&a, &[], &[]);
+        let other = circuits.get(&a, &[], &[]);
+        let (one, other) = crate::combinators::both(one, other).await;
+        assert!(one.unwrap_err().is_no_exit() && other.unwrap_err().is_no_exit());
+        assert_eq!(numbers.begun.load(Ordering::SeqCst), 1);
+        assert!(!Error::new(ErrorKind::NoPath).is_no_exit());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_keys_that_circuits_are_sought_for_are_bounded() {
         let (circuits, _) = circuits(&[]);
         let seeking = |number: usize| Seeking {
@@ -1346,6 +1386,8 @@ mod tests {
         numbers.asleep.store(true, Ordering::SeqCst);
         let a = apart("a");
         let looked_up = circuits.get(&a, &[], &[]).await.unwrap();
+        // The port is left to what builds it, which can do without.
+        assert_eq!(*locked(&numbers.asked), [[]]);
         assert_eq!(circuits.get(&a, web(), &[]).await.unwrap(), looked_up);
     }
 

@@ -38,6 +38,10 @@ use crate::direct::ConnectRelay;
 /// as many as Tor clients prefer to begin with.
 const MOST_NEW: usize = 3;
 
+/// How many there may be with those the client goes round, which leave their
+/// places to others: as many as it prefers to enter by.
+const MOST_NEW_IN_ALL: usize = super::PREFERRED_RELAYS as usize;
+
 /// How long a new relay that answered counts against [`MOST_NEW`]. Arti
 /// passes a relay over until its first circuit through it is built, so
 /// without this each answer would make room for the next relay.
@@ -69,8 +73,9 @@ const LEFT_ALONE: Duration = Duration::from_secs(30);
 /// How long a silent connection has at most to answer again once its relay
 /// does, since new streams wait for that. The system's next try decides it,
 /// and an answer to that has [`ANSWERED_IN`]. Where the system does not say
-/// when it tries, the connection has as long as the silence lasted: the pause
-/// doubles each time, so the next try comes within that.
+/// when it tries, the connection has as long as the silence lasted, and
+/// [`ANSWERED_IN`] too: the pause doubles each time, so the next try comes at
+/// about that time.
 const TO_ANSWER: Duration = Duration::from_secs(10);
 const ANSWERED_IN: Duration = Duration::from_secs(3);
 
@@ -173,15 +178,15 @@ enum Network {
 
 impl State {
     /// Takes a turn for `relay`, a new one, if one is left. A relay the client
-    /// goes round leaves its place to another: Tor's network asks clients to
-    /// spread their circuits over two, and those that pick one without a place
-    /// fail.
+    /// goes round leaves its place to another, up to [`MOST_NEW_IN_ALL`]: Tor's
+    /// network asks clients to spread their circuits over two, and those that
+    /// pick one without a place fail.
     fn take(&mut self, relay: SocketAddr) -> Option<u64> {
         self.new
             .retain(|_, (_, answered)| answered.is_none_or(|at| at.elapsed() < LATELY));
         let relays = self.new.values().map(|(relay, _)| relay);
         let counted = relays.filter(|relay| !self.avoided.contains(relay));
-        if counted.count() >= MOST_NEW {
+        if counted.count() >= MOST_NEW || self.new.len() >= MOST_NEW_IN_ALL {
             return None;
         }
         let number = self.next;
@@ -682,11 +687,11 @@ impl Drop for Doubted {
 /// `since` to answer others: until what the system sends again after that has
 /// had its chance, and not at all if that comes later than after `most`. Where
 /// the system does not say when it sends, that is as long as it was silent, or
-/// `most`.
+/// `most`, and the time an answer takes.
 async fn to_answer(resends: &Resends, since: Instant, silent: Duration, most: Duration) {
     loop {
         let Some(last) = resends.last() else {
-            return tokio::time::sleep_until(since + silent.min(most)).await;
+            return tokio::time::sleep_until(since + silent.min(most) + ANSWERED_IN).await;
         };
         // One not seen between two looks after that may have been sent before.
         let surely = last.after_look.is_some_and(|look| look >= since);
@@ -919,9 +924,31 @@ mod tests {
         }
         assert!(entries.turn(relay(6)).await.is_err());
 
-        // Once the client may use them again, they count again.
+        // However many it goes round, six in all have learned of the client.
+        crate::locked(&entries.0.state).avoided = (1..=5).map(relay).collect();
+        let mut turn = entries.turn(relay(6)).await.unwrap();
+        turn.answered();
+        turns.push(turn);
+        assert!(entries.turn(relay(7)).await.is_err());
+
+        // They count until the minute is over.
+        tokio::time::sleep(LATELY).await;
+        assert!(entries.turn(relay(7)).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relays_gone_round_count_again_once_they_are_not() {
+        let entries = Entries::default();
+        entries.limit();
+        let mut turns = Vec::new();
+        for number in 1..=3 {
+            let mut turn = entries.turn(relay(number)).await.unwrap();
+            turn.answered();
+            turns.push(turn);
+        }
+        crate::locked(&entries.0.state).avoided = vec![relay(1), relay(2)];
         crate::locked(&entries.0.state).avoided.clear();
-        assert!(entries.turn(relay(6)).await.is_err());
+        assert!(entries.turn(relay(4)).await.is_err());
     }
 
     /// Returns a client that started by one relay and has lost it.
@@ -1107,7 +1134,8 @@ mod tests {
     async fn a_silent_connection_to_a_relay_that_answers_is_replaced() {
         let entries = Entries::default();
         let took = given_up(&entries, &[1, 2], &[1, 2]).await;
-        assert!(took >= SILENT && took < 2 * SILENT, "{took:?}");
+        let least = SILENT + ANSWERED_IN;
+        assert!(took >= least && took < least + SILENT, "{took:?}");
         assert!(!entries.unanswered());
         assert!(entries.check(relay(1)).is_ok());
     }
@@ -1519,7 +1547,7 @@ mod tests {
         };
         let took = given_up_as(&entries, silent, &[1], &[1]).await;
         assert!(
-            took >= TO_ANSWER && took < TO_ANSWER + ANSWERED_IN,
+            took >= TO_ANSWER && took < TO_ANSWER + ANSWERED_IN + LOOK,
             "{took:?}"
         );
         assert_eq!(crate::locked(&entries.0.state).avoided, []);

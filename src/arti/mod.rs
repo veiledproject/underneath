@@ -325,8 +325,6 @@ pub(crate) struct Tor {
     kept: Arc<Mutex<Kept<Leave>>>,
     /// The attempts to connect to onion services that wait for an answer.
     attempts: Mutex<again::Attempts>,
-    /// Whether the last circuit through an exit relay failed because none fits.
-    none_fits: Arc<AtomicBool>,
     /// The folder of client keys that an onion address kept from being
     /// published reads, which is empty.
     admitted: std::path::PathBuf,
@@ -456,7 +454,6 @@ impl Tor {
             relays.limit();
         }
         let asleep = Arc::new(AtomicBool::new(false));
-        let none_fits = Arc::default();
         let tor = Self {
             circuits: circuits::Circuits::new(
                 Exits {
@@ -465,7 +462,6 @@ impl Tor {
                     relays: relays.clone(),
                     asleep: Arc::clone(&asleep),
                     begun: AtomicU64::new(0),
-                    none_fits: Arc::clone(&none_fits),
                 },
                 counts,
             ),
@@ -476,7 +472,6 @@ impl Tor {
             asleep,
             kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
-            none_fits,
             admitted: dir.join(ADMITTED),
         };
         // What the consensus taken by this start requires is read here,
@@ -541,7 +536,6 @@ impl Tor {
                 .unwrap()
         };
         let asleep = Arc::new(AtomicBool::new(false));
-        let none_fits = Arc::default();
         Self {
             circuits: circuits::Circuits::new(
                 Exits {
@@ -550,7 +544,6 @@ impl Tor {
                     relays: relays.clone(),
                     asleep: Arc::clone(&asleep),
                     begun: AtomicU64::new(0),
-                    none_fits: Arc::clone(&none_fits),
                 },
                 Arc::default(),
             ),
@@ -561,7 +554,6 @@ impl Tor {
             asleep,
             kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
-            none_fits,
             admitted: dir.join(ADMITTED),
         }
     }
@@ -1151,7 +1143,7 @@ impl Tor {
         };
         match self.scout(apart, &[]).await {
             Ok(()) => scout.found(),
-            Err(_) if self.none_fits.load(Ordering::SeqCst) => return Ok(Some(scout)),
+            Err(error) if error.is_no_exit() => return Ok(Some(scout)),
             Err(error) => return Err(error),
         }
         Ok(None)
@@ -1306,8 +1298,6 @@ struct Exits {
     asleep: Arc<AtomicBool>,
     /// How many were begun, which tells each from the others.
     begun: AtomicU64,
-    /// Whether the last that ended failed because no exit relay fits.
-    none_fits: Arc<AtomicBool>,
 }
 
 /// A circuit being built.
@@ -1400,9 +1390,10 @@ impl circuits::Build for Exits {
         self.runtime
             .unless_stopped(async {
                 let built = by_an_exit(ports, launch).await;
-                let none_fits = matches!(built, Err(ArtiKind::NoPath));
-                self.none_fits.store(none_fits, Ordering::SeqCst);
-                built.map_err(failure)
+                built.map_err(|kind| match kind {
+                    ArtiKind::NoPath => Error::no_exit(),
+                    _ => failure(kind),
+                })
             })
             .await
     }
@@ -1731,7 +1722,7 @@ fn configured(dir: &Path, ways: Ways<'_>) -> Option<TorClientConfigBuilder> {
     // Arti enters by the first of its preferred relays that works, and by any
     // other relay for one circuit at a time only. With as many again as the
     // network asks for, a client whose first ones fail goes on at full speed
-    // with the next, and still enters by one.
+    // with the next, and still enters by no more than the network asks for.
     builder
         .override_net_params()
         .insert("guard-n-primary-guards".to_owned(), PREFERRED_RELAYS);
