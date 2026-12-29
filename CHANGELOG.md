@@ -16,6 +16,8 @@ follows Underneath's pin, as the guide's Building section says.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-29
+
 ### Fixed
 
 - Where no exit relay allows both ports 80 and 443, as on a private network, a
