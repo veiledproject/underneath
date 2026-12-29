@@ -227,6 +227,8 @@ libc programs: Command::new=build.rs*5 execve=src/fuchsia/mod.rs*1 execve=src/un
 portable-atomic programs: Command::new=src/imp/detect/aarch64_aa64reg.rs*1
   Command::new=src/imp/detect/aarch64_apple.rs*1 Command::new=version.rs*1
   | `version.rs` is its build script's, which asks the compiler for its version; the other two are in its tests, which read `sysctl`.
+sirocco programs: Command::new=build.rs*1
+  | Its build script asks the compiler for its version. An optional codec of flate2's, which nothing in the build turns on.
 crc32fast programs: Command::new=build.rs*1
   | Its build script asks the compiler it is built with (`RUSTC`, behind `RUSTC_WRAPPER` where cargo sets one) for its version, as the crate is built. Nothing runs in an application.
 filetime programs: Command::new=build.rs*1
