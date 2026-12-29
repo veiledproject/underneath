@@ -325,6 +325,8 @@ pub(crate) struct Tor {
     kept: Arc<Mutex<Kept<Leave>>>,
     /// The attempts to connect to onion services that wait for an answer.
     attempts: Mutex<again::Attempts>,
+    /// Whether the last circuit through an exit relay failed because none fits.
+    none_fits: Arc<AtomicBool>,
     /// The folder of client keys that an onion address kept from being
     /// published reads, which is empty.
     admitted: std::path::PathBuf,
@@ -454,6 +456,7 @@ impl Tor {
             relays.limit();
         }
         let asleep = Arc::new(AtomicBool::new(false));
+        let none_fits = Arc::default();
         let tor = Self {
             circuits: circuits::Circuits::new(
                 Exits {
@@ -462,6 +465,7 @@ impl Tor {
                     relays: relays.clone(),
                     asleep: Arc::clone(&asleep),
                     begun: AtomicU64::new(0),
+                    none_fits: Arc::clone(&none_fits),
                 },
                 counts,
             ),
@@ -472,6 +476,7 @@ impl Tor {
             asleep,
             kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
+            none_fits,
             admitted: dir.join(ADMITTED),
         };
         // What the consensus taken by this start requires is read here,
@@ -536,6 +541,7 @@ impl Tor {
                 .unwrap()
         };
         let asleep = Arc::new(AtomicBool::new(false));
+        let none_fits = Arc::default();
         Self {
             circuits: circuits::Circuits::new(
                 Exits {
@@ -544,6 +550,7 @@ impl Tor {
                     relays: relays.clone(),
                     asleep: Arc::clone(&asleep),
                     begun: AtomicU64::new(0),
+                    none_fits: Arc::clone(&none_fits),
                 },
                 Arc::default(),
             ),
@@ -554,6 +561,7 @@ impl Tor {
             asleep,
             kept: Arc::new(Mutex::new(Kept::new(KEPT_CIRCUITS))),
             attempts: Mutex::default(),
+            none_fits,
             admitted: dir.join(ADMITTED),
         }
     }
@@ -867,7 +875,7 @@ impl Tor {
             TorAddr::from((host, port)).map_err(|_| Error::new(ErrorKind::InvalidOnion))?;
         let service = service_of(host).ok_or_else(|| Error::new(ErrorKind::InvalidOnion))?;
         let toward = (isolation.to_owned(), service);
-        self.enter(&self.apart(isolation), &[]).await?;
+        let scout = self.enter_for_onion(&self.apart(isolation)).await?;
         let open = |attempt| {
             let mut apart = self.apart(isolation);
             apart.attempt = attempt;
@@ -878,7 +886,11 @@ impl Tor {
         };
         let asked_again = || self.circuits.counts().asked_again();
         let answered = again::answered(&self.attempts, &toward, open, asked_again);
-        self.unless_ended(answered).await
+        let connected = self.unless_ended(answered).await;
+        if let Some(scout) = scout.filter(|_| shows_a_relay(&connected)) {
+            scout.found();
+        }
+        connected
     }
 
     /// Connects to port `port` of `host` through Tor, on the circuit of
@@ -1123,17 +1135,46 @@ impl Tor {
     /// work, one that goes ahead of the others first builds a circuit of
     /// `apart` to `ports`, which shows that the relay does.
     async fn enter(&self, apart: &Apart, ports: &[TargetPort]) -> Result<(), Error> {
+        if let Some(scout) = self.go_ahead().await? {
+            self.scout(apart, ports).await?;
+            scout.found();
+        }
+        Ok(())
+    }
+
+    /// Does as [`Tor::enter`], for a stream to an onion service. That needs no
+    /// exit relay, so where none fits, the stream itself shows whether the relay
+    /// works, and this returns what the others wait for.
+    async fn enter_for_onion(&self, apart: &Apart) -> Result<Option<entries::Scout>, Error> {
+        let Some(scout) = self.go_ahead().await? else {
+            return Ok(None);
+        };
+        match self.scout(apart, &[]).await {
+            Ok(()) => scout.found(),
+            Err(_) if self.none_fits.load(Ordering::SeqCst) => return Ok(Some(scout)),
+            Err(error) => return Err(error),
+        }
+        Ok(None)
+    }
+
+    /// Waits until a stream may ask for a circuit, and returns a scout if it goes
+    /// ahead of the others.
+    async fn go_ahead(&self) -> Result<Option<entries::Scout>, Error> {
         let entering = async {
             let entered = self.relays.enter().await;
             entered.map_err(|error| Error::io(ErrorKind::TorUnreachable, error))
         };
         let entered = self.unless_ended(entering).await?;
         self.wake();
-        let entries::Enter::First(scout) = entered else {
-            return Ok(());
-        };
-        // It asks a second time before it makes room for the next, which would
-        // otherwise go ahead beside it.
+        Ok(match entered {
+            entries::Enter::First(scout) => Some(scout),
+            entries::Enter::Freely => None,
+        })
+    }
+
+    /// Builds a circuit of `apart` to `ports`. It asks a second time before a
+    /// scout makes room for the next, which would otherwise go ahead beside it.
+    async fn scout(&self, apart: &Apart, ports: &[TargetPort]) -> Result<(), Error> {
         let mut built = self
             .unless_ended(self.circuits.get(apart, ports, &[]))
             .await;
@@ -1142,7 +1183,7 @@ impl Tor {
                 .unless_ended(self.circuits.get(apart, ports, &[]))
                 .await;
         }
-        built.map(|_| scout.found())
+        built.map(|_| ())
     }
 
     /// Opens a stream to `leading` on the circuit `exit`, as [`begin`] does, unless
@@ -1265,6 +1306,8 @@ struct Exits {
     asleep: Arc<AtomicBool>,
     /// How many were begun, which tells each from the others.
     begun: AtomicU64,
+    /// Whether the last that ended failed because no exit relay fits.
+    none_fits: Arc<AtomicBool>,
 }
 
 /// A circuit being built.
@@ -1353,9 +1396,14 @@ impl circuits::Build for Exits {
             .stream_isolation(Box::new(apart))
             .build()
             .map_err(|_| Error::new(ErrorKind::Failed))?;
-        let launching = (self.launch)(ports, isolation);
+        let launch = |ports| (self.launch)(ports, isolation.clone()).0;
         self.runtime
-            .unless_stopped(async { launching.0.await.map_err(failure) })
+            .unless_stopped(async {
+                let built = by_an_exit(ports, launch).await;
+                let none_fits = matches!(built, Err(ArtiKind::NoPath));
+                self.none_fits.store(none_fits, Ordering::SeqCst);
+                built.map_err(failure)
+            })
             .await
     }
 
@@ -1392,6 +1440,42 @@ impl circuits::Build for Exits {
     fn is_in_doubt(&self) -> bool {
         self.relays.stalled()
     }
+}
+
+/// Builds a circuit with `launch` whose exit relay allows `ports`. If there are
+/// none, it allows the common ones, or whatever it does if no exit relay allows
+/// those.
+async fn by_an_exit<T, F>(
+    ports: Vec<TargetPort>,
+    launch: impl Fn(Vec<TargetPort>) -> F,
+) -> Result<T, ArtiKind>
+where
+    F: Future<Output = Result<T, ArtiKind>>,
+{
+    if !ports.is_empty() {
+        return launch(ports).await;
+    }
+    match launch(circuits::COMMON.map(TargetPort::ipv4).to_vec()).await {
+        Err(ArtiKind::NoPath) => launch(ports).await,
+        built => built,
+    }
+}
+
+/// Returns whether `connected`, which a connection to an onion service gave,
+/// shows that the relay it went by works.
+fn shows_a_relay<T>(connected: &Result<T, Error>) -> bool {
+    connected.as_ref().map_or_else(
+        |error| {
+            matches!(
+                error.kind(),
+                ErrorKind::OnionNotFound
+                    | ErrorKind::OnionNoAnswer
+                    | ErrorKind::OnionNeedsKey
+                    | ErrorKind::OnionWrongKey
+            )
+        },
+        |_| true,
+    )
 }
 
 /// Returns what a lookup on a circuit gives, within Arti's limit for one.
@@ -2822,6 +2906,57 @@ mod tests {
 
     /// A fault of this client's own path and a fault of the service it
     /// dials are told apart, and both from a timeout at the destination.
+    /// Returns the ports that a circuit asked for with `ports` ends with, where
+    /// those that no exit relay allows are `lacking`, and how often it was tried.
+    async fn exits_by(ports: &[u16], lacking: &[&[u16]]) -> (Result<Vec<u16>, ArtiKind>, usize) {
+        let tried = AtomicU64::new(0);
+        let ports = ports.iter().copied().map(TargetPort::ipv4).collect();
+        let built = by_an_exit(ports, |ports| {
+            tried.fetch_add(1, Ordering::SeqCst);
+            let ports: Vec<u16> = ports.iter().map(|port| port.port).collect();
+            let lacks = lacking.contains(&ports.as_slice());
+            async move {
+                if lacks {
+                    Err(ArtiKind::NoPath)
+                } else {
+                    Ok(ports)
+                }
+            }
+        });
+        let built = built.await;
+        (built, usize::try_from(tried.into_inner()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_circuit_for_no_port_goes_by_any_exit_relay_if_it_has_to() {
+        let common: &[u16] = &circuits::COMMON;
+        assert_eq!(exits_by(&[], &[]).await, (Ok(common.to_vec()), 1));
+        assert_eq!(exits_by(&[], &[common]).await, (Ok(Vec::new()), 2));
+        let none = Err(ArtiKind::NoPath);
+        assert_eq!(exits_by(&[], &[common, &[]]).await, (none.clone(), 2));
+        // One for a port is never by a relay that refuses it.
+        assert_eq!(exits_by(&[22], &[&[22]]).await, (none, 1));
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_cannot_be_reached_is_not_tried_twice_for_no_port() {
+        let tried = AtomicU64::new(0);
+        let built = by_an_exit(Vec::new(), |_| {
+            tried.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ArtiKind::TorAccessFailed) }
+        });
+        assert_eq!(built.await, Err(ArtiKind::TorAccessFailed));
+        assert_eq!(tried.into_inner(), 1);
+    }
+
+    #[test]
+    fn an_onion_service_that_answers_nothing_still_shows_that_the_relay_works() {
+        let shows = |kind| shows_a_relay::<()>(&Err(Error::new(kind)));
+        assert!(shows_a_relay(&Ok(())));
+        assert!(shows(ErrorKind::OnionNotFound) && shows(ErrorKind::OnionNoAnswer));
+        assert!(!shows(ErrorKind::NoPath) && !shows(ErrorKind::TimedOut));
+    }
+
     #[test]
     fn a_path_is_told_from_a_service() {
         let kind = |k| failure(k).kind();

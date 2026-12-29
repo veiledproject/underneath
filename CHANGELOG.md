@@ -14,6 +14,16 @@ interface, so that `cargo update` brings it to every application. An
 application that also depends on one of the client's crates directly
 follows Underneath's pin, as the guide's Building section says.
 
+## [Unreleased]
+
+### Fixed
+
+- Once a session had lost every connection to a relay, as after
+  `Session::reconnect`, each connection to an onion service failed with
+  `ErrorKind::NoPath` for the rest of the session if no exit relay allows ports
+  80 and 443, as on a private network. Lookups through Tor failed there in the
+  same way, at any time. Neither depends on those ports.
+
 ## [0.2.8] - 2026-12-29
 
 ### Added

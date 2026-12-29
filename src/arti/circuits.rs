@@ -106,7 +106,7 @@ const TRIED_FOR: Duration = Duration::from_secs(10);
 
 /// The ports a spare's exit relay is to allow, over IPv4: those that most
 /// streams ask for.
-const COMMON: [u16; 2] = [80, 443];
+pub(super) const COMMON: [u16; 2] = [80, 443];
 
 /// For how many other sets of ports asked for lately a spare is kept too.
 const OTHERS: usize = 4;
@@ -116,7 +116,8 @@ pub(super) trait Build: Send + Sync + 'static {
     type Circuit: Clone + Send + Sync + 'static;
 
     /// Builds a circuit whose exit relay allows `ports`, isolated from every
-    /// other.
+    /// other. If there are none, as for a lookup, it allows [`COMMON`] where an
+    /// exit relay does, so that a stream can use it later.
     fn build(
         &self,
         ports: Vec<TargetPort>,
@@ -762,19 +763,13 @@ impl<B: Build> Circuits<B> {
         }
     }
 
-    /// Begins to build a circuit that allows `ports`, or the common ones if
-    /// there are none, as for a lookup, unless too many are being built. It
-    /// becomes a spare, whether or not anyone still waits.
+    /// Begins to build a circuit that allows `ports`, unless too many are being
+    /// built. It becomes a spare, whether or not anyone still waits.
     fn build(
         &self,
         ports: Vec<TargetPort>,
         purpose: Purpose,
     ) -> Option<JoinHandle<Result<(), Error>>> {
-        let ports = if ports.is_empty() {
-            COMMON.map(TargetPort::ipv4).to_vec()
-        } else {
-            ports
-        };
         let going = Going::new(&self.0, &mut locked(&self.0.state), &ports, purpose)?;
         Some(self.begin(ports, going))
     }
@@ -1078,6 +1073,11 @@ mod tests {
 
         async fn build(&self, ports: Vec<TargetPort>) -> Result<usize, Error> {
             let number = self.begun.fetch_add(1, Ordering::SeqCst);
+            let ports = if ports.is_empty() {
+                COMMON.map(TargetPort::ipv4).to_vec()
+            } else {
+                ports
+            };
             locked(&self.ports).push(ports);
             let (takes, fails) = self.takes.get(number).copied().unwrap_or((1000, false));
             tokio::time::sleep(Duration::from_millis(takes)).await;
