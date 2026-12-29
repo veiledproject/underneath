@@ -2245,7 +2245,11 @@ async fn many(session: &Session) -> Duration {
     for number in 0..40 {
         let net = session.net().isolated(&format!("stream {number}"));
         streams.spawn(async move {
-            while said_at(&net, DESTINATION).await.is_err() {
+            // A stream cut short may end as if it were whole.
+            while !said_at(&net, DESTINATION)
+                .await
+                .is_ok_and(|said| said.trim() == ANSWER)
+            {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             began.elapsed()

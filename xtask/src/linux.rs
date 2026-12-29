@@ -178,23 +178,39 @@ fn names_a_scenario(workspace: &Path, file: &str, only: Option<&str>) -> Result<
     }
 }
 
-/// Returns the names of the tests in `text` that trace a scenario: the
-/// functions marked `#[test]`, other than `scenario`, which runs inside the
-/// traced copy and traces nothing itself.
-fn traced_tests(text: &str) -> Vec<&str> {
+/// Returns the names of the tests in `text` that trace a scenario, with the
+/// module each is in, as the test binary names them: the functions marked
+/// `#[test]` and `#[ignore]`, since only the ignored ones are run, other than
+/// `scenario`, which runs inside the traced copy and traces nothing itself.
+fn traced_tests(text: &str) -> Vec<String> {
     let mut tests = Vec::new();
-    let mut marked = false;
-    for line in text.lines().map(str::trim_start) {
+    let (mut is_test, mut is_ignored) = (false, false);
+    // The module the line is in, and how far its first line is indented.
+    let mut module: Option<(&str, usize)> = None;
+    for full in text.lines() {
+        let line = full.trim_start();
+        let indent = full.len() - line.len();
         if line.starts_with("#[test]") {
-            marked = true;
+            is_test = true;
+        } else if line.starts_with("#[ignore") {
+            is_ignored = true;
         } else if let Some(rest) = line.strip_prefix("fn ") {
             let name = rest.split('(').next().unwrap_or("");
-            if marked && name != "scenario" {
-                tests.push(name);
+            if is_test && is_ignored && name != "scenario" {
+                tests.push(match module {
+                    Some((module, _)) => format!("{module}::{name}"),
+                    None => name.to_owned(),
+                });
             }
-            marked = false;
+            (is_test, is_ignored) = (false, false);
         } else if !line.starts_with("#[") && !line.starts_with("//") && !line.is_empty() {
-            marked = false;
+            (is_test, is_ignored) = (false, false);
+            let begins = line.strip_prefix("mod ");
+            if let Some(name) = begins.and_then(|rest| rest.strip_suffix(" {")) {
+                module = Some((name, indent));
+            } else if line == "}" && module.is_some_and(|(_, begun)| begun == indent) {
+                module = None;
+            }
         }
     }
     tests
@@ -745,7 +761,9 @@ mod tests {
         let text = std::fs::read_to_string(lab).expect("the lab");
         let core = chosen(CORE);
         for suite in OPTIONAL {
-            assert!(text.contains(&format!("\nmod {suite} {{\n")), "{suite}");
+            let within = format!("{suite}::");
+            let tests = traced_tests(&text);
+            assert!(tests.iter().any(|test| test.starts_with(&within)));
             assert_eq!(chosen(suite), [format!("{suite}::")]);
             assert!(core.contains(&format!("{suite}::")));
         }
@@ -769,13 +787,30 @@ mod tests {
 
             #[cfg(feature = \"proof-of-work\")]
             #[test]
+            #[ignore = \"needs the lab's container\"]
             fn proof_of_work_is_reached() {}
+
+            #[test]
+            fn an_answer_is_read() {}
+
+            mod recovery {
+                #[test]
+                #[ignore = \"needs the lab's container\"]
+                fn a_silent_relay_is_left() {
+                }
+            }
+
+            #[test]
+            #[ignore = \"needs the lab's container\"]
+            fn one_after_the_module() {}
         ";
         assert_eq!(
             traced_tests(text),
             [
                 "a_bridge_is_the_only_relay_connected_to",
-                "proof_of_work_is_reached"
+                "proof_of_work_is_reached",
+                "recovery::a_silent_relay_is_left",
+                "one_after_the_module",
             ]
         );
     }

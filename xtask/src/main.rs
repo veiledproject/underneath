@@ -25,8 +25,9 @@ Usage: cargo xtask <task>
 
 Tasks:
   quick [name]    Check a change while it is being written: the boundaries of
-                  arti-boundary, formatting, clippy and the unit tests, printing only what fails; with a name, only the unit
-                  tests whose paths hold it
+                  arti-boundary, formatting, clippy and the unit tests, printing
+                  what fails and how many tests passed; with a name, only the
+                  unit tests whose paths hold it
   ci [part]       Run every check a change must pass: formatting, clippy for the
                   profile that is tested and the one that ships, the tests, with
                   and without the optional features, a build with the oldest
@@ -278,7 +279,7 @@ const CI_STEPS: &[(Scope, Step)] = &[
 
 fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
-        Some("quick") => quick(std::env::args().nth(2).as_deref()),
+        Some("quick") => quick(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("ci") => ci(std::env::args().nth(2).as_deref()),
         Some("network-audit") => network_audit::run(
             &workspace(),
@@ -563,10 +564,12 @@ fn oldest_rust_builds(workspace: &Path) -> Result<(), String> {
 
 /// `cargo xtask quick`: what to run while writing a change. It prints nothing
 /// of a step that passes but the counts of its tests.
-fn quick(name: Option<&str>) -> Result<(), String> {
+fn quick(names: &[String]) -> Result<(), String> {
     const FEATURES: &str = "underneath/private-network,underneath/proof-of-work";
+    let name = one_name(names)?;
     let mut tests = vec!["test", "--quiet", "--workspace", "--lib", "--bins"];
     tests.extend(["--locked", "--features", FEATURES]);
+    tests.extend(sqlite_where_none_is_installed());
     tests.extend(name);
     let clippy = [
         "clippy",
@@ -602,6 +605,16 @@ fn quick(name: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Returns the one name among `names`, if there is any: Cargo takes no second,
+/// and would read one that begins with a hyphen as an option.
+fn one_name(names: &[String]) -> Result<Option<&str>, String> {
+    match names {
+        [] => Ok(None),
+        [name] if !name.starts_with('-') => Ok(Some(name)),
+        _ => Err("quick takes one name, a part of the tests' paths".to_owned()),
+    }
 }
 
 /// Returns how many tests passed, by the line in which a test binary says so.
@@ -683,7 +696,24 @@ fn ci(scope: Option<&str>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::rust_files;
+    use super::{one_name, rust_files};
+
+    #[test]
+    fn quick_takes_one_name_and_no_option() {
+        let names = |given: &[&str]| {
+            given
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(one_name(&[]), Ok(None));
+        assert_eq!(
+            one_name(&names(&["arti::silence"])),
+            Ok(Some("arti::silence"))
+        );
+        assert!(one_name(&names(&["arti::silence", "arti::entries"])).is_err());
+        assert!(one_name(&names(&["--release"])).is_err());
+    }
 
     #[test]
     fn only_the_build_output_is_passed_over_not_a_module_named_as_it_is() {
