@@ -1415,28 +1415,24 @@ async fn early(description: &Path) {
     })
     .await;
 
+    // An exit of the lab refuses a stream now and then, and one returned early
+    // has no second try.
     for net in [&net, &keeping] {
-        let mut stream = TcpStream::connect_early(net, echo)
-            .await
-            .expect("an early stream");
-        stream.write_all(b"at once\n").await.expect("a write");
-        let mut back = [0; 8];
-        stream.read_exact(&mut back).await.expect("the echo");
-        assert_eq!(&back, b"at once\n");
-        stream.connected().await.expect("connected");
+        let mut stream = patiently(&session, "an early stream", || {
+            echoed_early(TcpStream::connect_early(net, echo))
+        })
+        .await;
         assert_eq!(stream.peer_addr().expect("the address"), echo);
+        echoed(&mut stream, "and later\n").await;
     }
-    let mut stream = TcpStream::connect_early(&net, &by_name)
-        .await
-        .expect("an early stream by name");
-    stream.write_all(b"by name\n").await.expect("a write");
-    stream.connected().await.expect("connected");
-    let mut back = [0; 8];
-    stream.read_exact(&mut back).await.expect("the echo");
-    assert_eq!(&back, b"by name\n");
+    patiently(&session, "an early stream by name", || {
+        echoed_early(TcpStream::connect_early(&net, &by_name))
+    })
+    .await;
 
-    // Nothing listens on the port, and no one has the name. The exit's
-    // answer is read as the same failure either way.
+    // Nothing listens on the port, and no one has the name. An early stream
+    // fails as one that waits does. For the name, an exit gives one of two
+    // reasons, which can differ between two streams.
     let closed = format!("{}:9", DESTINATION.ip());
     for nowhere in [closed.as_str(), "missing.example.net:80"] {
         let waited = TcpStream::connect(&net, nowhere)
@@ -1449,10 +1445,30 @@ async fn early(description: &Path) {
         let read = stream.read(&mut [0; 8]).await.expect_err("no connection");
         let kind = |error| Error::of(error).map(Error::kind);
         assert_ne!(kind(&waited), None, "{nowhere}: {waited}");
-        assert_eq!(kind(&failed), kind(&waited), "{nowhere}: {failed}");
-        assert_eq!(kind(&read), kind(&waited), "{nowhere}: {read}");
+        if nowhere == closed {
+            assert_eq!(kind(&failed), kind(&waited), "{nowhere}: {failed}");
+        } else {
+            let either = [Some(ErrorKind::LookupFailed), Some(ErrorKind::Failed)];
+            assert!(either.contains(&kind(&waited)), "{nowhere}: {waited}");
+            assert!(either.contains(&kind(&failed)), "{nowhere}: {failed}");
+        }
+        assert_eq!(kind(&read), kind(&failed), "{nowhere}: {read}");
         eprintln!("figure: {nowhere} fails with {:?}", kind(&failed));
     }
+}
+
+/// Writes on the early stream that `connecting` gives before it is confirmed,
+/// and returns it once the echo is back and it is.
+async fn echoed_early(
+    connecting: impl Future<Output = std::io::Result<TcpStream>>,
+) -> std::io::Result<TcpStream> {
+    let mut stream = connecting.await?;
+    stream.write_all(b"at once\n").await?;
+    let mut back = [0; 8];
+    stream.read_exact(&mut back).await?;
+    assert_eq!(&back, b"at once\n");
+    stream.connected().await?;
+    Ok(stream)
 }
 
 /// Serves each stream on the onion address `listener` listens on: a line
