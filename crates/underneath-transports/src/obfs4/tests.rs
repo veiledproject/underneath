@@ -123,11 +123,17 @@ async fn data_crosses_whole_at_every_pace() {
 #[tokio::test(start_paused = true)]
 async fn late_timers_do_not_add_to_the_pauses() {
     let (mut client, _bridge) = connected(Pace::Paused, 1 << 20).await;
+    let alone = |most, values: std::ops::Range<u16>| {
+        (0..=255)
+            .map(|seed| Distribution::new(&[seed; 24], most))
+            .find(|one| (0..100).all(|_| values.contains(&one.pick().unwrap())))
+            .unwrap()
+    };
     // 0.4 ms each: a distribution whose one value is 4.
-    client.pauses = (0..=255)
-        .map(|seed| Distribution::new(&[seed; 24], 5))
-        .find(|pauses| (0..100).all(|_| pauses.pick().unwrap() == 4))
-        .unwrap();
+    client.pauses = alone(5, 4..5);
+    // Padded to less than it holds already, a frame would take two writes, and
+    // so two pauses.
+    client.lengths = alone(frame::LONGEST, 100..frame::LONGEST);
     let began = Instant::now();
     for _ in 0..200 {
         client.write_all(&[7]).await.unwrap();
