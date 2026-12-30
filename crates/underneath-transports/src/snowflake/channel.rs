@@ -302,7 +302,7 @@ impl Channel {
                     if self.opens {
                         let mut config = ClientConfig::default();
                         config.transport = Arc::new(transport());
-                        self.association = self.endpoint.connect(config, NOWHERE).ok();
+                        self.association = self.endpoint.connect(now, config, NOWHERE).ok();
                     }
                     moved = true;
                 }

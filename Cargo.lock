@@ -1039,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "dimpl"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de"
+checksum = "b1027ee936bc3cef3c853e7f3301b9bde90cfa243786758866d2271fbb647c8c"
 dependencies = [
  "aes",
  "arrayvec",
@@ -1059,6 +1059,7 @@ dependencies = [
  "subtle",
  "time",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -3424,9 +3425,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sctp-proto"
-version = "0.10.9"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622"
+checksum = "3a1c9e22bf34eb861a63efbfedc352ec067e388658681750c458818797feee30"
 dependencies = [
  "bytes",
  "crc",
