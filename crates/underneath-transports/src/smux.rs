@@ -21,7 +21,7 @@ const UPDATE: u8 = 4;
 const STREAM: u32 = 3;
 
 /// How much each side has room for before it says so.
-const FIRST_ROOM: u32 = 262_144;
+pub(crate) const FIRST_ROOM: u32 = 262_144;
 
 /// One stream, from the client's side.
 pub(crate) struct Stream {
@@ -30,6 +30,8 @@ pub(crate) struct Stream {
     sent: u32,
     read_there: u32,
     their_room: u32,
+    /// How much this side has room for.
+    own_room: u32,
     /// How much came, how much of it was taken on, and how much of that the
     /// server was told.
     came: u32,
@@ -41,19 +43,32 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    /// Opens the stream. Returns it with the frame that does.
-    pub(crate) fn open() -> (Self, Vec<u8>) {
+    /// Opens the stream, with room for `room` bytes that are not taken on.
+    /// Returns it with the frames that do.
+    pub(crate) fn open(room: u32) -> (Self, Vec<u8>) {
         let stream = Self {
             sent: 0,
             read_there: 0,
             their_room: FIRST_ROOM,
+            own_room: room.max(FIRST_ROOM),
             came: 0,
             taken: 0,
             told: 0,
             part: Vec::new(),
             ended: false,
         };
-        (stream, frame(OPEN, STREAM, &[]))
+        let mut frames = frame(OPEN, STREAM, &[]);
+        if stream.own_room > FIRST_ROOM {
+            frames.extend(stream.update());
+        }
+        (stream, frames)
+    }
+
+    /// Returns the frame that says how much was taken on and how much there is
+    /// room for.
+    fn update(&self) -> Vec<u8> {
+        let [taken, room] = [self.taken, self.own_room].map(u32::to_le_bytes);
+        frame(UPDATE, STREAM, &[taken, room].concat())
     }
 
     /// Returns how much may be sent.
@@ -91,12 +106,11 @@ impl Stream {
         self.taken = self
             .taken
             .wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));
-        if self.taken.wrapping_sub(self.told) < FIRST_ROOM / 4 {
+        if self.taken.wrapping_sub(self.told) < self.own_room / 4 {
             return None;
         }
         self.told = self.taken;
-        let [taken, room] = [self.taken, FIRST_ROOM].map(u32::to_le_bytes);
-        Some(frame(UPDATE, STREAM, &[taken, room].concat()))
+        Some(self.update())
     }
 
     /// Takes in `bytes`, and adds what they carry of the stream to `data`.
@@ -114,7 +128,7 @@ impl Stream {
                 DATA if stream == STREAM && !self.ended => {
                     let length = u32::try_from(body.len()).map_err(|_| malformed())?;
                     self.came = self.came.wrapping_add(length);
-                    if self.came.wrapping_sub(self.taken) > FIRST_ROOM {
+                    if self.came.wrapping_sub(self.taken) > self.own_room {
                         return Err(malformed());
                     }
                     data.extend(body.iter().copied());
@@ -188,7 +202,7 @@ mod tests {
 
     #[test]
     fn frames_have_the_form_of_the_protocol() {
-        let (mut stream, open) = Stream::open();
+        let (mut stream, open) = Stream::open(FIRST_ROOM);
         assert_eq!(open, [2, 0, 0, 0, 3, 0, 0, 0]);
         assert_eq!(stream.data(b"abc"), b"\x02\x02\x03\x00\x03\0\0\0abc");
         assert_eq!(Stream::end(), [2, 1, 0, 0, 3, 0, 0, 0]);
@@ -201,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn more_room_is_announced_at_once() {
+        let (mut stream, frames) = Stream::open(0x10_0000);
+        let (open, update) = frames.split_at(8);
+        assert_eq!(open, [2, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(update, [2, 4, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0]);
+        let mut data = Vec::new();
+        for _ in 0..16 {
+            let full = frame(DATA, STREAM, &vec![0; 0xffff]);
+            stream.input(&full, &mut data).unwrap();
+        }
+        let full = frame(DATA, STREAM, &[0; 17]);
+        assert!(stream.input(&full, &mut data).is_err());
+    }
+
+    #[test]
     fn data_is_taken_in_however_it_is_cut() {
         let mut bytes = frame(DATA, STREAM, b"one ");
         bytes.extend(frame(NOTHING, 0, &[]));
@@ -208,7 +237,7 @@ mod tests {
         bytes.extend(frame(DATA, STREAM, b"two"));
         bytes.extend(frame(END, STREAM, &[]));
         for size in 1..bytes.len() {
-            let (mut stream, _) = Stream::open();
+            let (mut stream, _) = Stream::open(FIRST_ROOM);
             let mut data = Vec::new();
             for part in bytes.chunks(size) {
                 assert!(!stream.has_ended());
@@ -221,7 +250,7 @@ mod tests {
 
     #[test]
     fn no_more_is_sent_than_there_is_room_for() {
-        let (mut stream, _) = Stream::open();
+        let (mut stream, _) = Stream::open(FIRST_ROOM);
         // Close to where the counts start again.
         (stream.sent, stream.read_there) = (u32::MAX - 99, u32::MAX - 99);
         assert_eq!(stream.room(), 262_144);
@@ -253,11 +282,11 @@ mod tests {
             [2, 3, 0, 1, 3, 0, 0, 0],
             [2, 4, 7, 0, 3, 0, 0, 0],
         ] {
-            let (mut stream, _) = Stream::open();
+            let (mut stream, _) = Stream::open(FIRST_ROOM);
             let failed = stream.input(&bad, &mut Vec::new()).unwrap_err();
             assert_eq!(failed.kind(), ErrorKind::InvalidData, "{bad:?}");
         }
-        let (mut stream, _) = Stream::open();
+        let (mut stream, _) = Stream::open(FIRST_ROOM);
         let full = frame(DATA, STREAM, &vec![0; 0xffff]);
         let mut data = Vec::new();
         for _ in 0..4 {

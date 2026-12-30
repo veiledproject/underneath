@@ -475,6 +475,10 @@ pub(crate) struct Allowed<'a> {
     /// own server, and one that a bridge is reached through. What they are
     /// asked is checked by whoever runs them.
     pub(crate) resolvers: &'a [SocketAddr],
+    /// Whether a bridge is reached by volunteers, to which it sends datagrams
+    /// at whatever addresses and ports they give: in the lab, any of its
+    /// network's block.
+    pub(crate) volunteers: bool,
     /// The local ports it binds Tor's relay connections to, on every
     /// interface, since those connections leave this machine.
     pub(crate) relay_ports: Option<std::ops::RangeInclusive<u16>>,
@@ -491,6 +495,11 @@ pub(crate) struct Allowed<'a> {
     pub(crate) kept: &'a [&'a str],
     /// The files it writes in its home folder, which it may leave there.
     pub(crate) left: &'a [&'a str],
+}
+
+/// Returns whether `ip` is in 198.18.0.0/15, the block for testing networks.
+fn is_of_the_lab(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
 /// Returns what is wrong with the calls of one run, if anything.
@@ -527,6 +536,7 @@ pub(crate) fn leaks(
             // questions to its resolver.
             Call::ConnectDatagram(address) | Call::SendTo(address)
                 if allowed.resolvers.contains(address) => {}
+            Call::SendTo(address) if allowed.volunteers && is_of_the_lab(address.ip()) => {}
             Call::Open(path)
                 if !allowed.resolvers.is_empty()
                     && (RESOLVER_FILES.contains(&path.as_str())

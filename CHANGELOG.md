@@ -26,10 +26,17 @@ follows Underneath's pin, as the guide's Building section says.
   connection goes on. It works in strict and sandboxed sessions, and no program
   is needed. The guide's Bridges section describes the line, and what each way
   shows to the network.
-- `Config::on_relay_udp_socket` sets up the UDP sockets by which such a bridge is
-  reached, as `Config::on_relay_socket` does Tor's TCP connections. It is given a
-  `bridge::RelayUdpSocket`. An application that keeps Tor's connections to one
-  network interface needs both.
+- The snowflake transport is built in, behind the feature `snowflake`, which is
+  on by default. It carries Tor through the machines of volunteers, which come
+  and go while the connection goes on, and takes the lines that Tor gives out,
+  which begin with `snowflake`: a broker behind a website, an AMP cache or a
+  queue at Amazon, and spare volunteers with `max`. It works in strict and
+  sandboxed sessions, and no program is needed. A program given with
+  `Config::transport` for `snowflake` is still used in its place.
+- `Config::on_relay_udp_socket` sets up the UDP sockets by which a dnstt or
+  snowflake bridge is reached, as `Config::on_relay_socket` does Tor's TCP
+  connections. It is given a `bridge::RelayUdpSocket`. An application that keeps
+  Tor's connections to one network interface needs both.
 
 ## [0.2.9] - 2026-12-29
 

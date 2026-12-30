@@ -41,6 +41,16 @@ dnstt = [
     "dep:webpki-roots",
     "dep:zeroize",
 ]
+# The snowflake transport.
+snowflake = [
+    "dep:aws-lc-rs",
+    "dep:bytes",
+    "dep:dimpl",
+    "dep:rustls",
+    "dep:sctp-proto",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+]
 # A request to a web service, by which bridges are asked for.
 fetch-bridges = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 
@@ -55,13 +65,17 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 blake2 = { version = "0.11", default-features = false, optional = true }
 bytes = { version = "1", optional = true }
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
+# The DTLS and SCTP of snowflake's data channels, which are state machines that
+# open no socket and have no unsafe code.
+dimpl = { version = "0.9", default-features = false, features = ["aws-lc-rs"], optional = true }
 fiat-crypto = { version = "0.3", default-features = false, optional = true }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
-# TLS for webtunnel, meek, dnstt and the request for bridges, with the provider and the versions Underneath builds
-# anyway, and the authorities of the web, compiled in because the crate
-# reads no file.
+# TLS for webtunnel, meek, dnstt, snowflake and the request for bridges, with the
+# provider and the versions Underneath builds anyway, and the authorities of the
+# web, compiled in because the crate reads no file.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 salsa20 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
+sctp-proto = { version = "0.10.9", optional = true }
 siphasher = { version = "1", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }

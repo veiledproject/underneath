@@ -18,16 +18,22 @@ pub(crate) struct Answer {
     pub(crate) body: Vec<u8>,
     /// Whether the connection can carry another request.
     #[cfg_attr(
-        not(any(feature = "meek", feature = "dnstt")),
+        not(any(test, feature = "meek", feature = "dnstt")),
         expect(dead_code, reason = "the service is asked once on a connection")
     )]
     pub(crate) stays: bool,
     /// How many seconds the server asks to be left alone for.
     #[cfg_attr(
-        not(any(feature = "dnstt", all(test, feature = "meek"))),
+        not(any(test, feature = "dnstt")),
         expect(dead_code, reason = "only a resolver is asked again and again")
     )]
     pub(crate) retry_after: Option<u64>,
+    /// Whether it names another place to ask.
+    #[cfg_attr(
+        not(feature = "snowflake"),
+        expect(dead_code, reason = "only a cache answers with one")
+    )]
+    pub(crate) leads_elsewhere: bool,
 }
 
 /// How the end of a body is known.
@@ -54,7 +60,13 @@ where
     stream.flush().await?;
     for _ in 0..=MOST_INTERIM {
         let read = read_head(stream).await?;
-        let (status, stays, length, retry_after) = parsed(&read).ok_or_else(malformed)?;
+        let Head {
+            status,
+            stays,
+            length,
+            retry_after,
+            leads_elsewhere,
+        } = parsed(&read).ok_or_else(malformed)?;
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
@@ -85,6 +97,7 @@ where
             body,
             stays: stays && status != 101 && length != Length::ToTheEnd,
             retry_after,
+            leads_elsewhere,
         });
     }
     Err(malformed())
@@ -120,9 +133,16 @@ async fn read_head<S: AsyncBufRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     }
 }
 
-/// Returns the status of an answer, whether its connection stays open, the
-/// length of its body, and how many seconds it asks the client to wait.
-fn parsed(head: &[u8]) -> Option<(u16, bool, Length, Option<u64>)> {
+/// What an answer says before its body, as [`Answer`] has it.
+struct Head {
+    status: u16,
+    stays: bool,
+    length: Length,
+    retry_after: Option<u64>,
+    leads_elsewhere: bool,
+}
+
+fn parsed(head: &[u8]) -> Option<Head> {
     let head = std::str::from_utf8(head).ok()?;
     let mut lines = head.lines();
     let mut status = lines.next()?.splitn(3, ' ');
@@ -139,6 +159,7 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length, Option<u64>)> {
     let mut known: Option<u64> = None;
     let mut chunked = false;
     let mut retry_after = None;
+    let mut leads_elsewhere = false;
     for line in lines.take_while(|line| !line.is_empty()) {
         let (name, value) = line.split_once(':')?;
         let value = value.trim();
@@ -160,6 +181,8 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length, Option<u64>)> {
         } else if name.eq_ignore_ascii_case("retry-after") {
             // It can be a date too, which is left out.
             retry_after = value.parse().ok();
+        } else if name.eq_ignore_ascii_case("location") {
+            leads_elsewhere = true;
         } else if name.eq_ignore_ascii_case("connection") {
             stays &= !value
                 .split(',')
@@ -173,7 +196,13 @@ fn parsed(head: &[u8]) -> Option<(u16, bool, Length, Option<u64>)> {
         (false, Some(length)) => Length::Known(length),
         (false, None) => Length::ToTheEnd,
     };
-    Some((code, stays, length, retry_after))
+    Some(Head {
+        status: code,
+        stays,
+        length,
+        retry_after,
+        leads_elsewhere,
+    })
 }
 
 /// Reads a body sent in pieces, and the headers that may follow it.

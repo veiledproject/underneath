@@ -612,11 +612,12 @@ impl Config {
     /// is given its address as a relay's.
     ///
     /// It does not cover the lookup of a webtunnel or meek bridge's server, of a
-    /// dnstt bridge's resolver or of that service, which the system's resolver makes by its own ways. An
+    /// dnstt bridge's resolver, of the servers in a snowflake bridge's line or of
+    /// that service, which the system's resolver makes by its own ways. An
     /// application that takes the machine's traffic into a tunnel of its own,
     /// or keeps Tor's connections to one interface, makes that lookup itself,
     /// with [`Config::bridge_lookup`]. Nor does it cover the UDP sockets of a
-    /// dnstt bridge, which [`Config::on_relay_udp_socket`] sets up.
+    /// dnstt or snowflake bridge, which [`Config::on_relay_udp_socket`] sets up.
     #[must_use]
     pub fn on_relay_socket(
         mut self,
@@ -631,8 +632,12 @@ impl Config {
     ///
     /// Tor's own connections are TCP, which [`Config::on_relay_socket`] sets
     /// up. A dnstt bridge whose line has `udp=` is reached by datagrams to a
-    /// DNS resolver. `setup` is given the socket and the resolver's address as
-    /// a [`Relay`]. An application that keeps Tor's connections to one
+    /// DNS resolver, and a snowflake bridge by datagrams to STUN servers and
+    /// volunteers. `setup` is given the socket and, as a [`Relay`], the
+    /// resolver's address or, for the several machines of a snowflake bridge,
+    /// the unspecified address of the socket's family ([`Relay::addr`]). A
+    /// snowflake bridge has a socket for IPv4 and one for IPv6 for each volunteer
+    /// that is looked for. An application that keeps Tor's connections to one
     /// interface, or out of a tunnel of its own, does the same for these
     /// sockets here. If `setup` fails, the socket is not used.
     ///
@@ -841,8 +846,8 @@ impl Config {
     /// through Tor.
     ///
     /// What it takes to reach Tor is no exposure: the Tor client's
-    /// connections to its relays and bridges, the lookup of a webtunnel or
-    /// meek bridge's own server or a dnstt bridge's resolver
+    /// connections to its relays and bridges, the datagrams by which a dnstt or
+    /// snowflake bridge is reached, the lookup of a name in a bridge's line
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), which goes as
     /// [`Config::bridge_lookup`] says, and a request for bridges,
     /// which only an automatic session makes by itself.

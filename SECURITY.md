@@ -10,12 +10,13 @@ Above all, anything that breaks the crate's guarantee:
 
 - a connection or datagram to a public address made outside Tor, other
   than the Tor client's own connections to its relays and bridges, those to a
-  dnstt bridge's resolver included, and a
-  request for bridges to the Tor Project's service;
+  dnstt bridge's resolver and to a snowflake bridge's broker, STUN servers and
+  volunteers included, and a request for bridges to the Tor Project's service;
 - a name looked up on this machine, or by any query that does not go
   through Tor, other than the name of a webtunnel or meek bridge's own
-  server, that of a dnstt bridge's resolver and that of the service that gives bridges, which are looked up to
-  reach Tor unless the session refuses it;
+  server, that of a dnstt bridge's resolver, those in a snowflake bridge's line
+  and that of the service that gives bridges, which are looked up to reach Tor
+  unless the session refuses it;
 - a direct connection to a private address that came from a name's
   answer, not from the application;
 - a socket bound to, or listening on, an address the application did not
@@ -69,7 +70,8 @@ Only the latest release receives fixes.
 
 Underneath's Tor client is Arti, the Tor Project's Tor client, and
 Underneath depends on the crates Arti brings in, and on a few of its own,
-such as the ciphers of obfs4 and the TLS of webtunnel, meek and dnstt. A
+such as the ciphers of obfs4, the TLS of webtunnel, meek, dnstt and snowflake,
+and the DTLS and SCTP of snowflake. A
 vulnerability in one of them is a vulnerability in Underneath.
 
 - `cargo deny` checks every dependency against the RustSec advisory

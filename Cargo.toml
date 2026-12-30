@@ -35,7 +35,7 @@ include = [
 ]
 
 [features]
-default = ["macros", "obfs4", "webtunnel", "meek", "dnstt", "fetch-bridges"]
+default = ["macros", "obfs4", "webtunnel", "meek", "dnstt", "snowflake", "fetch-bridges"]
 # `#[underneath::main]` and `#[underneath::test]`, which run an `async fn`
 # on the crate's runtime.
 macros = ["dep:underneath-macros"]
@@ -49,6 +49,8 @@ webtunnel = ["underneath-transports/webtunnel"]
 meek = ["underneath-transports/meek"]
 # The dnstt transport built in, in the same way.
 dnstt = ["underneath-transports/dnstt"]
+# The snowflake transport built in, in the same way.
+snowflake = ["underneath-transports/snowflake"]
 # `Session::fetch_bridges`, and the bridges an automatic session asks the
 # Tor Project for when no other way works.
 fetch-bridges = ["underneath-transports/fetch-bridges"]

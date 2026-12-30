@@ -452,6 +452,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     body: request.body,
                     stays: !self.leaving,
                     retry_after: request.retry_after,
+                    leads_elsewhere: false,
                 },
             ),
             None => Came::Refused(stream),

@@ -92,7 +92,7 @@ impl Server {
         let first = || {
             let conversation = packet.unwrap().first_chunk().unwrap();
             Peer {
-                kcp: Kcp::new(u32::from_le_bytes(*conversation), 900),
+                kcp: Kcp::new(u32::from_le_bytes(*conversation), 900, 64),
                 ciphers: None,
                 message: Vec::new(),
                 plain: Vec::new(),
@@ -371,6 +371,17 @@ impl crate::Datagrams for Socket {
 impl Connect for Vec<Arc<Resolves>> {
     type Stream = DuplexStream;
     type Datagrams = Socket;
+    type Peers = crate::NoDatagrams;
+
+    #[expect(clippy::unused_async_trait_impl, reason = "it never waits")]
+    async fn addresses(&self, _: usize) -> Result<Vec<std::net::SocketAddr>> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "it never waits")]
+    async fn peers(&self, _: bool) -> Result<crate::NoDatagrams> {
+        Err(ErrorKind::Unsupported.into())
+    }
 
     #[expect(clippy::unused_async_trait_impl, reason = "it never waits")]
     async fn stream(&self, server: usize) -> Result<DuplexStream> {

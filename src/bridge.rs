@@ -4,9 +4,9 @@
 //! A bridge is a relay that is not listed in the Tor network's directory,
 //! through which a client reaches the network where the listed relays are
 //! blocked. A pluggable transport carries connections to bridges in a form a
-//! censor does not recognize. obfs4, webtunnel, meek and dnstt are built in, each
-//! with the feature of its name, which is on by default; any other is a program,
-//! given as a [`Transport`]. A session given bridges with
+//! censor does not recognize. obfs4, webtunnel, meek, dnstt and snowflake are
+//! built in, each with the feature of its name, which is on by default; any other
+//! is a program, given as a [`Transport`]. A session given bridges with
 //! [`Config::bridge`](crate::Config::bridge) or
 //! [`Reach::bridges`](crate::Reach::bridges) makes Tor's own connections to
 //! them alone. [`Session::check_bridge`](crate::Session::check_bridge) tries a
@@ -42,8 +42,8 @@ pub use crate::lookup::Lookup;
 /// this is a bridge and which transport it names, and there is no
 /// `Display` form. [`Bridge::line`] reveals the line, for an application
 /// that writes it back to where it keeps it. The TLS library that webtunnel,
-/// meek and dnstt use logs the name of the server it connects to, as the
-/// guide's Limitations say.
+/// meek, dnstt and snowflake use logs the name of the server it connects to, as
+/// the guide's Limitations say.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Bridge {
     addr: SocketAddr,
@@ -55,8 +55,8 @@ pub struct Bridge {
 impl Bridge {
     /// Returns the address in the bridge's line: where Tor's connection goes
     /// or, with a transport that is a program, where most programs connect.
-    /// That of a webtunnel, meek or dnstt bridge can be a placeholder, as
-    /// [`Bridge::with_addr`] says.
+    /// That of a webtunnel, meek, dnstt or snowflake bridge can be a placeholder,
+    /// as [`Bridge::with_addr`] says.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -84,8 +84,10 @@ impl Bridge {
     /// out with a placeholder in `2001:db8::/32` for the address. A meek
     /// line names the website in front of its server in `front=`, and its
     /// placeholder is in `192.0.2.0/24` or `2001:db8::/32`, as is that of a
-    /// dnstt line, which names DNS resolvers. The address of a dnstt bridge
-    /// is that of the first resolver in its line. The transport
+    /// dnstt line, which names DNS resolvers, and of a snowflake line, which
+    /// names what leads to its broker, and STUN servers. The address of a dnstt
+    /// bridge is that of the first resolver in its line, and that of a snowflake
+    /// bridge is the first website's that leads to the broker. The transport
     /// built in then has the name looked up outside Tor, since that is how
     /// Tor is reached. The system's resolver sends that question by its own
     /// ways, which
@@ -93,8 +95,10 @@ impl Bridge {
     /// set up. [`Config::bridge_lookup`](crate::Config::bridge_lookup) has the
     /// application make the lookup instead, or refuses a line that needs it.
     ///
-    /// With the server's address in the line, nothing is looked up. The port
-    /// is that of the `url`, which is 443 if it has none.
+    /// With the server's address in the line, its name is not looked up. The
+    /// port is that of the `url`, which is 443 if it has none. The names of
+    /// other resolvers, and of a snowflake line's other websites and STUN
+    /// servers, still are.
     ///
     /// # Errors
     ///
@@ -167,8 +171,9 @@ impl std::fmt::Debug for Bridge {
 #[non_exhaustive]
 pub enum Stage {
     /// The connection to the bridge: its address does not answer, or
-    /// refuses, the name of a webtunnel or meek bridge's server or of a dnstt
-    /// bridge's resolver has no public address, or this machine has no network.
+    /// refuses, a name in the line that leads to it, such as that of a webtunnel
+    /// bridge's server or a dnstt bridge's resolver, has no public address, or
+    /// this machine has no network.
     Connection,
     /// The handshake of the bridge's pluggable transport: what is at the
     /// address does not speak it, the line's parameters are not the
@@ -235,8 +240,8 @@ impl From<BridgeError> for std::io::Error {
 /// A pluggable transport: a program the Tor client starts to carry the
 /// connections to bridges that name one of its transports.
 ///
-/// A bridge of a transport built in, which are obfs4, webtunnel, meek and dnstt,
-/// needs no program. One given for it all the same is used in place of the one
+/// A bridge of a transport built in, which are obfs4, webtunnel, meek, dnstt and
+/// snowflake, needs no program. One given for it all the same is used in place of the one
 /// built in. The guide's section on bridges lists each transport, and what a
 /// program does not have that one built in does.
 ///
@@ -467,8 +472,13 @@ impl Relay {
 
     /// Returns the address connected to: a relay's from the Tor network's
     /// directory, a bridge's, or that of the service that gives bridges. A
-    /// webtunnel or meek bridge's and the service's can come from a lookup, and
-    /// a dnstt bridge's is that of the resolver asked.
+    /// webtunnel or meek bridge's and the service's can come from a lookup, a
+    /// dnstt bridge's is that of the resolver asked, and a snowflake bridge's
+    /// that of the website that leads to its broker.
+    ///
+    /// The UDP sockets of a snowflake bridge are for several machines, which are
+    /// not known when a socket is made. For them it is the unspecified address
+    /// of the socket's family, `0.0.0.0:0` or `[::]:0`.
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }

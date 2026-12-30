@@ -137,9 +137,10 @@
 //!   the application and is never looked up. A lookup through Tor never
 //!   leads to a direct connection.
 //! - **Reaching Tor is the one thing done without it.** The Tor client
-//!   connects to its relays or bridges directly. The names of a webtunnel or
-//!   meek bridge's own server, of a dnstt bridge's resolver, and of the service that gives bridges, are
-//!   looked up with the system's resolver, or as [`Config::bridge_lookup`]
+//!   connects to its relays or bridges directly, and reaches some bridges by
+//!   datagrams. The names of a webtunnel or meek bridge's own server, of a dnstt
+//!   bridge's resolver, of what a snowflake bridge's line leads to, and of the
+//!   service that gives bridges, are looked up with the system's resolver, or as [`Config::bridge_lookup`]
 //!   says. The Tor Project is asked for bridges by a session that is told to
 //!   use whatever way works ([`Reach::automatic`]), when no other does, and
 //!   by `Session::fetch_bridges`. Nothing of the
@@ -248,8 +249,8 @@
 //!
 //! On a network that blocks Tor, the session reaches it through bridges.
 //! A bridge that names a transport is reached in a form a censor does not
-//! recognize. obfs4, webtunnel, meek and dnstt are built in, each with the feature of
-//! its name, which is on by default. For any other, the application gives a
+//! recognize. obfs4, webtunnel, meek, dnstt and snowflake are built in, each with
+//! the feature of its name, which is on by default. For any other, the application gives a
 //! program, as a [`Transport`](bridge::Transport):
 //!
 //! ```no_run
@@ -268,11 +269,11 @@
 //!     .parse()?;
 //! let session = Session::new(Config::new("myapp").bridge(bridge))?;
 //!
-//! let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+//! let bridge: Bridge = "conjure 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
 //!                       url=https://example.com/path"
 //!     .parse()?;
-//! let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
-//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?;
+//! let conjure = Transport::new("/usr/bin/conjure-client", ["conjure"])?;
+//! let session = Session::new(Config::new("myapp").bridge(bridge).transport(conjure))?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -354,9 +355,9 @@
 //!   #[underneath::main]
 //!   fn main() {}
 //!   ```
-//! - `obfs4`, `webtunnel`, `meek` and `dnstt`, on by default: the transport of that
-//!   name built in, for bridges whose line names it. Without it, they need a
-//!   program.
+//! - `obfs4`, `webtunnel`, `meek`, `dnstt` and `snowflake`, on by default: the
+//!   transport of that name built in, for bridges whose line names it. Without it,
+//!   they need a program.
 //! - `fetch-bridges`, on by default: `Session::fetch_bridges`, which returns
 //!   bridges the Tor Project gives, and an automatic session that asks for
 //!   them when nothing else works.

@@ -279,11 +279,12 @@ network.
 ## Networks that block Tor
 
 Ask the user for a bridge line, and give it to `Config::bridge(line.parse()?)`.
-A plain line and one that begins with `obfs4`, `webtunnel`, `meek_lite`
-or `dnstt` need nothing else: all four are built in. For a webtunnel or meek line
-that has a placeholder for its address, the library looks up the bridge's own web
-server, and for a dnstt line the DNS resolver it names, which is part of reaching Tor, and it does the same for the Tor Project's
-service when bridges are fetched. It looks up no other name outside Tor.
+A plain line and one that begins with `obfs4`, `webtunnel`, `meek_lite`, `dnstt`
+or `snowflake` need nothing else: all five are built in. For a webtunnel or meek
+line that has a placeholder for its address, the library looks up the bridge's own
+web server, for a dnstt line the DNS resolver it names, and for a snowflake line
+the servers it names, which is part of reaching Tor. It does the same for the Tor
+Project's service when bridges are fetched. It looks up no other name outside Tor.
 `Config::bridge_lookup` says who answers:
 
 | `bridge::Lookup` | Use it |
@@ -296,8 +297,10 @@ If the answers are blocked, give the server's address with
 `Bridge::with_addr`. If the program logs through the `log` crate at `debug`,
 leave out the target `rustls`, which logs the server's name. A line of
 another transport also needs a program the application ships, given with
-`Config::transport`. A dnstt line can name another resolver,
-or several, where the first is blocked: the guide says how. Never write a bridge line to a log: it is a secret.
+`Config::transport`. A dnstt line can name another resolver, or several, where the
+first is blocked: the guide says how. dnstt with `udp=` and snowflake use UDP
+sockets, which `Config::on_relay_udp_socket` sets up. Never write a bridge line to
+a log: it is a secret.
 
 With `Config::bridge` the session uses the user's bridges and nothing else.
 To fall back to Tor's own relays when they fail, and to bridges that the Tor

@@ -29,10 +29,18 @@ The dnstt protocol was designed by David Fifield, who has put its client and
 server in the public domain under CC0 1.0. Underneath's implementation is its
 own, written after them and tested against that server.
 
+## snowflake
+
+Snowflake was designed by the Tor Project and others, whose client, broker and
+server define the protocol. Underneath's implementation is its own, written after
+them and tested against the broker, the volunteers' program and the server. Its
+[licence](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/blob/main/LICENSE)
+is a BSD licence of three clauses.
+
 ## Certificate authorities
 
-The certificate authorities that webtunnel, meek, dnstt and the fetching of bridges
-trust are those of Mozilla's root program,
+The certificate authorities that webtunnel, meek, dnstt, snowflake and the
+fetching of bridges trust are those of Mozilla's root program,
 from the crate `webpki-roots`, under the licence CDLA-Permissive-2.0. An
 application given out with that data includes the licence's text, which is
 in that crate.

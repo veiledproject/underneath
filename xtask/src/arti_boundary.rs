@@ -441,6 +441,31 @@ const OPAQUE: &[(&str, &str, &str)] = &[
         "the same, of a socket for datagrams",
     ),
     (
+        "crates/underneath-transports/src/lib.rs",
+        "addresses",
+        "the same, of the addresses of a server",
+    ),
+    (
+        "crates/underneath-transports/src/lib.rs",
+        "peers",
+        "the same, of a socket for datagrams to several machines",
+    ),
+    (
+        "crates/underneath-transports/src/snowflake/broker.rs",
+        "servers",
+        "an iterator over the names in a bridge's line",
+    ),
+    (
+        "crates/underneath-transports/src/snowflake/seen.rs",
+        "mapped",
+        "an iterator over addresses",
+    ),
+    (
+        "crates/underneath-transports/src/snowflake/stun.rs",
+        "each",
+        "an iterator over the parts of a message",
+    ),
+    (
         "src/error.rs",
         "source",
         "the `std::io::Error` the crate's error holds, which the crate made",

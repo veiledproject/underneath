@@ -265,6 +265,11 @@ impl ConnectRelay for Watched {
         })
     }
 
+    // That one of the machines answers says nothing of the bridge.
+    fn peers(&self, v6: bool) -> crate::direct::PeersOpening<'_> {
+        Box::pin(async move { self.progress.note(self.connect.peers(v6).await) })
+    }
+
     fn find_server<'a>(&'a self, server: &'a str, port: u16) -> crate::direct::Finding<'a> {
         Box::pin(async move {
             self.progress

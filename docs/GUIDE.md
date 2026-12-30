@@ -162,8 +162,8 @@ since the working folder inherits them. A host that forbids starting programs,
 such as the App Sandbox on macOS, wants `Config::sandboxed()`: the machine is
 then identified only through the system's own interfaces and files, and a
 `Transport`, which is a program, is a mistake in the configuration. obfs4,
-webtunnel, meek and dnstt, which are built in, work there. On iOS and Apple's systems
-like it, every session is sandboxed.
+webtunnel, meek, dnstt and snowflake, which are built in, work there. On iOS and
+Apple's systems like it, every session is sandboxed.
 
 ### With a coding agent
 
@@ -278,9 +278,10 @@ transports, and, behind a feature, `private_network`. Behind these types:
 
 - **Reaching Tor is the one thing done without it.** The Tor client
   connects to its relays, or to the bridges the session is given, directly:
-  there is no way through Tor yet. The name of a webtunnel or meek bridge's
-  own server, or of the resolver a dnstt bridge is reached through, is looked up in the same way, as `Config::bridge_lookup` says,
-  when the bridge's line has no address for it. A session that may fetch
+  there is no way through Tor yet. Some bridges are reached by datagrams. The name
+  of a webtunnel or meek bridge's own server, of the resolver a dnstt bridge is
+  reached through, or of a server in a snowflake bridge's line, is looked up in the
+  same way, as `Config::bridge_lookup` says, when the line has no address for it. A session that may fetch
   bridges asks the Tor Project's service for them in the same way, once
   nothing else works or the application says so. These connections and lookups
   carry nothing of the application's: what it connects to, looks up or sends
@@ -295,7 +296,9 @@ transports, and, behind a feature, `private_network`. Behind these types:
   | The TLS handshake with a webtunnel bridge | The same | The web server's name, or the `servername` of the line in its place | A line with a `servername` |
   | The TLS handshake with a meek bridge | The same | The name of the website in front of it, the line's `front` | |
   | The questions of a dnstt bridge | The same, and the resolver they go to | To the resolver: the machine's address and the domain of the bridge's server, and so that this is a tunnel. To the network the same with `udp`, and with `doh` and `dot` the resolver's address and name | A line with `doh`, for the network. Nothing, for the resolver |
-  | The lookup of the server of a webtunnel or meek bridge, or of a dnstt bridge's resolver | Whoever runs the system's resolver, or watches the way to it | The name of that server | `Bridge::with_addr`, and `Lookup::refused` to rule the lookup out |
+  | The request for a volunteer of a snowflake bridge | The same, and the website that leads to the broker | To the website, the machine's address. To the network, a connection to that website. The broker learns from which kind of network the client comes, and the addresses the STUN servers saw, so that a volunteer can answer | |
+  | The STUN servers and volunteers of a snowflake bridge | The same, and each of them | The machine's address, and that something like a call between browsers is made, for hours and with one stranger after another | |
+  | The lookup of the server of a webtunnel or meek bridge, of a dnstt bridge's resolver, or of a server in a snowflake bridge's line | Whoever runs the system's resolver, or watches the way to it | The name of that server | `Bridge::with_addr`, and `Lookup::refused` to rule the lookup out |
   | A request for bridges | Whoever watches the machine's network, and whoever runs the resolver | That it asks the Tor Project for bridges: the name of the service | `Request::by_meek` with `never_direct`; `Request::at` for the resolver; `without_fetching`, and no call of `fetch_bridges`, to make none |
   | The same | The Tor Project's service, or the website in front of meek | The machine's address. The service also learns the country, if the application gives it, and which transports the session has | `without_fetching`, and no call of `fetch_bridges` |
 
@@ -637,8 +640,8 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   none, so its log reaches only an application that asks for it. The one
   exception is the message the client writes to the standard error
   stream when the network requires what the build lacks. The TLS of
-  webtunnel, meek, dnstt and the fetching of bridges logs to the `log` crate's logger instead. Both are
-  described under [Limitations](#limitations). Nothing is recorded for the `metrics`
+  webtunnel, meek, dnstt, snowflake and the fetching of bridges logs to the `log`
+  crate's logger instead. Both are described under [Limitations](#limitations). Nothing is recorded for the `metrics`
   crate in this build, so a `metrics` recorder the application installs
   receives nothing of Tor's: the figures an application may show come from
   [`Session::metrics`](#metrics). When the Tor client starts, the crate
@@ -650,8 +653,9 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
   Rust crates of its own beside it, and so does what obfs4 needs and
   aws-lc-rs lacks: XSalsa20, Poly1305, SipHash and arithmetic on
-  Curve25519. dnstt takes BLAKE2s from one. The TLS of webtunnel, meek, dnstt and the fetching of bridges uses aws-lc-rs whatever provider the
-  application installs, and the web's certificate authorities as Mozilla
+  Curve25519. dnstt takes BLAKE2s from one. The TLS of webtunnel, meek, dnstt,
+  snowflake and the fetching of bridges, and the DTLS of snowflake, use aws-lc-rs
+  whatever provider the application installs, and the web's certificate authorities as Mozilla
   lists them, compiled in from the crate `webpki-roots`.
 
 ## Advanced use
@@ -710,9 +714,10 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   Linux, Windows, Apple's systems and the BSDs, but not on Android.
   `local::set_mark` marks the socket's packets for the system's routing
   rules, on Linux and Android.
-  A dnstt bridge whose line has `udp=` is reached by datagrams.
-  `Config::on_relay_udp_socket` is called with each such socket, a
-  `bridge::RelayUdpSocket`, and the resolver's address: its
+  A dnstt bridge whose line has `udp=`, and every snowflake bridge, is reached by
+  datagrams. `Config::on_relay_udp_socket` is called with each such socket, a
+  `bridge::RelayUdpSocket`, and the resolver's address, or for snowflake
+  `0.0.0.0:0` or `[::]:0`, since its socket is for several machines: its
   `bind_to_interface`, `set_mark` and `bind` do the same for it.
   An application that installs routes through networks of its own uses
   them to keep Tor's connections on the machine's uplink. The function is
@@ -1066,7 +1071,7 @@ gives the connection another form.
 | webtunnel | `webtunnel` | The crate, feature `webtunnel`, on by default | A visit to a website | The Tor Project's server |
 | meek | `meek_lite` | The crate, feature `meek`, on by default | A visit to a large website, whose servers pass it on | The Tor Project's server |
 | dnstt | `dnstt` | The crate, feature `dnstt`, on by default | Questions to a DNS resolver, encrypted with `doh` and `dot` | dnstt's own server, behind resolvers of the lab's |
-| snowflake | `snowflake` | A program: its own client, or lyrebird | A call between browsers | Its own client, broker, volunteer and server |
+| snowflake | `snowflake` | The crate, feature `snowflake`, on by default | A call between browsers, and a visit to a website before it | Its own broker, volunteer and server; and its own client as a program |
 | conjure | `conjure` | A program: its own client | | Not tested |
 | Any other pluggable transport | The name it has | A program: its own client | | obfs4proxy, as the client's side |
 
@@ -1108,25 +1113,25 @@ fn like_a_website() -> Result<Session, Box<dyn std::error::Error>> {
 }
 
 fn through_a_program() -> Result<Session, Box<dyn std::error::Error>> {
-    let bridge: Bridge = "snowflake 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
+    let bridge: Bridge = "conjure 192.0.2.3:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 \
                           url=https://example.com/path"
         .parse()?;
-    let snowflake = Transport::new("/usr/bin/lyrebird", ["snowflake"])?;
-    Ok(Session::new(Config::new("myapp").bridge(bridge).transport(snowflake))?)
+    let conjure = Transport::new("/usr/bin/conjure-client", ["conjure"])?;
+    Ok(Session::new(Config::new("myapp").bridge(bridge).transport(conjure))?)
 }
 ```
 
 #### The transports built in
 
-| | obfs4 | webtunnel | meek | dnstt |
-|---|---|---|---|---|
-| The line must have | `cert`, `iat-mode` | `url`, which is `https` | `url`, which is `https` | `pubkey`, `domain`, and one or more of `doh`, `dot` and `udp` |
-| It may have | | `servername`, `cert` | `front`, `cert` | `cert` |
-| Has no effect | | | `utls`, which has other clients imitate a browser's TLS | The same |
-| The placeholder for an address | None: the line has the bridge's own | In `2001:db8::/32` | In `192.0.2.0/24` or `2001:db8::/32` | The same as meek's |
-| The name looked up for a placeholder | | That of the `url` | The `front`, or else that of the `url` | That of each resolver, as it is asked |
-| The name the connection shows | None | The `servername`, or else that of the `url` | The `front`, or else that of the `url` | The resolver's, and with `udp` the `domain` |
-| Use it | Where the network lets unknown protocols through | Where only the web gets through | Where the web gets through only to large sites: it is slow, and its operator pays for each byte | Where nothing gets out but names being looked up: it is slow |
+| | obfs4 | webtunnel | meek | dnstt | snowflake |
+|---|---|---|---|---|---|
+| The line must have | `cert`, `iat-mode` | `url`, which is `https` | `url`, which is `https` | `pubkey`, `domain`, and one or more of `doh`, `dot` and `udp` | `url`, which is `https`, or `sqsqueue` |
+| It may have | | `servername`, `cert` | `front`, `cert` | `cert` | What [its own section](#snowflake-and-its-volunteers) lists |
+| Has no effect | | | `utls`, which has other clients imitate a browser's TLS | The same | `utls-imitate`, and what begins with `covertdtls-` |
+| The placeholder for an address | None: the line has the bridge's own | In `2001:db8::/32` | In `192.0.2.0/24` or `2001:db8::/32` | The same as meek's | The same as meek's |
+| The name looked up for a placeholder | | That of the `url` | The `front`, or else that of the `url` | That of each resolver, as it is asked | That of the website that leads to the broker, and those of the STUN servers |
+| The name the connection shows | None | The `servername`, or else that of the `url` | The `front`, or else that of the `url` | The resolver's, and with `udp` the `domain` | The website's, unless the line has `utls-nosni=true` |
+| Use it | Where the network lets unknown protocols through | Where only the web gets through | Where the web gets through only to large sites: it is slow, and its operator pays for each byte | Where nothing gets out but names being looked up: it is slow | Where bridges are found and blocked, and datagrams get through: its speed is that of a volunteer |
 
 A line that lacks what it must have fails in `Session::new`, as does one whose
 parameters are longer than 510 bytes together, for a transport built in. A
@@ -1163,6 +1168,35 @@ dnstt 192.0.2.4:80 4352E58420E68F5E40BF7C74FADDCCD9D1349413 doh=https://dns.exam
 
 `Session::reconnect` leaves a connection by `udp` as it is.
 
+#### snowflake and its volunteers
+
+snowflake carries Tor through the machines of volunteers, most of them people who
+keep a web page or a browser's extension open. There are many and they change, so
+no address of a bridge can be blocked. The session asks a broker for a volunteer,
+reaches it by datagrams as browsers reach each other in a call, and the volunteer
+passes on what comes to the bridge. It cannot read what it carries.
+
+A line as Tor gives it out needs no change. These are the parameters:
+
+| In the line | What it does | Without it |
+|---|---|---|
+| `url` | The broker, over HTTPS | Needed, unless there is `sqsqueue` |
+| `fronts`, or `front` for one | Up to sixteen websites, with commas in between, any of which leads to the broker. One is picked at random, and the next is tried when it fails | The broker is connected to under its own name |
+| `ampcache` | A cache of AMP pages through which the broker is asked, with or without `fronts` | The broker is asked by itself |
+| `sqsqueue`, `sqscreds` | A queue of Amazon's SQS through which it is asked, and the credentials to use it with | |
+| `ice` | Up to 32 STUN servers, with commas in between, which tell the machine how it is seen from outside. About half of them are picked at random and asked | Only volunteers that can be reached without that can be used |
+| `max` | How many volunteers are kept at a time, up to 8: one carries the connection, and the others stand by | One |
+| `fingerprint` | The bridge the volunteer passes the connection on to | The Tor Project's first |
+| `utls-nosni` | With `true`, no website's name is shown | It is shown |
+| `cert` | The hash of a certificate, as in a webtunnel line, for a website of one's own | An authority of the web vouches for it |
+
+- **A volunteer that goes** is replaced, and the connection through Tor goes on. A
+  volunteer that answers nothing for three seconds is taken for gone. With `max`
+  above one the next is ready.
+- **The network has to let datagrams through** to addresses and ports that are not
+  known beforehand. Where it does not, `check_bridge` fails at `Stage::Transport`.
+- `Session::reconnect` leaves such a connection as it is.
+
 #### Looking up a bridge's server
 
 A placeholder leads to a server by its name, so the name is looked up. That is
@@ -1181,6 +1215,7 @@ Only these names are looked up in this way, whichever is chosen:
 |---|---|---|
 | The server of a webtunnel or meek bridge whose line has a placeholder | When the bridge is connected to or tried | The bridge has its server's address: `bridge.with_addr(addr)?`, with the port of the `url`, 443 if it has none |
 | A resolver of a dnstt bridge | When it is asked | The line has its address in place of its name; or, for the first one, `bridge.with_addr(addr)?` with its port |
+| The websites and STUN servers in a snowflake bridge's line | When a volunteer is looked for | The line has the addresses of STUN servers in place of their names, and `bridge.with_addr(addr)?` gives that of the first website |
 | `bridges.torproject.org`, the service that gives bridges | When it is asked openly | The request has its address: `Request::at` |
 | A name the application connects to or looks up | **Never.** It goes to an exit relay, through Tor | |
 
@@ -1230,8 +1265,8 @@ false, and for a server on the local network, which no lookup leads to.
 
 #### Transports that are programs
 
-`Config::transport(Transport::new("/usr/bin/lyrebird", ["snowflake"])?)` serves
-the bridges whose lines name `snowflake`. The Tor client starts the program, by
+`Config::transport(Transport::new("/usr/bin/conjure-client", ["conjure"])?)` serves
+the bridges whose lines name `conjure`. The Tor client starts the program, by
 that absolute path, when such a bridge is needed. A program given for a
 transport that is built in is used in its place. `Transport::arg` and
 `Transport::args` add to its command line.
@@ -1240,14 +1275,6 @@ transport that is built in is used in its place. `Transport::arg` and
 |---|---|
 | Exist, and be a file that only the user or the administrator can change, as must every folder above it. A folder its group can write to, as `/usr/local/bin` is on some systems, is refused | The session does not start, and `check_bridge` fails |
 | Have loopback and `Exposure::Transport` admitted, since the client talks to it there | `Session::new` fails |
-
-| | snowflake |
-|---|---|
-| Carries Tor | Through the machines of volunteers, so no address of a bridge can be blocked |
-| The bridge line | As Tor gives it out, with a placeholder |
-| It connects to | A broker, STUN servers and the volunteers, and looks up their names with the system's resolver |
-| Not in strict mode, because of | `Exposure::Transport` |
-| Beware | `Config::on_relay_socket` and `Config::bridge_lookup` do not reach it |
 
 A bridge at a loopback or local network address, and the loopback address a
 transport's program reports for itself, are reached directly, so they are
@@ -2053,8 +2080,9 @@ the only name the system is asked for, and by where that server was found
 before, once the system looks no name up, a meek bridge reached in the same way,
 bridges fetched on demand, by a session whose other ways all fail, and through
 meek, a bridge behind dnstt's server, asked through a resolver over HTTPS, over
-TLS and over UDP, and after one that does not answer, one through
-snowflake's own client and a volunteer, a session that goes from a bridge that
+TLS and over UDP, and after one that does not answer, one reached by a volunteer
+of snowflake with the transport built in, one through snowflake's own client and a
+volunteer, a session that goes from a bridge that
 is down to the relays, one that connects to nothing but the bridge it prefers
 and one that rules the relays out and connects to none, bridges that are tried
 and fail at each stage, onion services with their defences and with proof of
@@ -2127,22 +2155,22 @@ provide.
 - A transport hides from whoever watches the network that a connection is
   Tor's, and not that there is one, how much it carries and when:
 
-  | | obfs4 | webtunnel | meek | dnstt |
-  |---|---|---|---|---|
-  | Looks like | Bytes without a pattern | A visit to a website | A visit to a large website | Names being looked up |
-  | Seen all the same | The bridge's address | The website's address, and its name, which TLS sends in the clear | The same, of the website in front | The same, of the resolver. With `udp`, every question, with the bridge's domain in it |
-  | Can tell it apart | It gives up on a bridge that does not answer after about ten seconds, against a minute of the Tor Project's own client | Its TLS handshake is no browser's | The same, and its steady requests while nothing is carried, one every five seconds at least | The same as webtunnel, and far more questions, and longer, than a person's browsing makes. With `udp`, the questions themselves |
-  | Who else learns of it | | Whoever answers the lookup of the name, and can keep the bridge from being found | The same, and the website, which sees the machine's address, every request and which bridge they are for | Whoever answers the lookup of the resolver's name, and the resolver, which sees the machine's address and the bridge's domain, and can refuse either |
-  | Also | A bridge answers only a client whose clock is within about an hour of its own. The paced modes a line can ask for blur the amount and the times, at the cost of speed | | | |
+  | | obfs4 | webtunnel | meek | dnstt | snowflake |
+  |---|---|---|---|---|---|
+  | Looks like | Bytes without a pattern | A visit to a website | A visit to a large website | Names being looked up | A call between browsers |
+  | Seen all the same | The bridge's address | The website's address, and its name, which TLS sends in the clear | The same, of the website in front | The same, of the resolver. With `udp`, every question, with the bridge's domain in it | The website's address and name, and those of STUN servers and volunteers |
+  | Can tell it apart | It gives up on a bridge that does not answer after about ten seconds, against a minute of the Tor Project's own client | Its TLS handshake is no browser's | The same, and its steady requests while nothing is carried, one every five seconds at least | The same as webtunnel, and far more questions, and longer, than a person's browsing makes. With `udp`, the questions themselves | The same as webtunnel. Its DTLS handshake is no browser's either, and it carries far more than words and pictures of a call would, to one stranger after another |
+  | Who else learns of it | | Whoever answers the lookup of the name, and can keep the bridge from being found | The same, and the website, which sees the machine's address, every request and which bridge they are for | Whoever answers the lookup of the resolver's name, and the resolver, which sees the machine's address and the bridge's domain, and can refuse either | Whoever answers the lookup of the names, the website, the STUN servers, and each volunteer, which sees the machine's address and which bridge it is for |
+  | Also | A bridge answers only a client whose clock is within about an hour of its own. The paced modes a line can ask for blur the amount and the times, at the cost of speed | | | | |
 
 - The bridges fetched are as good as the service that gives them. It learns
   the machine's address, and it chooses the bridges the session then uses.
   Its certificate has to be one that an authority of the web vouches for, so
   no one on the way can answer in its place without one.
 
-- The TLS library of webtunnel, meek, dnstt and the fetching of bridges, rustls,
-  writes the name of the server it connects to to the logger an application installs for the `log` crate, at the
-  level `debug`. The name is part of the secret line. An application that
+- The TLS library of webtunnel, meek, dnstt, snowflake and the fetching of bridges,
+  rustls, writes the name of the server it connects to to the logger an application
+  installs for the `log` crate, at the level `debug`. The name is part of the secret line. An application that
   logs at that level and uses such a bridge leaves out what the target
   `rustls` logs. The path is never logged.
 
@@ -2277,8 +2305,8 @@ Cargo features:
 - `macros`, on by default, adds `#[underneath::main]` and
   `#[underneath::test]`, from the companion crate `underneath-macros`,
   which is released with this one at the same version.
-- `obfs4`, `webtunnel`, `meek` and `dnstt`, on by default, each build in the pluggable
-  transport of that name, from the companion crate
+- `obfs4`, `webtunnel`, `meek`, `dnstt` and `snowflake`, on by default, each build
+  in the pluggable transport of that name, from the companion crate
   `underneath-transports`, which is released with this one at the same
   version.
 - `fetch-bridges`, on by default, adds `Session::fetch_bridges`, and has an

@@ -13,6 +13,15 @@ use crate::web::hash_of;
 
 /// A server's certificates, with the authority that vouches for them.
 pub(crate) struct Site {
+    #[cfg_attr(
+        not(any(
+            feature = "webtunnel",
+            feature = "meek",
+            feature = "dnstt",
+            feature = "snowflake"
+        )),
+        expect(dead_code, reason = "the service's own authorities are not replaced")
+    )]
     pub(crate) roots: RootCertStore,
     certificates: Vec<CertificateDer<'static>>,
     key: Vec<u8>,
@@ -57,7 +66,12 @@ impl Site {
     }
 
     /// Accepts a connection of TLS on `stream`, unless the client refuses.
-    #[cfg(any(feature = "webtunnel", feature = "meek", feature = "fetch-bridges"))]
+    #[cfg(any(
+        feature = "webtunnel",
+        feature = "meek",
+        feature = "snowflake",
+        feature = "fetch-bridges"
+    ))]
     pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,

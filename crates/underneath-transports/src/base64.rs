@@ -32,8 +32,31 @@ pub(crate) fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+/// Reads bytes of any number in Base64 with padding.
+#[cfg(feature = "snowflake")]
+pub(crate) fn decode_all(text: &str) -> Option<Vec<u8>> {
+    let digits = text.trim_end_matches('=');
+    if text.len() % 4 != 0 || text.len().checked_sub(digits.len())? > 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(digits.len());
+    let (whole, _) = digits.as_bytes().as_chunks::<4>();
+    let end = whole.len().checked_mul(4)?;
+    for group in whole {
+        bytes.extend(decode::<3>(std::str::from_utf8(group).ok()?)?);
+    }
+    let last = digits.get(end..)?;
+    match last.len() {
+        0 => {}
+        2 => bytes.extend(decode::<1>(last)?),
+        3 => bytes.extend(decode::<2>(last)?),
+        _ => return None,
+    }
+    Some(bytes)
+}
+
 /// Writes `bytes` in Base64, with padding.
-#[cfg(feature = "meek")]
+#[cfg(any(feature = "meek", feature = "snowflake"))]
 pub(crate) fn encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
@@ -66,6 +89,8 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(encode(bytes.as_bytes()), text);
+            #[cfg(feature = "snowflake")]
+            assert_eq!(decode_all(text).unwrap(), bytes.as_bytes());
         }
         assert_eq!(encode(&[0xfb, 0xff, 0xbf]), "+/+/");
     }

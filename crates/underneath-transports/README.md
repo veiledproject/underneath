@@ -17,14 +17,16 @@ Each is behind a feature of the same name:
   the bridge.
 - `dnstt` carries Tor in questions to a DNS resolver, over HTTPS, TLS or UDP,
   which passes them on to the bridge's server.
+- `snowflake` carries Tor through the machines of volunteers, which are reached
+  as in a call between browsers and pass it on to the bridge's server.
 
 The feature `fetch-bridges` adds the request to the service that gives
 bridges, over a stream it is given.
 
 A transport is given what makes its connections to the bridge, or to the
-website or resolver in front of it, and returns the stream that carries Tor. The crate opens no socket, looks
-up no name, starts no program and reads no file, and treats everything a
-bridge sends as untrusted. Its crate documentation lists its promises.
+website, resolver or volunteers in front of it, and returns the stream that
+carries Tor. The crate opens no socket, looks up no name, starts no program and
+reads no file, and treats everything a bridge sends as untrusted. Its crate documentation lists its promises.
 
 It is released with Underneath, at the same version, and its interface
 may change in any release.

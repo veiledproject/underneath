@@ -20,7 +20,7 @@ use super::entries::Entries;
 use super::silence::Link;
 use super::trial::Progress;
 use crate::bridge::Stage as Passed;
-use crate::direct::{ConnectRelay, RelayDatagrams};
+use crate::direct::{ConnectRelay, RelayDatagrams, RelayPeers};
 use crate::metrics::RoundTrip;
 
 /// Returns the address Arti is given for `transport`.
@@ -349,6 +349,7 @@ impl Ways {
 impl Connect for Ways {
     type Stream = Link;
     type Datagrams = RelayDatagrams;
+    type Peers = RelayPeers;
 
     async fn stream(&self, server: usize) -> std::io::Result<Link> {
         let server = self.server(server)?;
@@ -382,15 +383,8 @@ impl Connect for Ways {
     }
 
     async fn datagrams(&self, server: usize) -> std::io::Result<RelayDatagrams> {
+        let addresses = self.addresses(server).await?;
         let server = self.server(server)?;
-        let addresses = match (&server.place, server.found.get()) {
-            (Place::At(at), _) => vec![*at],
-            (Place::Named(..), Some(found)) => found.clone(),
-            (Place::Named(host, port), None) => {
-                let found = self.connect.find_server(host, *port).await?;
-                server.found.get_or_init(|| found).clone()
-            }
-        };
         // Whether one answers shows only later. A socket that is opened again
         // takes the next.
         let opened = server.opened.fetch_add(1, Ordering::Relaxed);
@@ -403,6 +397,22 @@ impl Connect for Ways {
             }
         }
         Err(failure)
+    }
+
+    async fn addresses(&self, server: usize) -> std::io::Result<Vec<SocketAddr>> {
+        let server = self.server(server)?;
+        Ok(match (&server.place, server.found.get()) {
+            (Place::At(at), _) => vec![*at],
+            (Place::Named(..), Some(found)) => found.clone(),
+            (Place::Named(host, port), None) => {
+                let found = self.connect.find_server(host, *port).await?;
+                server.found.get_or_init(|| found).clone()
+            }
+        })
+    }
+
+    async fn peers(&self, v6: bool) -> std::io::Result<RelayPeers> {
+        self.connect.peers(v6).await
     }
 }
 

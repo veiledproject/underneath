@@ -237,6 +237,28 @@ async fn dnstt(description: &Path, destination: &str) {
     eprintln!("figure: a session by dnstt starts in {:?}", began.elapsed());
 }
 
+/// Reaches a bridge by a volunteer, and says how long it took.
+async fn snowflake(description: &Path, destination: &str) {
+    let given = bridge(description, "bridge-snowflake");
+    let config = on_network(description).sandboxed().bridge(given.clone());
+    let session = Session::new(config).expect("a session");
+    let began = Instant::now();
+    session.check_bridge(&given).await.expect("a bridge");
+    eprintln!(
+        "figure: snowflake reaches a bridge in {:?}",
+        began.elapsed()
+    );
+    // No broker is there.
+    let elsewhere = given.line().replace("/snowflake/", "/elsewhere/");
+    assert_eq!(failing(&session, &elsewhere).await, Stage::Transport);
+    let began = Instant::now();
+    assert_eq!(fetched(&session, destination).await.trim(), ANSWER);
+    eprintln!(
+        "figure: a session by snowflake starts in {:?}",
+        began.elapsed()
+    );
+}
+
 /// Keeps the system from looking any name up, until it is dropped: only the
 /// hosts file answers.
 struct NoResolver(Vec<u8>);
@@ -976,13 +998,14 @@ async fn run(name: &str, description: &Path) {
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
         "dnstt" => dnstt(description, &destination).await,
-        "snowflake" => {
+        "snowflake" => snowflake(description, &destination).await,
+        "snowflake-client" => {
             let transport = Transport::new(SNOWFLAKE, ["snowflake"])
                 .expect("a transport")
                 .arg("-keep-local-addresses");
             let config = on_network(description)
                 .transport(transport)
-                .bridge(bridge(description, "bridge-snowflake"));
+                .bridge(bridge(description, "bridge-snowflake-client"));
             let session = Session::new(config).expect("a session");
             assert_eq!(fetched(&session, &destination).await.trim(), ANSWER);
         }
@@ -2496,6 +2519,24 @@ fn a_dnstt_bridge_is_reached_through_every_kind_of_resolver() {
     assert_eq!(asked, HashSet::from([network::WEB_NAME.to_owned()]));
 }
 
+/// The session connects to the broker, and sends datagrams to the server that
+/// tells it its address and to the volunteer. The system looks up the name in
+/// the bridge's line and no other.
+#[test]
+#[ignore = "needs the lab's container: cargo xtask lab"]
+fn a_snowflake_bridge_is_reached_by_the_transport_built_in() {
+    let allowed = Allowed {
+        resolvers: &[network::system_resolver()],
+        volunteers: true,
+        ..keeping_its_state()
+    };
+    let before = network::network().names_asked().len();
+    let web = HashSet::from([network::webtunnel_bridge()]);
+    proved("snowflake", &web, &allowed);
+    let asked: HashSet<String> = network::network().names_asked().drain(before..).collect();
+    assert_eq!(asked, HashSet::from([network::WEB_NAME.to_owned()]));
+}
+
 /// The program makes its own connections, to a broker and a volunteer, and so
 /// the calls of the run are not judged, as they are in the scenario of
 /// obfs4's program: this one shows that snowflake's client is run as it
@@ -2506,7 +2547,7 @@ fn a_bridge_is_reached_through_snowflakes_client() {
     let network = network::network();
     let run = traced(
         SCENARIO,
-        "snowflake",
+        "snowflake-client",
         &[(NETWORK, network.description().as_os_str())],
     );
     let said = String::from_utf8_lossy(&run.output.stderr);

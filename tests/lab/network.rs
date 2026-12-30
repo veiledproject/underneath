@@ -78,6 +78,10 @@ const TLS_RESOLVER_PORT: u16 = 8853;
 const BROKER_PORT: u16 = 6004;
 const SNOWFLAKE_PORT: u16 = 6005;
 
+/// The port of the server that tells the client and the volunteer their own
+/// addresses.
+const STUN_PORT: u16 = 3478;
+
 /// The server of meek, the project's own.
 const MEEK_SERVER: &str = "/usr/local/bin/meek-server";
 
@@ -377,12 +381,24 @@ impl Network {
         .expect("written");
         self.describe_service(&obfs4);
         self.describe_dnstt();
+        let identity = &self.bridge_identity;
+        let snowflake = format!("snowflake 192.0.2.3:80 {identity} fingerprint={identity}");
         std::fs::write(
             self.dir.join("bridge-snowflake"),
             format!(
-                "snowflake 192.0.2.3:80 {identity} fingerprint={identity} url=http://{}:{BROKER_PORT}/",
-                address(BRIDGE),
-                identity = self.bridge_identity,
+                "{snowflake} url=https://{WEB_NAME}:{WEB_PORT}/snowflake/ \
+                 ice=stun:{WEB_NAME}:{STUN_PORT} cert={}",
+                certificate_hash(&self.dir)
+            ),
+        )
+        .expect("written");
+        // Its own client takes a broker without TLS, and no certificate of
+        // the lab's.
+        std::fs::write(
+            self.dir.join("bridge-snowflake-client"),
+            format!(
+                "{snowflake} url=http://{host}:{BROKER_PORT}/ ice=stun:{host}:{STUN_PORT}",
+                host = address(BRIDGE),
             ),
         )
         .expect("written");
@@ -786,11 +802,29 @@ fn dnstt(dir: &Path) -> [Lifelong; 2] {
     [server, resolver]
 }
 
+/// Tells whoever asks by STUN (RFC 8489) the address it asks from, by an
+/// XOR-MAPPED-ADDRESS alone. Its arguments are its own address and port.
+const TELLS_ADDRESSES: &str = r#"
+import socket, sys
+
+server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server.bind((sys.argv[1], int(sys.argv[2])))
+while True:
+    asked, address = server.recvfrom(2048)
+    if asked[:2] != b"\x00\x01" or len(asked) < 20:
+        continue
+    mask = asked[4:8]
+    place = bytes(a ^ b for a, b in zip(socket.inet_aton(address[0]), mask))
+    port = address[1] ^ int.from_bytes(mask[:2], "big")
+    told = b"\x00\x20\x00\x08\x00\x01" + port.to_bytes(2, "big") + place
+    server.sendto(b"\x01\x01\x00\x0c" + asked[4:20] + told, address)
+"#;
+
 /// Starts what snowflake needs besides its client: the broker, one volunteer,
 /// and the server, which passes what comes from volunteers on to the bridge.
-/// The volunteer has no STUN server and no service to learn from what kind of
-/// network it is on, and the client is given to it all the same.
-fn snowflake(dir: &Path, bridge_identity: &str) -> [Lifelong; 3] {
+/// The volunteer has no service to learn from what kind of network it is on,
+/// and the client is given to it all the same.
+fn snowflake(dir: &Path, bridge_identity: &str) -> [Lifelong; 4] {
     let host = address(BRIDGE);
     let broker = format!("http://{host}:{BROKER_PORT}/");
     let relay = format!("ws://{host}:{SNOWFLAKE_PORT}/");
@@ -802,13 +836,31 @@ fn snowflake(dir: &Path, bridge_identity: &str) -> [Lifelong; 3] {
         ),
     )
     .expect("the broker's list of bridges");
-    [
+    // Otherwise the broker has the volunteer ask so seldom that a client may
+    // find none.
+    let often = dir.join("snowflake-polls.json");
+    std::fs::write(
+        &often,
+        r#"{"open_poll_interval":100,"moderate_poll_interval":100,"strict_poll_interval":100}"#,
+    )
+    .expect("how often volunteers ask");
+    let written = dir.join("stun.py");
+    std::fs::write(&written, TELLS_ADDRESSES).expect("written");
+    let stun = lifelong(
+        Command::new("python3")
+            .arg(&written)
+            .args([host.to_string(), STUN_PORT.to_string()]),
+        &dir.join("stun.log"),
+    );
+    let servers = [
         lifelong(
             Command::new("snowflake-broker")
                 .args(["-disable-tls", "-disable-geoip", "-addr"])
                 .arg(format!("{host}:{BROKER_PORT}"))
                 .arg("-bridge-list-path")
-                .arg(&bridges),
+                .arg(&bridges)
+                .arg("-poll-interval-filepath")
+                .arg(&often),
             &dir.join("snowflake-broker.log"),
         ),
         lifelong(
@@ -826,13 +878,24 @@ fn snowflake(dir: &Path, bridge_identity: &str) -> [Lifelong; 3] {
                 .args(["snowflake-server", "-disable-tls"]),
             &dir.join("snowflake-server.log"),
         ),
+    ];
+    // A volunteer that finds no server at first looks again after minutes.
+    wait_for(dir, || {
+        let said = std::fs::read_to_string(dir.join("snowflake-server.log")).ok()?;
+        said.contains("SMETHODS DONE").then_some(())
+    });
+    let [broker_runs, server] = servers;
+    [
+        stun,
+        broker_runs,
+        server,
         lifelong(
             Command::new("snowflake-proxy")
                 .args(["-keep-local-addresses", "-allow-non-tls-relay"])
                 .args(["-allow-proxying-to-private-addresses"])
                 .args(["-allowed-relay-hostname-pattern", "$"])
                 .args(["-broker", &broker, "-relay", &relay])
-                .args(["-stun", &format!("stun:{host}:9")])
+                .args(["-stun", &format!("stun:{host}:{STUN_PORT}")])
                 .args(["-nat-probe-server", &format!("http://{host}:9/")]),
             &dir.join("snowflake-proxy.log"),
         ),
@@ -897,6 +960,7 @@ fn web_server(dir: &Path) -> Lifelong {
          ssl_certificate {folder}/certificate.pem;\n\
          ssl_certificate_key {folder}/key.pem;\n\
          location / {{ return 404; }}\n\
+         location /snowflake/ {{ proxy_pass http://{at}:{BROKER_PORT}/; }}\n\
          location /bridge/ {{ proxy_pass http://{at}:{MEEK_PORT}/; }}\n\
          location /service/ {{ proxy_pass http://{at}:{REFLECTOR_PORT}/; }}\n\
          location = {WEBTUNNEL_PATH} {{\n\

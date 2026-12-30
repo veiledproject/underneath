@@ -2829,7 +2829,7 @@ mod tests {
         assert!(written.contains("obfs4"), "{written}");
         // Arti rejects a bridge whose transport is neither given nor built
         // in.
-        let unknown = format!("snowflake 192.0.2.7:443 {fingerprint} url=https://example.com/");
+        let unknown = format!("conjure 192.0.2.7:443 {fingerprint} url=https://example.com/");
         for (line, built_in) in [
             (bridges[0].line(), cfg!(feature = "obfs4")),
             (&unknown, false),

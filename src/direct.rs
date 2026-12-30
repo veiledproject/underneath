@@ -61,6 +61,13 @@ pub(crate) trait ConnectRelay: Send + Sync + 'static {
         Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
     }
 
+    /// Opens a socket for datagrams to and from several other machines, of IPv6
+    /// if `v6`, which a bridge is reached by.
+    fn peers(&self, v6: bool) -> PeersOpening<'_> {
+        let _ = v6;
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
+
     /// Returns whether `relay` is where a transport's program listens on this
     /// machine.
     fn is_a_program(&self, relay: SocketAddr) -> bool {
@@ -80,6 +87,10 @@ pub(crate) trait ConnectRelay: Send + Sync + 'static {
 /// A socket for datagrams by which a bridge is reached, being opened.
 pub(crate) type RelayOpening<'a> =
     Pin<Box<dyn Future<Output = std::io::Result<RelayDatagrams>> + Send + 'a>>;
+
+/// A socket for datagrams to several machines, being opened.
+pub(crate) type PeersOpening<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<RelayPeers>> + Send + 'a>>;
 
 /// The addresses of a bridge's server, being looked up.
 pub(crate) type Finding<'a> =
@@ -442,9 +453,27 @@ pub(crate) fn relay_datagrams(
     server: SocketAddr,
     setup: Option<&crate::config::RelaySetup<RelayUdpSocket>>,
 ) -> std::io::Result<RelayDatagrams> {
+    let socket = relay_udp_socket(server, setup)?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "a socket that reaches nothing until this module connects it"
+        reason = "the way to a bridge, by the server its line names"
+    )]
+    socket.socket.connect(&server.into())?;
+    Ok(RelayDatagrams {
+        socket: registered(socket.socket.into())?,
+        answers: Vec::new(),
+    })
+}
+
+/// Makes a UDP socket by which a bridge is reached, set up by `setup`, which is
+/// told that it is for `server`.
+fn relay_udp_socket(
+    server: SocketAddr,
+    setup: Option<&crate::config::RelaySetup<RelayUdpSocket>>,
+) -> std::io::Result<RelayUdpSocket> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a socket that reaches nothing until this module connects it or sends by it"
     )]
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(server),
@@ -458,13 +487,145 @@ pub(crate) fn relay_datagrams(
     if let Some(setup) = setup {
         setup.call(&socket, &crate::bridge::Relay::new(server))?;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the way to a bridge, by the server its line names"
-    )]
-    socket.socket.connect(&server.into())?;
-    Ok(RelayDatagrams {
+    Ok(socket)
+}
+
+/// The most machines that one [`RelayPeers`] sends to.
+const MOST_PEERS: usize = 256;
+
+/// How many datagrams of others a [`RelayPeers`] drops before something else
+/// has its turn.
+const MOST_DROPPED: usize = 64;
+
+/// How much a [`RelayPeers`] asks the system to keep in each direction, so that
+/// a burst is not lost while the program is busy.
+const PEERS_BUFFER: usize = 0x20_0000;
+
+/// A socket for datagrams to and from several machines, by which a bridge is
+/// reached: servers that a bridge's line names, and those whose addresses a
+/// server or one of them gave.
+///
+/// These addresses are untrusted, so each is checked here: nothing is sent to
+/// one that is not on the Internet. What comes from an address that nothing was
+/// sent to is dropped.
+pub(crate) struct RelayPeers {
+    socket: UdpSocket,
+    /// Where something was sent to.
+    peers: std::collections::HashSet<SocketAddr>,
+    /// Whether the session is on a private network, whose machines can be in
+    /// the block for testing networks.
+    private_network: bool,
+    /// Told once, when the first of them answers.
+    answers: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RelayPeers {
+    /// Has `answers` called once one of the machines first answers.
+    pub(crate) fn once_answered(mut self, answers: impl FnOnce() + Send + 'static) -> Self {
+        self.answers.push(Box::new(answers));
+        self
+    }
+
+    /// Admits `to` as a machine to send to, if it may be.
+    fn admit(&mut self, to: SocketAddr) -> std::io::Result<()> {
+        use crate::net::zone;
+        if self.peers.contains(&to) {
+            return Ok(());
+        }
+        let is_allowed = zone::is_public(to.ip())
+            && (self.private_network || !zone::is_for_testing(to.ip()))
+            && to.port() != 0;
+        if !is_allowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a bridge is reached at an address that is not on the Internet",
+            ));
+        }
+        if self.peers.len() >= MOST_PEERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::QuotaExceeded,
+                "a bridge is reached at too many addresses",
+            ));
+        }
+        self.peers.insert(to);
+        Ok(())
+    }
+}
+
+impl underneath_transports::Peers for RelayPeers {
+    fn poll_send_to(
+        &mut self,
+        cx: &mut Context<'_>,
+        datagram: &[u8],
+        to: SocketAddr,
+    ) -> Poll<std::io::Result<()>> {
+        self.admit(to)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the way to a bridge, to an address on the Internet"
+        )]
+        let sent = self.socket.poll_send_to(cx, datagram, to);
+        sent.map_ok(|_| ())
+    }
+
+    fn poll_receive_from(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<SocketAddr>> {
+        for _ in 0..MOST_DROPPED {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "what no machine sends that something was sent to is dropped"
+            )]
+            let received = std::task::ready!(self.socket.poll_recv_from(cx, buffer));
+            let from = received?;
+            if self.peers.contains(&from) {
+                for answers in self.answers.drain(..) {
+                    answers();
+                }
+                return Poll::Ready(Ok(from));
+            }
+            buffer.clear();
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// Opens a socket for datagrams to and from several machines, of IPv6 if `v6`,
+/// set up by the application's `setup`, if it gave one.
+pub(crate) fn relay_peers(
+    v6: bool,
+    setup: Option<&crate::config::RelaySetup<RelayUdpSocket>>,
+    private_network: bool,
+) -> std::io::Result<RelayPeers> {
+    let nowhere: std::net::IpAddr = if v6 {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    };
+    let nowhere = SocketAddr::new(nowhere, 0);
+    let socket = relay_udp_socket(nowhere, setup)?;
+    if v6 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "it keeps IPv4 off the socket, and never lets it in"
+        )]
+        socket.socket.set_only_v6(true)?;
+    }
+    // Best effort: the system may allow less.
+    let _ = socket.socket.set_recv_buffer_size(PEERS_BUFFER);
+    let _ = socket.socket.set_send_buffer_size(PEERS_BUFFER);
+    // Elsewhere the system gives it a port as something is first sent.
+    #[cfg(windows)]
+    if socket.socket.local_addr().is_err() {
+        socket.bind(nowhere)?;
+    }
+    Ok(RelayPeers {
         socket: registered(socket.socket.into())?,
+        peers: std::collections::HashSet::new(),
+        private_network,
         answers: Vec::new(),
     })
 }
@@ -2598,6 +2759,79 @@ mod tests {
 
         fn asked(&self) -> usize {
             self.asked.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridge_is_reached_by_machines_on_the_internet_alone() {
+        use underneath_transports::Peers;
+
+        let mut peers = relay_peers(false, None, false).unwrap();
+        for refused in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "169.254.1.1:443",
+            "224.0.0.1:443",
+            "[::1]:443",
+            "[fe80::1]:443",
+            "198.18.0.1:443",
+            "8.8.8.8:0",
+        ] {
+            let to = refused.parse().unwrap();
+            let sent = std::future::poll_fn(|cx| peers.poll_send_to(cx, b"x", to)).await;
+            let kind = sent.unwrap_err().kind();
+            assert_eq!(kind, std::io::ErrorKind::PermissionDenied, "{refused}");
+        }
+        assert!(peers.peers.is_empty());
+        // The lab's block, on a private network alone, and so many of them.
+        let mut peers = relay_peers(false, None, true).unwrap();
+        for port in 1..=256 {
+            peers.admit(([198, 18, 0, 1], port).into()).unwrap();
+        }
+        peers.admit(([198, 18, 0, 1], 7).into()).unwrap();
+        let more = peers.admit(([198, 18, 0, 1], 257).into()).unwrap_err();
+        assert_eq!(more.kind(), std::io::ErrorKind::QuotaExceeded);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the machines of the test, on loopback"
+    )]
+    async fn what_a_stranger_sends_to_a_bridges_socket_is_dropped() {
+        use underneath_transports::Peers;
+
+        let answered = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&answered);
+        let mut peers = relay_peers(false, None, false)
+            .unwrap()
+            .once_answered(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+            });
+        let known = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = known.local_addr().unwrap();
+        // Loopback is refused to a caller, so the test admits it by hand.
+        peers.peers.insert(at);
+        std::future::poll_fn(|cx| peers.poll_send_to(cx, b"asked", at))
+            .await
+            .unwrap();
+        let mut room = [0; 16];
+        let (length, from) = known.recv_from(&mut room).unwrap();
+        assert_eq!(&room[..length], b"asked");
+        let from = SocketAddr::from(([127, 0, 0, 1], from.port()));
+        for _ in 0..100 {
+            stranger.send_to(b"a stranger's", from).unwrap();
+        }
+        assert_eq!(answered.load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            known.send_to(b"answer", from).unwrap();
+            let mut buffer = ReadBuf::new(&mut room);
+            let came = std::future::poll_fn(|cx| peers.poll_receive_from(cx, &mut buffer));
+            let came = tokio::time::timeout(Duration::from_secs(10), came).await;
+            assert_eq!(came.unwrap().unwrap(), at);
+            assert_eq!(buffer.filled(), b"answer");
+            assert_eq!(answered.load(Ordering::Relaxed), 1);
         }
     }
 

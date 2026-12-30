@@ -455,6 +455,31 @@ const CALLING: &[Calling] = &[
               datagrams",
     },
     Calling {
+        file: "crates/underneath-transports/src/snowflake/broker.rs",
+        calls: &[(".connect", 1)],
+        why: "the same, for the service that finds a volunteer of snowflake",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/snowflake/channel.rs",
+        calls: &[(".connect", 1)],
+        why: "sctp-proto's `Endpoint::connect`, which reaches nothing: the packets it makes are given to the caller",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/snowflake/sockets.rs",
+        calls: &[(".poll_send_to", 1)],
+        why: "the transport's own trait `Peers`, whose sockets `src/direct.rs` makes",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/snowflake/seen.rs",
+        calls: &[(".peek", 1)],
+        why: "`Peekable::peek`, of an iterator",
+    },
+    Calling {
+        file: "crates/underneath-transports/src/snowflake/tests.rs",
+        calls: &[(".accept", 1), (".poll_recv", 1), (".recv", 1)],
+        why: "the tests' own web server, from `site.rs`, and channels of tokio's in place of datagrams",
+    },
+    Calling {
         file: "crates/underneath-transports/src/https.rs",
         calls: &[(".connect", 1), (".accept", 0)],
         why: "the same, for the request to the service that gives bridges; in its tests, the \

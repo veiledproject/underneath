@@ -1278,6 +1278,22 @@ impl ConnectRelay for OwnRelays {
         })
     }
 
+    // The machines are not known yet, and none is a bridge's own: the socket
+    // refuses those that are not on the Internet.
+    fn peers(&self, v6: bool) -> crate::direct::PeersOpening<'_> {
+        Box::pin(async move {
+            Going::check(self.going.as_ref())?;
+            let setup = self.udp_setup.as_ref();
+            let opened = crate::direct::relay_peers(v6, setup, self.private_network)?;
+            // It opens without a network too, so it counts once one answers.
+            let went = Arc::clone(&self.went);
+            Ok(opened.once_answered(move || {
+                went.begun.fetch_add(1, Ordering::Relaxed);
+                went.note(&Ok(()));
+            }))
+        })
+    }
+
     fn is_a_program(&self, relay: std::net::SocketAddr) -> bool {
         let only = self.only.as_ref();
         only.is_some_and(|only| only.is_a_program(relay))
@@ -1330,8 +1346,8 @@ impl Session {
     /// made to, a bridge that names a transport that is neither built in nor
     /// served by a [`Transport`](crate::bridge::Transport), a bridge whose
     /// line lacks what a transport built in needs or gives it more than 510
-    /// bytes of parameters, a webtunnel, meek or dnstt bridge with a placeholder for
-    /// its address and a server or resolver that is not on the Internet
+    /// bytes of parameters, a webtunnel, meek, dnstt or snowflake bridge with a
+    /// placeholder for its address and a server that is not on the Internet
     /// ([`Bridge::with_addr`](crate::bridge::Bridge::with_addr)), one whose
     /// server would be looked up by a session that refuses it
     /// ([`Lookup::refused`](crate::bridge::Lookup::refused)), or
@@ -1739,8 +1755,8 @@ impl Session {
     /// [`Transport`](crate::bridge::Transport) in the configuration. The Tor
     /// client is not started, and one that runs is not affected.
     ///
-    /// The name of a webtunnel or meek bridge's server, or of a dnstt bridge's
-    /// resolver, is looked up if the line has a placeholder for the address, as
+    /// The names in the line of a webtunnel, meek, dnstt or snowflake bridge are
+    /// looked up if it has a placeholder for the address, as
     /// [`Bridge::with_addr`](crate::bridge::Bridge::with_addr) says.
     ///
     /// The bridge, and whoever watches this machine's network, sees the
@@ -5633,6 +5649,59 @@ mod tests {
         assert!(crate::locked(&only.found).len() <= MOST_FOUND);
     }
 
+    /// The machines a snowflake bridge is reached by are found on the way, so
+    /// its socket is set up before any is known, in a strict session too.
+    #[cfg(feature = "snowflake")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snowflake_bridge_is_reached_by_a_socket_the_application_sets_up() {
+        let line = |url: &str, more: &str| -> crate::bridge::Bridge {
+            let who = "0123456789ABCDEF0123456789ABCDEF01234567";
+            format!("snowflake 192.0.2.3:80 {who} fingerprint={who} url={url} {more}")
+                .parse()
+                .unwrap()
+        };
+        let config = |bridge| {
+            Config::new("underneath-test-volunteers")
+                .keep(crate::Keep::Nothing)
+                .strict()
+                .bridge(bridge)
+        };
+        let set_up = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&set_up);
+        let bridge = line(
+            "https://198.51.100.7/",
+            "ice=stun:198.51.100.8:3478,stun:stun.example.com:3478",
+        );
+        let set = config(bridge.clone()).on_relay_udp_socket(move |_, relay| {
+            crate::locked(&seen).push(relay.addr());
+            Err(std::io::Error::other("the tests reach no volunteer"))
+        });
+        set.check().unwrap();
+        let relays = relays_by(Way::Bridges, &set);
+        assert!(relays.admit("198.51.100.7:443".parse().unwrap()).is_ok());
+        assert!(relays.admit("192.0.2.3:80".parse().unwrap()).is_err());
+        assert!(relays.peers(false).await.is_err() && relays.peers(true).await.is_err());
+        let nowhere = ["0.0.0.0:0", "[::]:0"].map(|at| at.parse().unwrap());
+        assert_eq!(*crate::locked(&set_up), nowhere);
+        // A session that has to stop reaching Tor so opens no more.
+        let config_of = config(bridge);
+        let reach = Arc::new(Mutex::new(Arc::new(config_of.how_to_reach())));
+        let bridges = crate::locked(&reach).bridges.clone();
+        let relays = OwnRelays::by(Way::Bridges, &bridges, &reach, &config_of);
+        assert!(relays.peers(false).await.is_ok());
+        *crate::locked(&reach) = Arc::new(Reach::bridges([bridge_at(
+            "192.0.2.7:443".parse().unwrap(),
+        )]));
+        assert!(relays.peers(false).await.is_err());
+        // A broker on the local network is the application's to give, which a
+        // strict session refuses.
+        let error = config(line("https://192.168.1.1/", "")).check();
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::InvalidConfig);
+        for wrong in ["http://broker.example.com/", "ftp://a/", "x"] {
+            assert!(config(line(wrong, "")).check().is_err(), "{wrong}");
+        }
+    }
+
     /// A dnstt bridge is reached at the resolvers of its line, by datagrams on
     /// a socket the application sets up, in a strict session too.
     #[cfg(feature = "dnstt")]
@@ -6702,13 +6771,13 @@ mod tests {
                  obfs4, and the feature `obfs4` of underneath, which builds it in, is off"
             }
         );
-        let unknown = format!("snowflake 192.0.2.7:443 {fingerprint} url=https://example.com/")
+        let unknown = format!("conjure 192.0.2.7:443 {fingerprint} url=https://example.com/")
             .parse()
             .unwrap();
         let error = Session::new(config().bridge(unknown)).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the configuration cannot be used: no transport is given for the bridges of snowflake"
+            "the configuration cannot be used: no transport is given for the bridges of conjure"
         );
     }
 

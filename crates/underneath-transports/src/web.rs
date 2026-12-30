@@ -54,13 +54,23 @@ impl<'a> Address<'a> {
 
 /// Returns `host` as the name a server is asked for and has a certificate
 /// for, unless it can be none.
-#[cfg(any(feature = "meek", feature = "dnstt", feature = "fetch-bridges"))]
+#[cfg(any(
+    feature = "meek",
+    feature = "dnstt",
+    feature = "snowflake",
+    feature = "fetch-bridges"
+))]
 pub(crate) fn name(host: &str) -> Option<ServerName<'static>> {
     ServerName::try_from(host).ok().map(|name| name.to_owned())
 }
 
 /// Returns what a request names the server `name` by, on `port`.
-#[cfg(any(feature = "meek", feature = "dnstt", feature = "fetch-bridges"))]
+#[cfg(any(
+    feature = "meek",
+    feature = "dnstt",
+    feature = "snowflake",
+    feature = "fetch-bridges"
+))]
 pub(crate) fn host_header(name: &ServerName<'_>, port: u16) -> String {
     let host = match name {
         ServerName::IpAddress(rustls::pki_types::IpAddr::V6(_)) => format!("[{}]", name.to_str()),
@@ -105,7 +115,12 @@ pub(crate) fn escaped(path: &str) -> Option<String> {
 
 /// Reads the `cert` of a bridge line, the hash of the certificates that
 /// [`hash_of`] returns, in Base64.
-#[cfg(any(feature = "webtunnel", feature = "meek", feature = "dnstt"))]
+#[cfg(any(
+    feature = "webtunnel",
+    feature = "meek",
+    feature = "dnstt",
+    feature = "snowflake"
+))]
 pub(crate) fn pinned(cert: &str) -> Option<[u8; 32]> {
     cert.strip_suffix('=').and_then(crate::base64::decode)
 }

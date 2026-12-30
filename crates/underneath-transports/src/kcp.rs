@@ -17,9 +17,6 @@ use std::collections::{BTreeMap, VecDeque};
 /// The length of a segment's header.
 const HEADER: usize = 24;
 
-/// How many segments may be on their way in each direction.
-const WINDOW: u32 = 64;
-
 const PUSH: u8 = 81;
 const ACKNOWLEDGE: u8 = 82;
 const ASK_WINDOW: u8 = 83;
@@ -33,6 +30,16 @@ const GROUPED: u32 = 10;
 const FIRST_WAIT: u32 = 400;
 const SHORTEST_WAIT: u32 = 200;
 const LONGEST_WAIT: u32 = 5_000;
+
+/// The least room that is told where it is fitted: enough that the other side
+/// has something waiting, without which SCTP does not get faster.
+const FEWEST: u32 = 512;
+
+/// How much longer than it took the other side is told a segment took on a
+/// sure way. Its wait before it sends one again follows from that. Whatever
+/// holds the way up for longer than the wait has it send all that is on the
+/// way once more, though nothing was lost.
+const LENIENCE: u32 = 300;
 
 /// How many later segments have to arrive for one to be taken as lost.
 const PASSED: u32 = 3;
@@ -60,11 +67,17 @@ struct Segment {
 /// The two directions of a stream.
 pub(crate) struct Kcp {
     conversation: u32,
+    /// How many segments may be on their way in each direction.
+    window: u32,
     /// The longest packet.
     longest: usize,
     /// What is not yet in a segment.
     waiting: VecDeque<u8>,
+    /// In the order of their numbers.
     on_the_way: VecDeque<Segment>,
+    /// No segment is due before this, unless it is lost, and how many are.
+    next_due: u32,
+    lost: usize,
     /// The number of the next segment to be made.
     next: u32,
     /// How many segments the other side has room for.
@@ -82,6 +95,61 @@ pub(crate) struct Kcp {
     /// The time to the other side and back, and how much it varies.
     round_trip: Option<(u32, u32)>,
     wait: u32,
+    /// The least that `wait` is.
+    shortest_wait: u32,
+    /// How many segments the other side is told there is room for, if that is
+    /// fitted to what the way carries.
+    fitted: Option<Fitted>,
+}
+
+/// How many segments the other side may have on their way: four times what
+/// comes in the time there and back, so that the way is full and can carry
+/// more, but on a slow one little waits. More would wait so long that the other
+/// side sent it again.
+struct Fitted {
+    room: u32,
+    /// The least time there and back, and when this round of it began.
+    quickest: u32,
+    round: u32,
+    /// How many segments came in it.
+    came: u32,
+}
+
+#[cfg_attr(
+    not(any(test, feature = "snowflake")),
+    expect(dead_code, reason = "only a volunteer is such a way")
+)]
+impl Fitted {
+    const fn new(most: u32) -> Self {
+        Self {
+            room: most,
+            quickest: u32::MAX,
+            round: 0,
+            came: 0,
+        }
+    }
+
+    /// Notes that a segment came.
+    fn came(&mut self, now: u32, most: u32) {
+        self.came = self.came.saturating_add(1);
+        let passed = since(now, self.round).unwrap_or(u32::MAX);
+        let round = if self.quickest == u32::MAX {
+            FIRST_WAIT
+        } else {
+            self.quickest.max(10)
+        };
+        if passed < round {
+            return;
+        }
+        // A round that took longer, for want of anything to come, says little.
+        if passed < round.saturating_mul(2) {
+            let fits = self.came.saturating_mul(4);
+            let less = self.room.saturating_sub(self.room / 16);
+            self.room = fits.max(less).clamp(FEWEST, most.max(FEWEST));
+        }
+        self.round = now;
+        self.came = 0;
+    }
 }
 
 /// One segment as it is on the wire.
@@ -96,13 +164,17 @@ struct Read<'a> {
 
 impl Kcp {
     /// Begins a stream whose packets have at most `longest` bytes, which has
-    /// to be more than a header.
-    pub(crate) fn new(conversation: u32, longest: usize) -> Self {
+    /// to be more than a header. Up to `window` segments are on their way in
+    /// each direction, which the other side has to allow.
+    pub(crate) fn new(conversation: u32, longest: usize, window: u32) -> Self {
         Self {
             conversation,
+            window,
             longest,
             waiting: VecDeque::new(),
             on_the_way: VecDeque::new(),
+            next_due: 0,
+            lost: 0,
             next: 0,
             their_room: 32,
             expected: 0,
@@ -113,7 +185,24 @@ impl Kcp {
             tell_window: false,
             round_trip: None,
             wait: FIRST_WAIT,
+            shortest_wait: SHORTEST_WAIT,
+            fitted: None,
         }
+    }
+
+    /// Fits the stream to a way that loses nothing while it lasts, but on which
+    /// much can wait. A segment waits at least `shortest_wait` before it is sent
+    /// again, unless later ones arrive, and the other side is given as much room
+    /// as the way carries.
+    #[cfg_attr(
+        not(any(test, feature = "snowflake")),
+        expect(dead_code, reason = "only a volunteer is such a way")
+    )]
+    pub(crate) fn on_a_sure_way(mut self, shortest_wait: u32) -> Self {
+        self.shortest_wait = shortest_wait;
+        self.wait = shortest_wait;
+        self.fitted = Some(Fitted::new(self.window));
+        self
     }
 
     /// Takes in `data` to send. The caller keeps [`Kcp::waiting`] small.
@@ -127,6 +216,11 @@ impl Kcp {
         for each in &mut self.on_the_way {
             each.due = now;
             each.wait = self.wait;
+        }
+        self.next_due = now;
+        // Another way takes another time.
+        if let Some(fitted) = &mut self.fitted {
+            fitted.quickest = u32::MAX;
         }
     }
 
@@ -159,8 +253,11 @@ impl Kcp {
         // Everything before this number has arrived. A number that was never
         // given out says nothing.
         if since(self.next, segment.before).is_some() {
-            self.on_the_way
-                .retain(|each| since(each.number, segment.before).is_some());
+            while let Some(first) = self.on_the_way.front()
+                && since(first.number, segment.before).is_none()
+            {
+                self.arrived(0);
+            }
         }
         match segment.command {
             PUSH => self.push(segment, now),
@@ -172,15 +269,18 @@ impl Kcp {
 
     fn push(&mut self, segment: &Read<'_>, now: u32) {
         let ahead = since(segment.number, self.expected);
-        if ahead.is_some_and(|ahead| ahead >= WINDOW) {
+        if ahead.is_some_and(|ahead| ahead >= self.window) {
             return;
+        }
+        if let Some(fitted) = &mut self.fitted {
+            fitted.came(now, self.window);
         }
         // One that came before is acknowledged again: the other side has not
         // heard of it.
         if self.acknowledge.is_empty() {
             self.acknowledge_since = now;
         }
-        if self.acknowledge.len() >= as_length(WINDOW) {
+        if self.acknowledge.len() >= as_length(self.window) {
             self.acknowledge.pop_front();
         }
         self.acknowledge.push_back((segment.number, segment.time));
@@ -197,14 +297,24 @@ impl Kcp {
     }
 
     fn acknowledged(&mut self, segment: &Read<'_>, now: u32) {
-        let known = self.on_the_way.iter().any(|each| {
-            // Only of one that was sent is the time in it one of this side.
-            each.number == segment.number && each.sent
-        });
-        self.on_the_way.retain(|each| each.number != segment.number);
-        for each in &mut self.on_the_way {
-            if each.sent && since(segment.number, each.number).is_some() {
-                each.passed = each.passed.saturating_add(1);
+        let place = self
+            .on_the_way
+            .partition_point(|each| since(each.number, segment.number).is_none());
+        let found = self.on_the_way.get(place);
+        let found = found.filter(|each| each.number == segment.number);
+        // Only of one that was sent is the time in it one of this side.
+        let known = found.is_some_and(|each| each.sent);
+        if found.is_some() {
+            self.arrived(place);
+        }
+        if since(self.next, segment.number).is_some_and(|before| before > 0) {
+            for each in self.on_the_way.iter_mut().take(place) {
+                if each.sent {
+                    each.passed = each.passed.saturating_add(1);
+                    if each.passed == PASSED {
+                        self.lost = self.lost.saturating_add(1);
+                    }
+                }
             }
         }
         if let Some(took) = since(now, segment.time)
@@ -212,6 +322,14 @@ impl Kcp {
             && took <= 60_000
         {
             self.learn(took);
+        }
+    }
+
+    /// Forgets the segment at `place`, which has arrived.
+    fn arrived(&mut self, place: usize) {
+        let gone = self.on_the_way.remove(place);
+        if gone.is_some_and(|gone| gone.passed >= PASSED) {
+            self.lost = self.lost.saturating_sub(1);
         }
     }
 
@@ -230,7 +348,10 @@ impl Kcp {
         self.round_trip = Some((average, varies));
         self.wait = average
             .saturating_add(varies.saturating_mul(4).max(100))
-            .clamp(SHORTEST_WAIT, LONGEST_WAIT);
+            .clamp(self.shortest_wait, LONGEST_WAIT);
+        if let Some(fitted) = &mut self.fitted {
+            fitted.quickest = fitted.quickest.min(took);
+        }
     }
 
     /// Returns how long after `now` a packet is to be sent, if one is, and
@@ -239,22 +360,22 @@ impl Kcp {
         if self.tell_window || self.can_begin() {
             return Some(0);
         }
-        let segments = self.on_the_way.iter().map(|each| {
-            if each.passed >= PASSED {
+        let segments = (!self.on_the_way.is_empty()).then(|| {
+            if self.lost > 0 {
                 0
             } else {
-                since(each.due, now).unwrap_or(0)
+                since(self.next_due, now).unwrap_or(0)
             }
         });
         let grouped = (!self.acknowledge.is_empty())
             .then(|| GROUPED.saturating_sub(since(now, self.acknowledge_since).unwrap_or(GROUPED)));
-        segments.chain(grouped).min()
+        segments.into_iter().chain(grouped).min()
     }
 
     /// Returns whether another segment can be made.
     fn can_begin(&self) -> bool {
         // One goes even to a side with no room, whose answer says when it has.
-        let window = self.their_room.clamp(1, WINDOW);
+        let window = self.their_room.clamp(1, self.window.max(1));
         !self.waiting.is_empty() && self.on_the_way.len() < as_length(window)
             // Those acknowledged out of order leave the first one waiting.
             && self
@@ -278,6 +399,8 @@ impl Kcp {
             && let Some((number, time)) = self.acknowledge.pop_front()
         {
             if self.acknowledge.is_empty() || since(number, self.expected).is_some() {
+                let lenience = self.fitted.as_ref().map_or(0, |_| LENIENCE);
+                let time = time.wrapping_sub(lenience);
                 self.write(&mut packet, ACKNOWLEDGE, time, number, &[]);
             }
         }
@@ -286,13 +409,15 @@ impl Kcp {
             let Some(most) = room.checked_sub(HEADER).filter(|most| *most > 0) else {
                 break;
             };
-            let due = self.on_the_way.iter_mut().find(|each| {
-                (each.passed >= PASSED || since(now, each.due).is_some()) && each.data.len() <= most
-            });
-            if let Some(segment) = due {
+            let place = self.find_due(now, most).or_else(|| self.begin(now, most));
+            let Some(place) = place else {
+                break;
+            };
+            if let Some(segment) = self.on_the_way.get_mut(place) {
                 if segment.passed >= PASSED {
                     // Lost alone, so the way is not slower than thought.
                     segment.wait = self.wait;
+                    self.lost = self.lost.saturating_sub(1);
                 } else if segment.sent {
                     segment.wait = segment
                         .wait
@@ -302,32 +427,58 @@ impl Kcp {
                 segment.sent = true;
                 segment.passed = 0;
                 segment.due = now.wrapping_add(segment.wait);
+                self.next_due = sooner(self.next_due, segment.due, now);
                 let (number, data) = (segment.number, segment.data.clone());
                 self.write(&mut packet, PUSH, now, number, &data);
-                continue;
             }
-            // A segment is made as long as fits, but not a sliver of what is
-            // waiting.
-            if !self.can_begin() || most < self.waiting.len().min(HEADER) {
-                break;
-            }
-            let length = self.waiting.len().min(most);
-            self.on_the_way.push_back(Segment {
-                number: self.next,
-                data: self.waiting.drain(..length).collect(),
-                due: now,
-                wait: self.wait,
-                sent: false,
-                passed: 0,
-            });
-            self.next = self.next.wrapping_add(1);
         }
         (!packet.is_empty()).then_some(packet)
     }
 
+    /// Returns the place of the first segment that is due and has at most
+    /// `most` bytes.
+    fn find_due(&mut self, now: u32, most: usize) -> Option<usize> {
+        if self.lost == 0 && since(now, self.next_due).is_none() {
+            return None;
+        }
+        let due = self.on_the_way.iter().position(|each| {
+            (each.passed >= PASSED || since(now, each.due).is_some()) && each.data.len() <= most
+        });
+        if due.is_none() {
+            let segments = self.on_the_way.iter().map(|each| each.due);
+            let next = segments.reduce(|one, other| sooner(one, other, now));
+            self.next_due = next.unwrap_or(now);
+        }
+        due
+    }
+
+    /// Makes the next segment, of at most `most` bytes, if one can be made,
+    /// and returns its place.
+    fn begin(&mut self, now: u32, most: usize) -> Option<usize> {
+        // As long as fits, but not a sliver of what is waiting.
+        if !self.can_begin() || most < self.waiting.len().min(HEADER) {
+            return None;
+        }
+        let length = self.waiting.len().min(most);
+        self.on_the_way.push_back(Segment {
+            number: self.next,
+            data: self.waiting.drain(..length).collect(),
+            due: now,
+            wait: self.wait,
+            sent: false,
+            passed: 0,
+        });
+        self.next = self.next.wrapping_add(1);
+        self.on_the_way.len().checked_sub(1)
+    }
+
     fn write(&self, packet: &mut Vec<u8>, command: u8, time: u32, number: u32, data: &[u8]) {
-        let early = u32::try_from(self.early.len()).unwrap_or(WINDOW);
-        let room = u16::try_from(WINDOW.saturating_sub(early)).unwrap_or(0);
+        let early = u32::try_from(self.early.len()).unwrap_or(self.window);
+        let most = self
+            .fitted
+            .as_ref()
+            .map_or(self.window, |fitted| fitted.room);
+        let room = u16::try_from(most.saturating_sub(early)).unwrap_or(0);
         packet.extend(self.conversation.to_le_bytes());
         packet.extend([command, 0]);
         packet.extend(room.to_le_bytes());
@@ -337,6 +488,12 @@ impl Kcp {
         packet.extend(u32::try_from(data.len()).unwrap_or(0).to_le_bytes());
         packet.extend(data);
     }
+}
+
+/// Returns which of two times comes first after `now`. One that has passed is
+/// due.
+fn sooner(one: u32, other: u32, now: u32) -> u32 {
+    std::cmp::min_by_key(one, other, |at| since(*at, now).unwrap_or(0))
 }
 
 /// Returns a count of segments as a length.
@@ -400,7 +557,7 @@ mod tests {
     /// Returns when all had come, and how many packets it took.
     fn carried(length: usize, lost: u32, start: u32) -> (u32, usize) {
         let mut dice = Dice(u64::from(lost) + 7);
-        let mut sides = [Kcp::new(9, 130), Kcp::new(9, 1_000)];
+        let mut sides = [Kcp::new(9, 130, 64), Kcp::new(9, 1_000, 64)];
         let mut on_the_way: Vec<(u32, usize, Vec<u8>)> = Vec::new();
         let mut came = [Vec::new(), Vec::new()];
         let sent = sample(length);
@@ -452,6 +609,39 @@ mod tests {
         }
     }
 
+    /// The other side is told that a segment took longer than it did, and of as
+    /// much room as the way carries.
+    #[test]
+    fn a_sure_way_is_given_time_and_the_room_it_carries() {
+        let mut sides = [
+            Kcp::new(1, 100, 2048),
+            Kcp::new(1, 100, 2048).on_a_sure_way(1_500),
+        ];
+        let mut on_the_way = VecDeque::new();
+        for now in 0..5_000 {
+            // Two segments go every millisecond, and now and then one back.
+            sides[0].send(&[0; 152]);
+            if now % 100 == 0 {
+                sides[1].send(&[0]);
+            }
+            for (side, sends) in sides.iter_mut().enumerate() {
+                while let Some(packet) = sends.packet(now) {
+                    on_the_way.push_back((now + 50, 1 - side, packet));
+                }
+            }
+            while on_the_way.front().is_some_and(|(at, ..)| *at <= now) {
+                let (_, side, packet) = on_the_way.pop_front().unwrap();
+                sides[side].input(&packet, now);
+            }
+        }
+        let [sends, takes] = sides;
+        let (average, _) = sends.round_trip.unwrap();
+        assert!((LENIENCE..LENIENCE + 200).contains(&average), "{average}");
+        let room = sends.their_room;
+        assert!((FEWEST..1_500).contains(&room), "{room}");
+        assert_eq!(takes.wait, 1_500);
+    }
+
     #[test]
     fn a_time_that_starts_again_changes_nothing() {
         assert_eq!(carried(50_000, 0, 0), carried(50_000, 0, u32::MAX - 500));
@@ -459,7 +649,7 @@ mod tests {
 
     #[test]
     fn numbers_that_start_again_change_nothing() {
-        let (mut one, mut other) = (Kcp::new(1, 100), Kcp::new(1, 100));
+        let (mut one, mut other) = (Kcp::new(1, 100, 64), Kcp::new(1, 100, 64));
         (one.next, other.expected) = (u32::MAX - 5, u32::MAX - 5);
         let sent = sample(2_000);
         one.send(&sent);
@@ -478,7 +668,7 @@ mod tests {
 
     #[test]
     fn acknowledgements_go_together() {
-        let (mut one, mut other) = (Kcp::new(1, 100), Kcp::new(1, 100));
+        let (mut one, mut other) = (Kcp::new(1, 100, 64), Kcp::new(1, 100, 64));
         one.send(&sample(700));
         while let Some(packet) = one.packet(0) {
             other.input(&packet, 0);
@@ -495,18 +685,18 @@ mod tests {
 
     #[test]
     fn a_side_without_room_is_asked_with_one_segment() {
-        let mut one = Kcp::new(1, 100);
+        let mut one = Kcp::new(1, 100, 64);
         one.their_room = 0;
         one.send(&sample(500));
         assert!(one.packet(0).is_some() && one.packet(0).is_none());
         // Until it has some.
         let mut told = Vec::new();
-        Kcp::new(1, 100).write(&mut told, TELL_WINDOW, 0, 0, &[]);
+        Kcp::new(1, 100, 64).write(&mut told, TELL_WINDOW, 0, 0, &[]);
         one.input(&told, 5);
         assert!(one.packet(5).is_some());
         let mut asked = Vec::new();
-        Kcp::new(1, 100).write(&mut asked, ASK_WINDOW, 0, 0, &[]);
-        let mut other = Kcp::new(1, 100);
+        Kcp::new(1, 100, 64).write(&mut asked, ASK_WINDOW, 0, 0, &[]);
+        let mut other = Kcp::new(1, 100, 64);
         other.input(&asked, 5);
         assert_eq!(other.packet(5).unwrap()[4], TELL_WINDOW);
     }
@@ -514,7 +704,7 @@ mod tests {
     /// The bytes kcp-go writes for a segment of data, by its `encode`.
     #[test]
     fn a_segment_has_the_form_of_the_protocol() {
-        let mut one = Kcp::new(0x0403_0201, 100);
+        let mut one = Kcp::new(0x0403_0201, 100, 64);
         one.send(b"hello");
         assert_eq!(
             one.packet(0x0807_0605).unwrap(),
@@ -528,7 +718,7 @@ mod tests {
     #[test]
     fn whatever_comes_is_bounded_and_ends_nothing() {
         let mut dice = Dice(1);
-        let mut one = Kcp::new(1, 100);
+        let mut one = Kcp::new(1, 100, 64);
         one.send(&sample(5_000));
         for now in 0..200_000 {
             let mut packet = Vec::new();

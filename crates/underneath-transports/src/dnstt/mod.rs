@@ -31,7 +31,7 @@ use tokio_rustls::TlsConnector;
 use self::ways::{ANSWERED, Dial, Heard, Way};
 use crate::driven::Carried;
 use crate::kcp::Kcp;
-use crate::smux::Stream;
+use crate::smux::{FIRST_ROOM, Stream};
 use crate::web::{self, Address};
 use crate::{Connect, Server};
 
@@ -53,6 +53,9 @@ const MOST_RESOLVERS: usize = 8;
 /// the tunnel's server has something to say. The server has at most 64 packets
 /// on their way, and puts one in each answer.
 const MOST_QUESTIONS: usize = 96;
+
+/// How many packets may be on their way in each direction, as the server has it.
+const WINDOW: u32 = 64;
 
 /// The longest body of a resolver's answer.
 const MOST: usize = 0x1_0000;
@@ -347,7 +350,11 @@ impl<C: Connect> Tunnel<C> {
         aws_lc_rs::rand::fill(&mut client).map_err(Error::other)?;
         let mut conversation = [0; 4];
         aws_lc_rs::rand::fill(&mut conversation).map_err(Error::other)?;
-        let mut kcp = Kcp::new(u32::from_le_bytes(conversation), bridge.domain.longest);
+        let mut kcp = Kcp::new(
+            u32::from_le_bytes(conversation),
+            bridge.domain.longest,
+            WINDOW,
+        );
         let (handshake, first) = noise::Handshake::begin(&bridge.key)?;
         kcp.send(&with_length(&first)?);
         let now = Instant::now();
@@ -568,7 +575,7 @@ impl<C: Connect> Tunnel<C> {
             self.secrecy = match std::mem::replace(&mut self.secrecy, Secrecy::Failed) {
                 Secrecy::Begun(handshake) => {
                     let (mut send, receive) = handshake.end(message)?;
-                    let (stream, open) = Stream::open();
+                    let (stream, open) = Stream::open(FIRST_ROOM);
                     self.kcp.send(&with_length(&send.seal(&[], &open)?)?);
                     self.shows = now.checked_add(SHOWN).unwrap_or(now);
                     Secrecy::Kept {

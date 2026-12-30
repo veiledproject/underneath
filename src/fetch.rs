@@ -814,7 +814,7 @@ mod tests {
         };
         let answer = format!(
             r#"{{"settings": [{}, {}, {}]}}"#,
-            list("snowflake", 1..3),
+            list("conjure", 1..3),
             list("obfs4", 10..50),
             list("obfs4", 100..102),
         );
