@@ -6,12 +6,10 @@
 //! numbers of Go's `math/rand`, so that a client's traffic has the shape
 //! that the bridge's other clients give it.
 
-use std::hash::Hasher as _;
 use std::io::Result;
 
-use siphasher::sip::SipHasher24;
-
 use super::random;
+use super::siphash::SipHash;
 
 /// The length of a seed.
 pub(super) const SEED: usize = 24;
@@ -24,27 +22,26 @@ const MOST_VALUES: u32 = 100;
 /// obfs4's specification describes the hash of the last block alone. This
 /// is what lyrebird does.
 pub(super) struct Blocks {
-    hasher: SipHasher24,
-    last: [u8; 8],
+    hash: SipHash,
+    last: u64,
 }
 
 impl Blocks {
     pub(super) fn new(seed: &[u8; SEED]) -> Self {
-        let mut key = [0; 16];
-        let mut last = [0; 8];
-        let (first, second) = seed.split_at(16);
-        key.copy_from_slice(first);
-        last.copy_from_slice(second);
+        let (words, _) = seed.as_chunks();
+        let mut words = words.iter().copied().map(u64::from_le_bytes);
+        // A seed is three words long.
+        let mut word = || words.next().unwrap_or_default();
         Self {
-            hasher: SipHasher24::new_with_key(&key),
-            last,
+            hash: SipHash::new([word(), word()]),
+            last: word(),
         }
     }
 
     pub(super) fn next(&mut self) -> [u8; 8] {
-        self.hasher.write(&self.last);
-        self.last = self.hasher.finish().to_le_bytes();
-        self.last
+        self.hash.add(self.last);
+        self.last = self.hash.hash();
+        self.last.to_le_bytes()
     }
 
     /// Returns a number of 31 bits, and the 32 bits after it.

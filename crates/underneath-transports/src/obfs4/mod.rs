@@ -21,6 +21,7 @@ mod handshake;
 mod keys;
 mod random;
 mod shape;
+mod siphash;
 #[cfg(test)]
 #[expect(
     clippy::arithmetic_side_effects,

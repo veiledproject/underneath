@@ -5487,7 +5487,6 @@ dependencies = [
  "rustls",
  "salsa20",
  "sctp-proto",
- "siphasher",
  "subtle",
  "tokio",
  "tokio-rustls",

@@ -24,7 +24,6 @@ obfs4 = [
     "dep:fiat-crypto",
     "dep:poly1305",
     "dep:salsa20",
-    "dep:siphasher",
     "dep:subtle",
     "dep:zeroize",
 ]
@@ -57,9 +56,9 @@ fetch-bridges = ["dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls", "dep:webpki-
 [dependencies]
 tokio = { version = "1.55", default-features = false, features = ["io-util", "time"] }
 # X25519, HMAC-SHA256, HKDF and random bytes come from aws-lc-rs, as the
-# cryptography of Underneath's own code does elsewhere. It has neither the cipher of obfs4's
-# frames nor SipHash, which masks their lengths, and no arithmetic on the
-# points and field of Curve25519, which encoding a public key takes.
+# cryptography of Underneath's own code does elsewhere. It has neither the cipher
+# of obfs4's frames nor arithmetic on the points and field of Curve25519, which
+# encoding a public key takes.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"], optional = true }
 # The hash of dnstt's handshake, which aws-lc-rs has in its longer form alone.
 blake2 = { version = "0.11", default-features = false, optional = true }
@@ -76,7 +75,6 @@ poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"]
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 salsa20 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 sctp-proto = { version = "0.11", optional = true }
-siphasher = { version = "1", default-features = false, optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }

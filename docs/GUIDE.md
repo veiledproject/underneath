@@ -652,8 +652,7 @@ async fn connect(net: &Net) -> std::io::Result<()> {
   starts. The kept state is sealed with the same library as the TLS.
   Tor's own cryptography, such as its ed25519 and curve25519 keys, uses
   Rust crates of its own beside it, and so does what obfs4 needs and
-  aws-lc-rs lacks: XSalsa20, Poly1305, SipHash and arithmetic on
-  Curve25519. dnstt takes BLAKE2s from one. The TLS of webtunnel, meek, dnstt,
+  aws-lc-rs lacks: XSalsa20, Poly1305 and arithmetic on Curve25519. dnstt takes BLAKE2s from one. The TLS of webtunnel, meek, dnstt,
   snowflake and the fetching of bridges, and the DTLS of snowflake, use aws-lc-rs
   whatever provider the application installs, and the web's certificate authorities as Mozilla
   lists them, compiled in from the crate `webpki-roots`.
