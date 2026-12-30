@@ -16,6 +16,8 @@ follows Underneath's pin, as the guide's Building section says.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-30
+
 ### Added
 
 - The dnstt transport is built in, behind the feature `dnstt`, which is on by
