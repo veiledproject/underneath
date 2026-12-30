@@ -71,7 +71,7 @@ Only the latest release receives fixes.
 Underneath's Tor client is Arti, the Tor Project's Tor client, and
 Underneath depends on the crates Arti brings in, and on a few of its own,
 such as the ciphers of obfs4, the TLS of webtunnel, meek, dnstt and snowflake,
-and the DTLS and SCTP of snowflake. A
+and the DTLS of snowflake. A
 vulnerability in one of them is a vulnerability in Underneath.
 
 - `cargo deny` checks every dependency against the RustSec advisory

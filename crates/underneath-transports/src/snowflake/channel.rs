@@ -1,48 +1,39 @@
 //! The data channel to a volunteer: messages over SCTP (RFC 8831) over DTLS,
 //! for packets that ICE finds a way for.
 //!
-//! Nothing here reads a clock or sends. DTLS is `dimpl`'s and SCTP
-//! `sctp-proto`'s. Once either has failed it is not used again.
+//! Nothing here reads a clock or sends. DTLS is `dimpl`'s. Once either layer has
+//! failed it is not used again.
 
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::{Config, Dtls, DtlsCertificate, Output};
-use sctp_proto::{
-    Association, AssociationHandle, ClientConfig, DatagramEvent, Endpoint, EndpointConfig, Event,
-    Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent, TransportConfig,
-};
 
 use super::identity::{Identity, fingerprint};
 use super::order::Order;
+use super::sctp::{self, Sctp};
 
 /// The longest packet that is sent, which every way carries whole.
 const PACKET: usize = 1200;
 
 /// The most that DTLS and SCTP add to a message in one packet: a header, the
-/// number of the record and a tag, and a header and one of the chunk.
-const AROUND: usize = 13 + 8 + 16 + 1 + 12 + 16;
+/// number of the record and a tag, and what is SCTP's.
+const AROUND: usize = 13 + 8 + 16 + 1 + sctp::AROUND;
 
 /// The longest message that goes in one packet.
 pub(super) const MESSAGE: usize = (PACKET - AROUND) & !3;
 
-/// How much of what came may wait for a message to be whole, and the longest
-/// message.
-const MOST_RECEIVED: u32 = 0x10_0000;
-const LONGEST: u32 = 0x4_0000;
+/// The kinds of message: the request for a channel and its answer, and bytes.
+const REQUEST: u32 = 50;
+const BYTES: u32 = 53;
 
 /// How many packets may wait for the socket. More are lost, as on the way.
 const MOST_PACKETS: usize = 1024;
 
 /// How long DTLS waits for an answer the first time.
 const FIRST_WAIT: Duration = Duration::from_millis(400);
-
-/// SCTP's addresses are those of ICE, so it is given one that means nothing.
-const NOWHERE: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 5000);
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -58,8 +49,7 @@ pub(super) struct Channel {
     is_secret: bool,
     /// Whether the client opens the connection.
     opens: bool,
-    endpoint: Endpoint,
-    association: Option<(AssociationHandle, Association)>,
+    association: Option<Sctp>,
     label: String,
     is_open: bool,
     failed: bool,
@@ -96,10 +86,6 @@ impl Channel {
         };
         let mut dtls = Dtls::new_auto(Arc::new(config), certificate, now);
         dtls.set_active(opens);
-        let mut endpoint = EndpointConfig::default();
-        endpoint.max_payload_size(u32::try_from(MESSAGE).unwrap_or(1100));
-        let mut server = ServerConfig::default();
-        server.transport = Arc::new(transport());
         Ok(Self {
             dtls,
             order: Order::default(),
@@ -107,7 +93,6 @@ impl Channel {
             shown: false,
             is_secret: false,
             opens,
-            endpoint: Endpoint::new(Arc::new(endpoint), Some(Arc::new(server))),
             association: None,
             label,
             is_open: false,
@@ -169,8 +154,8 @@ impl Channel {
         if self.dtls.handle_timeout(now).is_err() {
             return Err(self.ends());
         }
-        if let Some((_, association)) = &mut self.association {
-            association.handle_timeout(now);
+        if let Some(association) = &mut self.association {
+            association.tick(now);
         }
         self.turn(now)?;
         self.take_ready(now)
@@ -183,26 +168,16 @@ impl Channel {
     /// Fails if the channel has ended.
     pub(super) fn send(&mut self, message: &[u8], now: Instant) -> Result<()> {
         self.alive()?;
-        let stream = self.stream();
-        let Some((_, association)) = &mut self.association else {
+        let Some(association) = &mut self.association else {
             return Err(ErrorKind::NotConnected.into());
         };
-        let written = association.stream(stream).and_then(|mut stream| {
-            stream.write_with_ppi(message, PayloadProtocolIdentifier::Binary)
-        });
-        if written.is_err() {
-            return Err(self.ends());
-        }
+        association.send(BYTES, message)?;
         self.turn(now)
     }
 
     /// Returns how much was sent and has not arrived.
-    pub(super) fn on_the_way(&mut self) -> usize {
-        let stream = self.stream();
-        self.association
-            .as_mut()
-            .and_then(|(_, association)| association.stream(stream).ok()?.buffered_amount().ok())
-            .unwrap_or(0)
+    pub(super) fn on_the_way(&self) -> usize {
+        self.association.as_ref().map_or(0, Sctp::not_arrived)
     }
 
     /// Returns what has come since the last call. Where one message ends and
@@ -218,8 +193,7 @@ impl Channel {
 
     /// When [`Channel::tick`] is to be called at the latest.
     pub(super) fn due(&self) -> Option<Instant> {
-        let association = self.association.as_ref();
-        let other = association.and_then(|(_, association)| association.poll_timeout());
+        let other = self.association.as_ref().and_then(Sctp::due);
         [self.due, other, self.order.due()]
             .into_iter()
             .flatten()
@@ -299,32 +273,22 @@ impl Channel {
                         return Err(self.ends());
                     }
                     self.is_secret = true;
-                    if self.opens {
-                        let mut config = ClientConfig::default();
-                        config.transport = Arc::new(transport());
-                        self.association = self.endpoint.connect(now, config, NOWHERE).ok();
-                    }
+                    // Both sides ask, so that neither waits for the other.
+                    let longest = MESSAGE.saturating_add(sctp::AROUND);
+                    let mut association = Sctp::new(self.stream(), longest)?;
+                    association.open();
+                    self.association = Some(association);
                     moved = true;
                 }
                 Output::ApplicationData(data) => {
                     if !self.shown {
                         return Err(self.ends());
                     }
-                    let data = bytes::Bytes::copy_from_slice(data);
                     moved = true;
-                    match self.endpoint.handle(now, NOWHERE, None, None, data) {
-                        Some((handle, DatagramEvent::NewAssociation(new))) => {
-                            // There is one, whatever else is asked for.
-                            self.association.get_or_insert((handle, new));
-                        }
-                        Some((handle, DatagramEvent::AssociationEvent(event))) => {
-                            if let Some((known, association)) = &mut self.association
-                                && *known == handle
-                            {
-                                association.handle_event(event);
-                            }
-                        }
-                        None => {}
+                    if let Some(association) = &mut self.association
+                        && association.input(data, now).is_err()
+                    {
+                        return Err(self.ends());
                     }
                 }
                 _ => {}
@@ -334,63 +298,28 @@ impl Channel {
 
     /// Takes what has happened to the association.
     fn happened(&mut self) -> Result<bool> {
-        let stream = self.stream();
-        let Some((handle, association)) = &mut self.association else {
+        let Some(association) = &mut self.association else {
             return Ok(false);
         };
-        while let Some(event) = association.poll_endpoint_event() {
-            if let Some(event) = self.endpoint.handle_event(*handle, event) {
-                association.handle_event(event);
-            }
-        }
         let mut moved = false;
-        while let Some(event) = association.poll() {
+        #[cfg(test)]
+        let opens = !self.listens;
+        #[cfg(not(test))]
+        let opens = true;
+        if opens && !self.is_open && association.is_open() {
+            association.send(REQUEST, &open(&self.label))?;
+            // What is sent now follows the request to open it.
+            self.is_open = true;
             moved = true;
-            match event {
-                #[cfg(test)]
-                Event::Connected if self.listens => {}
-                #[cfg(test)]
-                Event::Stream(StreamEvent::Opened { .. }) if self.listens => {
-                    self.is_open = association.accept_stream().is_some();
-                }
-                Event::Connected => {
-                    let opened = association
-                        .open_stream(stream, PayloadProtocolIdentifier::Binary)
-                        .and_then(|mut stream| {
-                            stream
-                                .write_with_ppi(&open(&self.label), PayloadProtocolIdentifier::Dcep)
-                        });
-                    if opened.is_err() {
-                        return Err(self.ends());
-                    }
-                    // What is sent now follows the request to open it.
-                    self.is_open = true;
-                }
-                Event::HandshakeFailed { .. } | Event::AssociationLost { .. } => {
-                    return Err(self.ends());
-                }
-                Event::Stream(StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. })
-                    if id == stream =>
-                {
-                    return Err(self.ends());
-                }
-                _ => {}
-            }
         }
-        if let Ok(mut stream) = association.stream(stream) {
-            loop {
-                match stream.read_sctp() {
-                    Ok(Some(mut message)) => {
-                        moved = true;
-                        if message.ppi != PayloadProtocolIdentifier::Dcep
-                            && let Some(whole) = message.next(message.len())
-                        {
-                            self.received.extend(&whole.bytes);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => return Err(self.ends()),
-                }
+        while let Some((kind, message)) = association.received() {
+            moved = true;
+            if kind != REQUEST {
+                self.received.extend(message);
+            }
+            #[cfg(test)]
+            {
+                self.is_open |= kind == REQUEST;
             }
         }
         Ok(moved)
@@ -403,36 +332,20 @@ impl Channel {
         }
         let mut moved = false;
         loop {
-            let next = self.endpoint.poll_transmit().or_else(|| {
-                let (_, association) = self.association.as_mut()?;
-                association.poll_transmit(now)
-            });
-            let Some(next) = next else {
+            let Some(association) = &mut self.association else {
+                return Ok(moved);
+            };
+            let Some(packet) = association.packet(now) else {
                 return Ok(moved);
             };
             moved = true;
-            if let Payload::RawEncode(packets) = next.payload {
-                for packet in packets {
-                    if self.dtls.send_application_data(&packet).is_err() {
-                        return Err(self.ends());
-                    }
-                    // It keeps few.
-                    self.decrypted(now)?;
-                }
+            if self.dtls.send_application_data(&packet).is_err() {
+                return Err(self.ends());
             }
+            // It keeps few.
+            self.decrypted(now)?;
         }
     }
-}
-
-fn transport() -> TransportConfig {
-    TransportConfig::default()
-        .with_max_init_retransmits(None)
-        .with_max_data_retransmits(None)
-        .with_max_receive_buffer_size(MOST_RECEIVED)
-        .with_max_receive_message_size(LONGEST)
-        .with_rto_initial_ms(1_000)
-        .with_rto_min_ms(300)
-        .with_rto_max_ms(5_000)
 }
 
 /// Returns the request to open a channel called `label` (RFC 8832), which is

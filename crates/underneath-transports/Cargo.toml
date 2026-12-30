@@ -43,10 +43,8 @@ dnstt = [
 # The snowflake transport.
 snowflake = [
     "dep:aws-lc-rs",
-    "dep:bytes",
     "dep:dimpl",
     "dep:rustls",
-    "dep:sctp-proto",
     "dep:tokio-rustls",
     "dep:webpki-roots",
 ]
@@ -64,8 +62,8 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 blake2 = { version = "0.11", default-features = false, optional = true }
 bytes = { version = "1", optional = true }
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"], optional = true }
-# The DTLS and SCTP of snowflake's data channels, which are state machines that
-# open no socket and have no unsafe code.
+# The DTLS of snowflake's data channels, a state machine that opens no socket and
+# has no unsafe code.
 dimpl = { version = "0.10", default-features = false, features = ["aws-lc-rs"], optional = true }
 fiat-crypto = { version = "0.3", default-features = false, optional = true }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
@@ -74,7 +72,6 @@ poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"]
 # web, compiled in because the crate reads no file.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 salsa20 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
-sctp-proto = { version = "0.11", optional = true }
 subtle = { version = "2.6", default-features = false, optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
@@ -86,6 +83,9 @@ h2 = "0.4"
 http = "1"
 # The certificates of the tests' web server.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+# SCTP for the tests, from another hand than the transport's, and what it takes.
+bytes = "1"
+sctp-proto = "0.11"
 tokio = { version = "1.55", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
 
 [lints.rust]

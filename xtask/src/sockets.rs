@@ -460,9 +460,9 @@ const CALLING: &[Calling] = &[
         why: "the same, for the service that finds a volunteer of snowflake",
     },
     Calling {
-        file: "crates/underneath-transports/src/snowflake/channel.rs",
+        file: "crates/underneath-transports/src/snowflake/sctp/tests.rs",
         calls: &[(".connect", 1)],
-        why: "sctp-proto's `Endpoint::connect`, which reaches nothing: the packets it makes are given to the caller",
+        why: "sctp-proto's `Endpoint::connect`, which reaches nothing: the packets it makes are given to the test",
     },
     Calling {
         file: "crates/underneath-transports/src/snowflake/sockets.rs",

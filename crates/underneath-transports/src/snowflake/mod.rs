@@ -41,11 +41,13 @@ use crate::{Connect, Server, web};
 mod amp;
 mod broker;
 mod channel;
+mod crc32c;
 mod frames;
 mod ice;
 mod identity;
 mod json;
 mod order;
+mod sctp;
 mod sdp;
 mod seen;
 mod sockets;
@@ -686,7 +688,7 @@ impl<C: Connect> Tunnel<C> {
             if let Ok(came) = polled {
                 moved |= came;
             } else {
-                self.active = None;
+                self.give_up(cx);
                 moved = true;
             }
         }
@@ -698,6 +700,14 @@ impl<C: Connect> Tunnel<C> {
             moved = true;
         }
         Ok(moved)
+    }
+
+    /// Leaves the volunteer in use. It is told, or it would go on taking what
+    /// the bridge has for the client.
+    fn give_up(&mut self, cx: &mut Context<'_>) {
+        if let Some(mut volunteer) = self.active.take() {
+            volunteer.close(cx);
+        }
     }
 
     /// Passes on what came to `far`, and takes in what `far` has.
@@ -769,7 +779,7 @@ impl<C: Connect> Tunnel<C> {
             let mut message = Vec::with_capacity(packet.len().saturating_add(3));
             frames::add(&packet, &mut message);
             if active.send(&message, now).is_err() {
-                self.active = None;
+                self.give_up(cx);
                 return true;
             }
             moved = true;

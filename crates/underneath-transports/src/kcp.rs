@@ -230,6 +230,7 @@ impl Kcp {
     }
 
     /// Returns the time to the other side and back, if it is known.
+    #[cfg(feature = "dnstt")]
     pub(crate) fn round_trip(&self) -> Option<u32> {
         self.round_trip.map(|(average, _)| average)
     }
