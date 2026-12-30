@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustls::version::TLS13;
-use tokio::io::{AsyncBufReadExt as _, duplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
 use super::*;
 use crate::site::Site;
@@ -16,14 +16,17 @@ struct Manner {
     answers: usize,
     /// Whether it says so with its last answer.
     says: bool,
-    /// The first requests of all, which it answers with an error.
+    /// How many requests of all it answers with an error, and how many it
+    /// takes before them.
     errors: usize,
+    before: usize,
 }
 
 const PLAIN: Manner = Manner {
     answers: usize::MAX,
     says: false,
     errors: 0,
+    before: 0,
 };
 
 /// A server that sends back what each session sends, and what it saw.
@@ -68,7 +71,7 @@ async fn answer(site: Arc<Site>, stream: DuplexStream, manner: Manner, seen: Arc
             requests.push((head, length));
             requests.len()
         };
-        let answer = if count <= manner.errors {
+        let answer = if (1..=manner.errors).contains(&count.saturating_sub(manner.before)) {
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".to_vec()
         } else {
             let last = manner.says && answered == manner.answers;
@@ -174,12 +177,12 @@ async fn the_server_is_asked_less_and_less_often_while_nothing_comes() {
     let mut byte = [0];
     let quiet = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut byte)).await;
     assert!(quiet.is_err());
-    // Ten waits up to five seconds, which take thirteen in all, and then one
-    // for each five seconds.
+    // Some twenty waits up to five seconds, which take twenty in all, and then
+    // one for each five seconds.
     let asked = seen.requests().len();
-    assert!((18..=23).contains(&asked), "{asked} requests in a minute");
+    assert!((24..=32).contains(&asked), "{asked} requests in a minute");
     // Something to send goes at once.
-    let began = tokio::time::Instant::now();
+    let began = Instant::now();
     stream.write_all(b"x").await.unwrap();
     stream.read_exact(&mut byte).await.unwrap();
     assert_eq!(byte, *b"x");
@@ -194,6 +197,70 @@ async fn a_provider_that_errs_is_asked_again_and_not_forever() {
     let (stream, seen) = connected(Manner { errors: 9, ..PLAIN }).await;
     assert_eq!(stream.err().unwrap().kind(), ErrorKind::InvalidData);
     assert_eq!(seen.requests().len(), TRIES);
+}
+
+/// What comes after a body that did not arrive must not be taken for it.
+#[tokio::test(start_paused = true)]
+async fn an_error_among_requests_under_way_loses_nothing_unseen() {
+    // The one that carries something fails, and is made again.
+    let all = Manner {
+        errors: 2,
+        before: 1,
+        ..PLAIN
+    };
+    let (stream, _) = connected(all).await;
+    echoed(stream.unwrap(), 10).await.unwrap();
+    // One fails, and those after it arrive.
+    let one = Manner {
+        errors: 1,
+        before: 3,
+        ..PLAIN
+    };
+    let (stream, _) = connected(one).await;
+    let error = echoed(stream.unwrap(), 20 * MOST).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+}
+
+/// A server that answers only once several requests have come shows that the
+/// client does not wait for each answer.
+#[tokio::test(start_paused = true)]
+async fn requests_are_made_while_others_wait_for_their_answers() {
+    let site = Arc::new(Site::new("front.example", 2020..2120));
+    let roots = site.roots.clone();
+    let connect: Connect<DuplexStream> = Box::new(move || {
+        let (near, far) = duplex(4096);
+        let site = Arc::clone(&site);
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(site.accept(far, &TLS13).await.unwrap());
+            let mut asked = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if line != "\r\n" {
+                    continue;
+                }
+                asked += 1;
+                // The first alone, and then four at a time.
+                if asked == 1 {
+                    let empty = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    stream.write_all(empty).await.unwrap();
+                } else if asked == 5 {
+                    let four = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx".repeat(4);
+                    stream.write_all(&four).await.unwrap();
+                }
+                stream.flush().await.unwrap();
+            }
+        });
+        Box::pin(async { Ok(near) })
+    });
+    let mut stream = shake_hands_trusting(bridge(&LINE), roots, connect)
+        .await
+        .unwrap();
+    let mut four = [0; 4];
+    stream.read_exact(&mut four).await.unwrap();
+    assert_eq!(&four, b"xxxx");
 }
 
 #[tokio::test]

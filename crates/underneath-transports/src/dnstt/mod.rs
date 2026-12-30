@@ -64,6 +64,16 @@ const MOST: usize = 0x1_0000;
 /// kept with the server than were.
 const ENOUGH: u32 = 8;
 
+/// How many questions without a packet follow the last of what is sent, spread
+/// over the time there and back. The server keeps one question at a time, and
+/// spends it on saying that a packet has come, before it has the reply. Without
+/// these, the reply would wait for a question that is asked only once that
+/// answer is here.
+const SPARE: usize = 4;
+
+/// The time between two of them before the time there and back is known.
+const SPREAD: Duration = Duration::from_millis(50);
+
 /// For how long after anything came or went one question is always with the
 /// server, so that what it has to say comes at once.
 const ATTENDED: Duration = Duration::from_secs(10);
@@ -334,6 +344,9 @@ struct Tunnel<C: Connect> {
     /// row brought a packet.
     due: usize,
     brought: u32,
+    /// How many more are to follow what was sent last.
+    spare: usize,
+    spare_next: Instant,
     /// When data last came or went, when the next question without one is
     /// due if nothing else is asked, and how long the wait after it is.
     active: Instant,
@@ -390,6 +403,8 @@ impl<C: Connect> Tunnel<C> {
             heard: now,
             spared: None,
             due: 0,
+            spare: 0,
+            spare_next: now,
             brought: 0,
             active: now,
             next: now.checked_add(FIRST_WAIT).unwrap_or(now),
@@ -714,7 +729,11 @@ impl<C: Connect> Tunnel<C> {
 
     /// Returns whether another question may be asked now.
     fn may_ask(&self, now: Instant) -> bool {
-        let most = if self.proven { MOST_QUESTIONS } else { 1 };
+        let most = if self.proven {
+            MOST_QUESTIONS
+        } else {
+            1 + SPARE
+        };
         self.way.asked() < most && self.waits_until(now).is_none()
     }
 
@@ -722,7 +741,16 @@ impl<C: Connect> Tunnel<C> {
     fn ask(&mut self, now: Instant) -> Result<bool> {
         let mut asked = false;
         while self.may_ask(now) {
-            let packet = match self.kcp.packet(self.clock(now)) {
+            let waiting = self.kcp.waiting();
+            let packet = self.kcp.packet(self.clock(now));
+            if waiting > 0 && self.kcp.waiting() == 0 && now.duration_since(self.active) < ATTENDED
+            {
+                // The last of what there is to send goes with it. What only
+                // shows that the client is there has no reply.
+                self.spare = SPARE;
+                self.spare_next = self.spare_after(now);
+            }
+            let packet = match packet {
                 // It is a question as well, in place of one without.
                 Some(packet) => {
                     self.due = self.due.saturating_sub(1);
@@ -732,6 +760,11 @@ impl<C: Connect> Tunnel<C> {
                 None if self.due > 0 => {
                     self.due = self.due.saturating_sub(1);
                     self.wait = FIRST_WAIT;
+                    Vec::new()
+                }
+                None if self.spare > 0 && self.spare_next <= now => {
+                    self.spare = self.spare.saturating_sub(1);
+                    self.spare_next = self.spare_after(now);
                     Vec::new()
                 }
                 None if self.next <= now => {
@@ -752,6 +785,17 @@ impl<C: Connect> Tunnel<C> {
         Ok(asked)
     }
 
+    /// When the question after one asked now is to follow what was sent.
+    fn spare_after(&self, now: Instant) -> Instant {
+        let spread = self.kcp.round_trip().map_or(SPREAD, |took| {
+            let parts = u32::try_from(SPARE).unwrap_or(1);
+            Duration::from_millis(took.into())
+                .checked_div(parts)
+                .unwrap_or(SPREAD)
+        });
+        now.checked_add(spread).unwrap_or(now)
+    }
+
     /// When there is something to do though nothing comes.
     fn wakes(&self, now: Instant) -> Instant {
         let mut wakes = self.ends().min(self.shows);
@@ -762,6 +806,9 @@ impl<C: Connect> Tunnel<C> {
         }
         if self.may_ask(now) {
             wakes = wakes.min(self.next);
+            if self.spare > 0 {
+                wakes = wakes.min(self.spare_next);
+            }
             let due = self.kcp.due(self.clock(now));
             if let Some(due) =
                 due.and_then(|due| now.checked_add(Duration::from_millis(due.into())))

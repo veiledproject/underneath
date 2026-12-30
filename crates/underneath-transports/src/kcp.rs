@@ -229,6 +229,11 @@ impl Kcp {
         self.waiting.len()
     }
 
+    /// Returns the time to the other side and back, if it is known.
+    pub(crate) fn round_trip(&self) -> Option<u32> {
+        self.round_trip.map(|(average, _)| average)
+    }
+
     /// Returns whether everything given to send has arrived.
     pub(crate) fn is_done(&self) -> bool {
         self.waiting.is_empty() && self.on_the_way.is_empty()

@@ -14,7 +14,7 @@ use std::time::Duration;
 use aws_lc_rs::digest;
 use bytes::{Buf as _, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 mod frame;
 mod handshake;
@@ -140,6 +140,9 @@ const BURST: usize = 32 * 1024;
 /// The longest pause after a write, in steps of 100 microseconds.
 const LONGEST_PAUSE: u16 = 100;
 
+/// How late a write may come after a pause and still follow the one before it.
+const LATE: Duration = Duration::from_millis(3);
+
 /// A connection to a bridge, after the handshake.
 pub(super) struct Shaped<S> {
     stream: S,
@@ -163,6 +166,8 @@ pub(super) struct Shaped<S> {
     seeded: bool,
     /// The pause after a write.
     pause: Option<Pin<Box<Sleep>>>,
+    /// When the last pause was to end.
+    rested: Option<Instant>,
     /// Who waits for the frames to be written.
     waiting: Arc<Waiting>,
 }
@@ -224,6 +229,7 @@ impl<S> Shaped<S> {
             pauses: Distribution::random(LONGEST_PAUSE)?,
             seeded: false,
             pause: None,
+            rested: None,
             waiting: Arc::default(),
         })
     }
@@ -348,7 +354,17 @@ impl<S: AsyncWrite + Unpin> Shaped<S> {
             if self.writing == 0 && self.pace != Pace::AtOnce {
                 let steps = self.pauses.pick()?;
                 let pause = Duration::from_micros(u64::from(steps).saturating_mul(100));
-                self.pause = Some(Box::pin(tokio::time::sleep(pause)));
+                // A timer wakes up to a millisecond late. While one write
+                // follows another, that comes off the next pause, or each would
+                // be longer than the bridge's distribution has it.
+                let now = Instant::now();
+                let begins = self
+                    .rested
+                    .filter(|rested| now.saturating_duration_since(*rested) < LATE)
+                    .unwrap_or(now);
+                let ends = begins.checked_add(pause).unwrap_or(now);
+                self.rested = Some(ends);
+                self.pause = (ends > now).then(|| Box::pin(tokio::time::sleep_until(ends)));
             }
         }
     }

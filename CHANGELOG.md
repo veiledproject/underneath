@@ -38,6 +38,18 @@ follows Underneath's pin, as the guide's Building section says.
   connections. It is given a `bridge::RelayUdpSocket`. An application that keeps
   Tor's connections to one network interface needs both.
 
+### Changed
+
+- meek keeps several requests under way at once on its connection, up to 32 while
+  there is something to carry, where it made one at a time. On a connection with
+  a round trip of 40 ms it downloads more than ten times as fast and uploads
+  about five times as fast, and answers come back sooner. A bridge's own limits
+  still hold.
+- webtunnel and meek take in more at a time, and use less processor time for
+  each byte.
+- The pauses of an obfs4 bridge with `iat-mode` 1 or 2 are no longer made longer
+  by timers that wake up late, so uploads are about a quarter faster.
+
 ## [0.2.9] - 2026-12-29
 
 ### Fixed

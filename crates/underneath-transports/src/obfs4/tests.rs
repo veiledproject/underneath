@@ -118,6 +118,25 @@ async fn data_crosses_whole_at_every_pace() {
     }
 }
 
+/// The pauses take as long as they were picked to be, though a timer counts in
+/// whole milliseconds.
+#[tokio::test(start_paused = true)]
+async fn late_timers_do_not_add_to_the_pauses() {
+    let (mut client, _bridge) = connected(Pace::Paused, 1 << 20).await;
+    // 0.4 ms each: a distribution whose one value is 4.
+    client.pauses = (0..=255)
+        .map(|seed| Distribution::new(&[seed; 24], 5))
+        .find(|pauses| (0..100).all(|_| pauses.pick().unwrap() == 4))
+        .unwrap();
+    let began = Instant::now();
+    for _ in 0..200 {
+        client.write_all(&[7]).await.unwrap();
+        client.flush().await.unwrap();
+    }
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(100), "{took:?}");
+}
+
 /// Several buffers written at once go out as one, as far as one write
 /// holds, with one padding after them.
 #[tokio::test]

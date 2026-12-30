@@ -12,6 +12,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
+#[cfg(any(feature = "webtunnel", feature = "meek"))]
+use tokio::io::{AsyncRead, BufReader};
 
 /// An `https` address: the host, without the brackets of an IPv6 address,
 /// the port and the path.
@@ -81,6 +83,14 @@ pub(crate) fn host_header(name: &ServerName<'_>, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+/// Returns `stream`, a connection that TLS is to read from, with reads as long
+/// as several of its records. TLS asks for 4 KiB at a time, and each would be a
+/// call to the system.
+#[cfg(any(feature = "webtunnel", feature = "meek"))]
+pub(crate) fn buffered<S: AsyncRead>(stream: S) -> BufReader<S> {
+    BufReader::with_capacity(64 * 1024, stream)
 }
 
 /// Returns the web's authorities.

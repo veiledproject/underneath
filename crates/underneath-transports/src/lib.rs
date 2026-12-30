@@ -303,7 +303,7 @@ impl Client {
     ///
     /// What takes a while to compute is computed before it connects, so that
     /// the pause does not show on the connection. meek connects again when the
-    /// server closes a connection between two requests. dnstt has several
+    /// server closes a connection, and makes the requests again that had no answer. dnstt has several
     /// connections at once, all to one resolver, the first alone until it has
     /// worked. snowflake connects to its broker for each volunteer it asks for,
     /// and exchanges datagrams with STUN servers and volunteers. Every other

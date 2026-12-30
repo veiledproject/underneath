@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::web::{Address, configuration, escaped, failed, roots, unanswered};
+use crate::web::{Address, buffered, configuration, escaped, failed, roots, unanswered};
 
 #[cfg(test)]
 #[expect(
@@ -101,7 +101,7 @@ impl Bridge {
 /// Makes the handshakes with `bridge` over `stream`: TLS, whose
 /// certificates the web's authorities vouch for unless the line pins them,
 /// and the request to switch.
-pub(super) async fn shake_hands<S>(bridge: Bridge, stream: S) -> Result<TlsStream<S>>
+pub(super) async fn shake_hands<S>(bridge: Bridge, stream: S) -> Result<TlsStream<BufReader<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -112,13 +112,13 @@ async fn shake_hands_trusting<S>(
     bridge: Bridge,
     roots: RootCertStore,
     stream: S,
-) -> Result<TlsStream<S>>
+) -> Result<TlsStream<BufReader<S>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let connector = TlsConnector::from(Arc::new(configuration(bridge.pinned, roots)?));
     let mut stream = connector
-        .connect(bridge.name, stream)
+        .connect(bridge.name, buffered(stream))
         .await
         .map_err(failed)?;
 

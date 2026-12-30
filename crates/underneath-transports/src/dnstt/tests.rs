@@ -36,6 +36,8 @@ struct Manner {
     then: Then,
     /// After how many answers it closes a connection of HTTP/1.1.
     closes: Option<usize>,
+    /// One datagram in this many is lost.
+    drops: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,6 +60,8 @@ struct Server {
     connected: AtomicUsize,
     /// How many questions the server has had.
     turn: AtomicUsize,
+    /// How many milliseconds it takes to have a reply to data.
+    thinks: u32,
 }
 
 struct Peer {
@@ -66,6 +70,8 @@ struct Peer {
     message: Vec<u8>,
     plain: Vec<u8>,
     came: u32,
+    /// Replies, and when each is there.
+    replies: VecDeque<(u32, Vec<u8>)>,
 }
 
 impl Server {
@@ -77,6 +83,7 @@ impl Server {
             asked: Default::default(),
             connected: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
+            thinks: 0,
         }
     }
 
@@ -89,6 +96,10 @@ impl Server {
     fn answered(&self, client: [u8; 8], packet: Option<&[u8]>) -> Vec<Vec<u8>> {
         let now = u32::try_from(self.began.elapsed().as_millis()).unwrap();
         let mut clients = self.clients.lock().unwrap();
+        if packet.is_none() && !clients.contains_key(&client) {
+            // It came before the first packet did.
+            return Vec::new();
+        }
         let first = || {
             let conversation = packet.unwrap().first_chunk().unwrap();
             Peer {
@@ -97,19 +108,25 @@ impl Server {
                 message: Vec::new(),
                 plain: Vec::new(),
                 came: 0,
+                replies: VecDeque::new(),
             }
         };
         let peer = clients.entry(client).or_insert_with(first);
         if let Some(packet) = packet {
             peer.kcp.input(packet, now);
         }
-        peer.go_on(&self.key);
+        peer.go_on(&self.key, now + self.thinks);
+        while peer.replies.front().is_some_and(|(at, _)| *at <= now) {
+            let (_, frame) = peer.replies.pop_front().unwrap();
+            let sealed = peer.ciphers.as_mut().unwrap().0.seal(&[], &frame).unwrap();
+            peer.kcp.send(&with_length(&sealed).unwrap());
+        }
         peer.kcp.packet(now).into_iter().collect()
     }
 }
 
 impl Peer {
-    fn go_on(&mut self, key: &PrivateKey) {
+    fn go_on(&mut self, key: &PrivateKey, replies_at: u32) {
         self.message.extend(self.kcp.received());
         while let Some((length, rest)) = self.message.split_first_chunk() {
             let length = usize::from(u16::from_be_bytes(*length));
@@ -149,10 +166,8 @@ impl Peer {
                 update.extend(262_144_u32.to_le_bytes());
                 back.push(update);
             }
-            for frame in back {
-                let sealed = self.ciphers.as_mut().unwrap().0.seal(&[], &frame).unwrap();
-                self.kcp.send(&with_length(&sealed).unwrap());
-            }
+            self.replies
+                .extend(back.into_iter().map(|frame| (replies_at, frame)));
         }
     }
 }
@@ -403,7 +418,7 @@ impl Connect for Vec<Arc<Resolves>> {
                 count += 1;
                 // One that nobody asked for changes nothing.
                 let _ = answers.send(vec![0x84; 60]);
-                if count % 50 == 0 {
+                if count % resolver.manner.drops.unwrap_or(50) == 0 {
                     continue;
                 }
                 let (resolver, answers) = (Arc::clone(&resolver), answers.clone());
@@ -507,6 +522,7 @@ const GOOD: Manner = Manner {
     good_for: None,
     then: Then::Refuses,
     closes: None,
+    drops: None,
 };
 
 const EVERY: [Speaks; 4] = [Speaks::Http2, Speaks::Http1, Speaks::Tls, Speaks::Udp];
@@ -549,6 +565,45 @@ async fn a_resolver_that_loses_questions_and_closes_connections_is_enough() {
         };
         let stream = reached(&server, server.public(), &[manner]).await.unwrap();
         echoed(stream, 50_000).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_questions_do_not_take_the_place_of_others() {
+    let server = Arc::new(Server::new());
+    let manner = Manner {
+        speaks: Speaks::Udp,
+        drops: Some(12),
+        ..GOOD
+    };
+    let stream = reached(&server, server.public(), &[manner]).await.unwrap();
+    let began = Instant::now();
+    echoed(stream, 600_000).await.unwrap();
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_finds_a_question_waiting_for_it() {
+    for speaks in EVERY {
+        // The server says that the data came before it has the reply.
+        let server = Arc::new(Server {
+            thinks: 15,
+            ..Server::new()
+        });
+        let manner = Manner { speaks, ..GOOD };
+        let stream = reached(&server, server.public(), &[manner]).await.unwrap();
+        let mut stream = echoed(stream, 5_000).await.unwrap();
+        let mut took = Vec::new();
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let began = Instant::now();
+            stream = echoed(stream, 50).await.unwrap();
+            took.push(began.elapsed());
+        }
+        took.sort();
+        // A round trip takes 20 ms.
+        assert!(took[4] < Duration::from_millis(45), "{speaks:?}: {took:?}");
     }
 }
 

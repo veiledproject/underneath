@@ -31,6 +31,13 @@ const CONNECTIONS: usize = 4;
 /// How long a question is waited for. The server answers within a second.
 pub(super) const ANSWERED: Duration = Duration::from_secs(5);
 
+/// How many later questions have their answers before one without is taken for
+/// lost, and makes room for another.
+const PASSED: u32 = 3;
+
+/// How many questions of one connection are remembered at most.
+const MOST_KEPT: usize = 512;
+
 /// How long a connection may take to be made.
 const CONNECTED: Duration = Duration::from_secs(10);
 
@@ -62,6 +69,37 @@ type Connecting<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 struct Asked {
     question: Vec<u8>,
     since: Instant,
+    /// How many questions asked later have had their answer.
+    passed: u32,
+}
+
+impl Asked {
+    /// Returns whether its answer is still likely to come. The server answers
+    /// in order, so one that was passed was lost, or its answer was.
+    const fn is_expected(&self) -> bool {
+        self.passed < PASSED
+    }
+}
+
+fn expected(asked: &[Asked]) -> usize {
+    asked.iter().filter(|each| each.is_expected()).count()
+}
+
+/// Removes the question at `place`, which has its answer, from `asked`, which
+/// is in the order they were asked in.
+fn take(asked: &mut Vec<Asked>, place: usize) {
+    for before in asked.iter_mut().take(place) {
+        before.passed = before.passed.saturating_add(1);
+    }
+    if place < asked.len() {
+        asked.remove(place);
+    }
+    // An answer may still come to one that was passed, but not to any number.
+    if asked.len() > MOST_KEPT
+        && let Some(oldest) = asked.iter().position(|each| !each.is_expected())
+    {
+        asked.remove(oldest);
+    }
 }
 
 /// The way to one resolver.
@@ -114,7 +152,7 @@ impl<C: Connect> Way<C> {
         }
     }
 
-    /// Returns how many questions have no answer.
+    /// Returns how many questions have no answer and may still get one.
     pub(super) fn asked(&self) -> usize {
         let open = self.open.iter().map(Open::asked);
         open.fold(self.waiting.len(), usize::saturating_add)
@@ -131,6 +169,7 @@ impl<C: Connect> Way<C> {
         self.waiting.push_back(Asked {
             question,
             since: now,
+            passed: 0,
         });
         self.assign(now);
     }
@@ -231,13 +270,10 @@ impl<C: Connect> Way<C> {
         }
     }
 
-    /// Gives up the questions asked before `since`, and returns how many
-    /// there were.
-    pub(super) fn forget(&mut self, since: Instant, now: Instant) -> usize {
-        let before = self.asked();
+    /// Gives up the questions asked before `since`.
+    pub(super) fn forget(&mut self, since: Instant, now: Instant) {
         self.waiting.retain(|each| each.since > since);
         self.open.retain_mut(|open| open.forget(since, now));
-        before.saturating_sub(self.asked())
     }
 }
 
@@ -334,8 +370,8 @@ impl<C: Connect> Open<C> {
         match self {
             Self::One { asking, .. } => usize::from(asking.is_some()),
             Self::Many { asked, .. } => asked.len(),
-            Self::Framed(framed) => framed.asked.len(),
-            Self::Datagrams { asked, .. } => asked.len(),
+            Self::Framed(framed) => expected(&framed.asked),
+            Self::Datagrams { asked, .. } => expected(asked),
         }
     }
 
@@ -387,7 +423,11 @@ impl<C: Connect> Open<C> {
             Self::Framed(framed) => framed.ask(ask),
             Self::Datagrams { unsent, asked, .. } => {
                 unsent.push_back(ask.question.clone());
-                asked.push(Asked { since: now, ..ask });
+                asked.push(Asked {
+                    since: now,
+                    passed: 0,
+                    ..ask
+                });
             }
         }
     }
@@ -448,7 +488,7 @@ impl<C: Connect> Open<C> {
                     // Anyone could send one, but only the resolver knows the
                     // number of a question.
                     if let Some(place) = answered(asked, buffer.filled()) {
-                        asked.swap_remove(place);
+                        take(asked, place);
                         heard.push(Heard::Answer(buffer.filled().to_vec()));
                     }
                 }
@@ -546,7 +586,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
         let length = u16::try_from(ask.question.len()).unwrap_or(0);
         self.write.extend(length.to_be_bytes());
         self.write.extend(&ask.question);
-        self.asked.push(ask);
+        self.asked.push(Asked { passed: 0, ..ask });
     }
 
     fn poll(&mut self, cx: &mut Context<'_>, heard: &mut Vec<Heard>) -> Result<()> {
@@ -582,7 +622,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
             {
                 rest = after;
                 if let Some(place) = answered(&self.asked, answer) {
-                    self.asked.swap_remove(place);
+                    take(&mut self.asked, place);
                     heard.push(Heard::Answer(answer.to_vec()));
                 }
             }

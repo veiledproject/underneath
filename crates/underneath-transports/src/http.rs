@@ -2,8 +2,14 @@
 
 use std::io::{Error, ErrorKind, Result};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite};
-use tokio::io::{AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _};
+#[cfg(any(
+    test,
+    feature = "dnstt",
+    feature = "snowflake",
+    feature = "fetch-bridges"
+))]
+use tokio::io::{AsyncWrite, AsyncWriteExt as _, BufReader};
 
 /// The longest answer up to the end of its headers, and the longest line
 /// between the pieces of a body.
@@ -46,6 +52,12 @@ enum Length {
 
 /// Sends `head`, a request to its last empty line, with `body`, and reads the
 /// answer, whose body may have `most` bytes.
+#[cfg(any(
+    test,
+    feature = "dnstt",
+    feature = "snowflake",
+    feature = "fetch-bridges"
+))]
 pub(crate) async fn exchange<S>(
     stream: &mut BufReader<S>,
     head: &str,
@@ -58,6 +70,12 @@ where
     let request = [head.as_bytes(), body].concat();
     stream.write_all(&request).await?;
     stream.flush().await?;
+    answer(stream, most).await
+}
+
+/// Reads the answer to a request that was sent, whose body may have `most`
+/// bytes.
+pub(crate) async fn answer<S: AsyncBufRead + Unpin>(stream: &mut S, most: usize) -> Result<Answer> {
     for _ in 0..=MOST_INTERIM {
         let read = read_head(stream).await?;
         let Head {
@@ -85,7 +103,7 @@ where
             Length::ToTheEnd => {
                 let mut body = Vec::new();
                 let limit = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
-                stream.take(limit).read_to_end(&mut body).await?;
+                (&mut *stream).take(limit).read_to_end(&mut body).await?;
                 if body.len() > most {
                     return Err(too_long());
                 }
@@ -105,7 +123,7 @@ where
 
 /// Returns whether `open` is as the last answer left it: neither ended nor
 /// with anything unasked for on it.
-#[cfg(any(feature = "meek", feature = "dnstt"))]
+#[cfg(feature = "dnstt")]
 pub(crate) async fn is_quiet<S: AsyncRead + AsyncWrite + Unpin>(open: &mut BufReader<S>) -> bool {
     tokio::time::timeout(std::time::Duration::ZERO, open.fill_buf())
         .await
